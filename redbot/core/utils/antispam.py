@@ -1,10 +1,14 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Tuple, List
 from collections import namedtuple
 
 __all__ = ("AntiSpam",)
 
 _AntiSpamInterval = namedtuple("_AntiSpamInterval", ["period", "frequency"])
+
+
+def _naive_utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class AntiSpam:
@@ -103,7 +107,7 @@ class AntiSpam:
 
     def __interval_check(self, interval: _AntiSpamInterval):
         return (
-            len([t for t in self.__event_timestamps if (t + interval.period) > datetime.utcnow()])
+            len([t for t in self.__event_timestamps if (t + interval.period) > _naive_utcnow()])
             >= interval.frequency
         )
 
@@ -123,7 +127,7 @@ class AntiSpam:
         The stamp will last until the corresponding interval duration
         has expired (set when this AntiSpam object was initiated).
         """
-        self.__event_timestamps.append(datetime.utcnow())
+        self.__event_timestamps.append(_naive_utcnow())
         self.__event_timestamps = [
-            t for t in self.__event_timestamps if t + self.__discard_after > datetime.utcnow()
+            t for t in self.__event_timestamps if t + self.__discard_after > _naive_utcnow()
         ]

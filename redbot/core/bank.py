@@ -242,10 +242,10 @@ def _decode_time(time: int) -> datetime:
     Returns
     -------
     datetime.datetime
-        The datetime object from the timestamp.
+        The naive UTC datetime from the timestamp.
 
     """
-    return datetime.utcfromtimestamp(time)
+    return datetime.fromtimestamp(time, timezone.utc).replace(tzinfo=None)
 
 
 async def get_balance(member: discord.Member) -> int:

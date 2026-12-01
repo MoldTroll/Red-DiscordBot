@@ -1,3 +1,5 @@
+from datetime import datetime
+
 import pytest
 from redbot.pytest.economy import *
 
@@ -5,6 +7,14 @@ from redbot.pytest.economy import *
 async def test_bank_register(bank, ctx):
     default_bal = await bank.get_default_balance(ctx.guild)
     assert default_bal == (await bank.get_account(ctx.author)).balance
+
+
+async def test_bank_account_decodes_stored_creation_time_as_naive_utc(bank, config, empty_member):
+    await config.member(empty_member).created_at.set(1704067200)
+
+    account = await bank.get_account(empty_member)
+
+    assert account.created_at == datetime(2024, 1, 1)
 
 
 async def has_account(member, bank):

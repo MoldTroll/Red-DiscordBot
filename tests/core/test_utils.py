@@ -2,11 +2,14 @@ import asyncio
 import pytest
 import operator
 import random
+from datetime import datetime, timedelta, timezone
 from redbot.core.utils import (
+    antispam,
     bounded_gather,
     bounded_gather_iter,
     deduplicate_iterables,
     common_filters,
+    tunnel,
 )
 from redbot.core.utils.chat_formatting import pagify
 from typing import List
@@ -16,6 +19,44 @@ def test_deduplicate_iterables():
     expected = [1, 2, 3, 4, 5]
     inputs = [[1, 2, 1], [3, 1, 2, 4], [5, 1, 2]]
     assert deduplicate_iterables(*inputs) == expected
+
+
+def test_antispam_stamp_expires_at_end_of_interval(mocker):
+    start = datetime(2024, 2, 29, 23, 59, 59, tzinfo=timezone.utc)
+    clock = mocker.patch.object(antispam, "datetime", wraps=datetime)
+    clock.now.return_value = start
+    interval = timedelta(seconds=5)
+    tracker = antispam.AntiSpam([(interval, 1)])
+    tracker.stamp()
+
+    clock.now.return_value = start + interval - timedelta(microseconds=1)
+    assert tracker.spammy
+    clock.now.return_value = start + interval
+    assert not tracker.spammy
+
+
+async def test_tunnel_interaction_times(mocker, empty_channel, empty_user):
+    start = datetime(2024, 2, 29, 23, 59, tzinfo=timezone.utc)
+    clock = mocker.patch.object(tunnel, "datetime", wraps=datetime)
+    clock.now.return_value = start
+    recipient = mocker.Mock(send=mocker.AsyncMock())
+    connection = tunnel.Tunnel(sender=empty_user, origin=empty_channel, recipient=recipient)
+    assert connection.last_interaction == datetime(2024, 2, 29, 23, 59)
+    clock.now.assert_called_with(timezone.utc)
+
+    clock.now.return_value = start + timedelta(minutes=2)
+    # minutes_since uses the seconds component of last_interaction minus now.
+    assert connection.minutes_since == 24 * 60 - 2
+    message = mocker.Mock(
+        author=empty_user,
+        channel=empty_channel,
+        content="hello",
+        attachments=[],
+        add_reaction=mocker.AsyncMock(),
+    )
+    await connection.communicate(message=message)
+    assert connection.last_interaction == datetime(2024, 3, 1, 0, 1)
+    assert connection.minutes_since == 0
 
 
 async def test_bounded_gather():
