@@ -62,7 +62,8 @@ async def test_other_deletion_requests_preserve_reports(reports, requester):
     assert await group.all() == original
 
 
-async def test_new_ticket_survives_concurrent_deletion(reports, driver, monkeypatch):
+@pytest.mark.parametrize("read_error", [None, OSError, asyncio.CancelledError])
+async def test_new_ticket_survives_concurrent_deletion(reports, driver, monkeypatch, read_error):
     group = reports.config.custom("REPORT")
     await group.set({"1": {"1": ticket(11, "existing")}})
 
@@ -84,17 +85,25 @@ async def test_new_ticket_survives_concurrent_deletion(reports, driver, monkeypa
         value = await get(identifier)
         if identifier == group.identifier_data:
             await forwarded.wait()
+            if read_error is not None:
+                raise read_error()
         return value
 
-    monkeypatch.setattr(driver, "get", get_while_submitting)
-
     async with asyncio.timeout(10):
-        _, number = await asyncio.gather(
-            reports.red_delete_data_for_user(requester="discord_deleted_user", user_id=11),
-            reports.send_report(None, message, guild),
-        )
+        with monkeypatch.context() as patch:
+            patch.setattr(driver, "get", get_while_submitting)
+            deletion, number = await asyncio.gather(
+                reports.red_delete_data_for_user(requester="discord_deleted_user", user_id=11),
+                reports.send_report(None, message, guild),
+                return_exceptions=True,
+            )
+        assert number == 2
+        if read_error is None:
+            assert deletion is None
+        else:
+            assert isinstance(deletion, read_error)
+            await reports.red_delete_data_for_user(requester="discord_deleted_user", user_id=11)
 
-    assert number == 2
     assert await group.all() == {
         "1": {
             "1": ticket(0xDE1, "[REPORT DELETED DUE TO DISCORD REQUEST]"),

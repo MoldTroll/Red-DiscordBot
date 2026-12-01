@@ -69,7 +69,9 @@ class Reports(commands.Cog):
         if requester != "discord_deleted_user":
             return
 
-        async with self.config.custom("REPORT").all() as all_reports:
+        group = self.config.custom("REPORT")
+        # Release the shared lock even if reading the reports fails or is cancelled.
+        async with group.get_lock(), group.all(acquire_lock=False) as all_reports:
             tickets = (ticket for guild in all_reports.values() for ticket in guild.values())
             async for ticket in AsyncIter(tickets, steps=100):
                 report = ticket.get("report", {})
