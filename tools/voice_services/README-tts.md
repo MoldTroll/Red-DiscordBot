@@ -51,7 +51,7 @@ python tools/voice_services/service_tts.py --check-config && python tools/voice_
 python3.12 -m venv .venv-qwen
 source .venv-qwen/bin/activate
 python -m pip install --upgrade pip
-python -m pip install --only-binary=:all: torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install --only-binary=:all: torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install --only-binary=:all: --no-binary=sox -r tools/voice_services/requirements-tts-local.txt
 python -m pip check
 python -c 'import torch; print(torch.cuda.is_available(), torch.version.cuda)'
@@ -61,7 +61,9 @@ python tools/voice_services/service_tts.py --check-config
 python tools/voice_services/service_tts.py
 ```
 
-첫 기동 시 Hugging Face에서 모델과 토크나이저를 워커 계정의 캐시에 받는다. 캐시 위치를 고정하려면 최초 다운로드 전에 `HF_HOME`을 설정한다. 가중치가 준비된 뒤 같은 캐시에서 `HF_HUB_OFFLINE=1`로 재기동해 오프라인 준비 상태를 확인할 수 있다. 워커는 시작할 때 GPU 0에 BF16과 eager attention으로 모델을 한 번 로드하고 준비가 끝나면 HTTP를 연다. 한국어 Sohee 화자에게 각 감정에 대응하는 고정 지시문을 전달한다. 모델이 반환한 샘플레이트를 사용해 mono PCM16 WAV로 변환한다. [공식 CustomVoice 모델 카드](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice)
+첫 기동 시 모델·프로세서·음성 토크나이저의 구성과 safetensors 가중치를 동일한 공식 리비전에서 워커 계정의 캐시에 받는다. 워커 계정과 운영자만 캐시에 쓸 수 있게 한다. [고정한 공식 파일 목록](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/tree/0c0e3051f131929182e2c023b9537f8b1c68adfe)
+
+캐시 위치를 고정하려면 최초 다운로드 전에 `HF_HOME`을 설정한다. 가중치가 준비된 뒤 같은 캐시에서 `HF_HUB_OFFLINE=1`로 재기동해 오프라인 준비 상태를 확인할 수 있다. 워커는 시작할 때 GPU 0에 BF16과 eager attention으로 모델을 한 번 로드하고 준비가 끝나면 HTTP를 연다. 한국어 Sohee 화자에게 각 감정에 대응하는 고정 지시문을 전달한다. 모델이 반환한 샘플레이트를 사용해 mono PCM16 WAV로 변환한다. [공식 CustomVoice 모델 카드](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice)
 
 ## Windows에서 직접 실행하기
 

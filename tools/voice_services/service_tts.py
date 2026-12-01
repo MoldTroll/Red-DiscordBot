@@ -14,6 +14,7 @@ import time
 import wave
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from aiohttp import ClientSession, ClientTimeout, web
 
@@ -195,13 +196,43 @@ class ClovaBackend:
         return clova_wav(data)
 
 
+QWEN_REPOSITORY = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
+QWEN_REVISION = "0c0e3051f131929182e2c023b9537f8b1c68adfe"
+QWEN_FILES = (
+    "config.json",
+    "generation_config.json",
+    "merges.txt",
+    "model.safetensors",
+    "preprocessor_config.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "speech_tokenizer/config.json",
+    "speech_tokenizer/configuration.json",
+    "speech_tokenizer/model.safetensors",
+    "speech_tokenizer/preprocessor_config.json",
+)
+
+
 class QwenBackend:
     def load(self):
         import torch
+        from huggingface_hub import constants, snapshot_download
         from qwen_tts import Qwen3TTSModel
 
+        # 프로세서와 음성 토크나이저도 같은 커밋의 로컬 디렉터리에서 읽도록 한다.
+        snapshot = snapshot_download(
+            repo_id=QWEN_REPOSITORY,
+            revision=QWEN_REVISION,
+            allow_patterns=list(QWEN_FILES),
+            local_files_only=constants.HF_HUB_OFFLINE,
+        )
+        if not all((Path(snapshot) / name).is_file() for name in QWEN_FILES):
+            raise RuntimeError("Qwen 캐시가 불완전합니다. 고정 리비전의 파일을 다시 준비하세요.")
         self.model = Qwen3TTSModel.from_pretrained(
-            "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+            snapshot,
+            use_safetensors=True,
+            local_files_only=True,
+            trust_remote_code=False,
             device_map="cuda:0",
             dtype=torch.bfloat16,
             attn_implementation="eager",

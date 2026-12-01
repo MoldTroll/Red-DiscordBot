@@ -365,6 +365,45 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.calls)
 
 
+class LocalModelLoadingTests(unittest.TestCase):
+    def test_pinned_snapshot_online_and_offline(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for filename in tts.QWEN_FILES:
+            path = folder / filename
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+
+        hub, qwen, torch = Mock(), Mock(), Mock()
+        hub.snapshot_download.return_value = str(folder)
+        packages = {"huggingface_hub": hub, "qwen_tts": qwen, "torch": torch}
+        with patch.dict(sys.modules, packages):
+            for offline in (False, True):
+                with self.subTest(offline=offline):
+                    hub.constants.HF_HUB_OFFLINE = offline
+                    backend = tts.QwenBackend()
+                    backend.load()
+                    hub.snapshot_download.assert_called_with(
+                        repo_id="Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+                        revision="0c0e3051f131929182e2c023b9537f8b1c68adfe",
+                        allow_patterns=list(tts.QWEN_FILES),
+                        local_files_only=offline,
+                    )
+                    qwen.Qwen3TTSModel.from_pretrained.assert_called_with(
+                        str(folder),
+                        use_safetensors=True,
+                        local_files_only=True,
+                        trust_remote_code=False,
+                        device_map="cuda:0",
+                        dtype=torch.bfloat16,
+                        attn_implementation="eager",
+                    )
+            qwen.reset_mock()
+            (folder / "speech_tokenizer/model.safetensors").unlink()
+            with self.assertRaisesRegex(RuntimeError, "캐시"):
+                tts.QwenBackend().load()
+            qwen.Qwen3TTSModel.from_pretrained.assert_not_called()
+
+
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires the optional local environment")
 class LocalWaveTests(unittest.TestCase):
     def test_sohee_instructions_and_pcm16_range(self):

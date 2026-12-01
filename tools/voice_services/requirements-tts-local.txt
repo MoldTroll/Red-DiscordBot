@@ -1,5 +1,6 @@
 -r requirements-tts.txt
 # README-tts.md에 따라 CUDA 버전이 일치하는 두 wheel을 먼저 설치한다.
-torch==2.8.0
-torchaudio==2.8.0
+torch==2.10.0
+torchaudio==2.10.0
+huggingface-hub==0.36.2
 qwen-tts==0.1.1
