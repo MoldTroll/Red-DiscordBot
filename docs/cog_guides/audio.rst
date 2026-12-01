@@ -394,6 +394,10 @@ is M and the GB suffix is G.
 
 	java -Xmx768M -jar Lavalink.jar
 
+These commands use the JVM's default TLS settings. If your host requires a specific
+TLS policy for outgoing connections, place the corresponding JVM options before ``-jar``.
+Arguments after ``Lavalink.jar`` are passed to Lavalink.
+
 Leave this command prompt/terminal window open (you will need to do this every time you want to start Lavalink
 for your bots). Once Lavalink says it has fully started, you can start your bots back up.
 
@@ -426,7 +430,7 @@ Now we need to create a service file so that systemd can do its magic. Run the f
 	
 Next, paste in the example below, but replacing the following:
 
-* ``<Jar executable path>`` - You can find your Java path by running ``which java``.
+* ``<Java executable path>`` - You can find your Java path by running ``which java``.
 * ``<Lavalink path>`` - The parent folder where your Lavalink executable can be located (usually in ``<datapath>/cogs/Audio``).
 * ``<username>`` - Your username on the host machine (run ``echo $USER``).
 
@@ -437,7 +441,7 @@ Next, paste in the example below, but replacing the following:
 	After=multi-user.target  
 
 	[Service]
-	ExecStart=<Java executable path> -Djdk.tls.client.protocols=TLSv1.2 -jar < Lavalink path >/Lavalink.jar
+	ExecStart="<Java executable path>" -jar Lavalink.jar
 	WorkingDirectory=<Lavalink path>
 	User=<username>
 	Group=<username>
@@ -571,7 +575,7 @@ Finally, start up the new Lavalink.jar process via a process manager like system
 
 .. code-block:: sh
     
-    java -jar Lavalink.jar -Djdk.tls.client.protocols=TLSv1.2
+    java -jar Lavalink.jar
 
 Start up your bots, and now they will use the latest Lavalink.jar!
 
@@ -702,7 +706,7 @@ that you are inside the lavalink folder, of course:
 
 .. code-block:: sh
     
-    java -Djdk.tls.client.protocols=TLSv1.2 -jar Lavalink.jar
+    java -jar Lavalink.jar
 
 On successful start, Lavalink will greet you with a line mentioning that it is ready to accept connections and you can now
 try connecting to it with your bot. 
@@ -717,7 +721,7 @@ You can restart Lavalink manually by running the following commands one by one:
 
     cd
     cd lavalink
-    java -Djdk.tls.client.protocols=TLSv1.2 -jar Lavalink.jar
+    java -jar Lavalink.jar
 
 You can stop Lavalink and reclaim the console by hitting ``CTRL+C``.
 
@@ -807,11 +811,12 @@ The nano text editor will now open. Now copy and paste the following text into i
     After=multi-user.target
 
     [Service]
-    ExecStart=< Java executable path > -Djdk.tls.client.protocols=TLSv1.2 -jar < Lavalink path >/Lavalink.jar
+    ExecStart="< Java executable path >" -jar Lavalink.jar
     WorkingDirectory=< Lavalink path >
     User=< username >
     Group=< username >
-    ExecStartPre=/bin/bash < Lavalink path >/auto_update.sh # Comment this line out if you did not create the auto_update.sh
+    # Omit the next line if you did not create auto_update.sh.
+    ExecStartPre=/bin/bash ./auto_update.sh
     Type=idle
     Restart=always
     RestartSec=15
