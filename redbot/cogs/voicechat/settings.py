@@ -1,21 +1,32 @@
 import json
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from .services import MAX_CHARACTER_CHARS
+import aiohttp
+
+from .services import MAX_CHARACTER_CHARS, CharacterEngine, WorkerClient
 
 
+MAX_FILE_BYTES = 16 * 1024
+CREDENTIAL_FILES = {
+    "stt_token_file": "secrets/stt.token",
+    "tts_token_file": "secrets/tts.token",
+    "openai_key_file": "secrets/openai.key",
+}
 DEFAULT_SETTINGS = {
     "name": "레드",
     "aliases": [],
     "stt_url": "http://127.0.0.1:8765",
     "tts_url": "http://127.0.0.1:8766",
     "model": "gpt-4.1-mini",
+    **CREDENTIAL_FILES,
 }
 
 
 class SettingsError(ValueError):
-    """An instance file needs attention before a session can start."""
+    """수신을 시작하기 전에 인스턴스 설정을 수정해야 합니다."""
 
 
 @dataclass(frozen=True)
@@ -25,6 +36,16 @@ class Settings:
     stt_url: str
     tts_url: str
     model: str
+    stt_token_file: Path
+    tts_token_file: Path
+    openai_key_file: Path
+
+
+@dataclass(frozen=True)
+class Services:
+    stt: WorkerClient
+    tts: WorkerClient
+    engine: CharacterEngine
 
 
 def initialize(directory: Path):
@@ -39,21 +60,41 @@ def initialize(directory: Path):
             pass
 
 
-def _read(directory: Path, name: str) -> str:
-    with (directory / name).open("rb") as stream:
-        data = stream.read(16_385)
-    if len(data) > 16_384:
-        raise SettingsError(f"{name} 파일은 16 KiB 이하여야 합니다.")
-    return data.decode("utf-8-sig").strip()
+def read_bounded_file(path: Path) -> tuple[bytes, os.stat_result]:
+    """일반 파일을 크기 한도 안에서 읽고, 읽은 파일의 메타데이터를 함께 반환한다."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if not stat.S_ISREG(metadata.st_mode):
+            raise SettingsError("일반 파일이 필요합니다.")
+        data = stream.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:
+        raise SettingsError("파일 크기가 상한을 초과했습니다.")
+    return data, metadata
 
 
-def read_settings(directory: Path) -> Settings:
+def _read(path: Path, label: str) -> str:
     try:
-        raw = json.loads(_read(directory, "voicechat.json"))
-        character = _read(directory, "character.md")
-    except (OSError, UnicodeError, json.JSONDecodeError, RecursionError):
-        raise SettingsError("voicechat.json 문법과 두 UTF-8 설정 파일을 확인하세요.") from None
-    if not isinstance(raw, dict) or raw.keys() != DEFAULT_SETTINGS.keys():
+        data, _ = read_bounded_file(path)
+        return data.decode("utf-8-sig")
+    except (OSError, UnicodeError, SettingsError):
+        raise SettingsError(f"{label}에는 읽을 수 있는 16 KiB 이하 UTF-8 일반 파일을 지정하세요.") from None
+
+
+def read_settings(directory: Path, *, values=None) -> Settings:
+    if values is None:
+        content = _read(directory / "voicechat.json", "voicechat.json")
+        try:
+            values = json.loads(content)
+        except (ValueError, RecursionError):
+            raise SettingsError("voicechat.json 문법을 확인하세요.") from None
+    raw = values
+    character = _read(directory / "character.md", "character.md").strip()
+    if not isinstance(raw, dict):
+        raise SettingsError("voicechat.json에는 JSON 객체가 필요합니다.")
+    # 이전 인스턴스의 JSON은 그대로 두고 새 경로의 기본값만 채웁니다.
+    raw = {**CREDENTIAL_FILES, **raw}
+    if raw.keys() != DEFAULT_SETTINGS.keys():
         raise SettingsError("voicechat.json 항목을 운영 가이드의 예시와 맞춰 주세요.")
     if not character or len(character) > MAX_CHARACTER_CHARS:
         raise SettingsError(f"character.md는 1~{MAX_CHARACTER_CHARS}자여야 합니다.")
@@ -67,6 +108,38 @@ def read_settings(directory: Path) -> Settings:
         not isinstance(raw[k], str) or not raw[k].strip() for k in ("stt_url", "tts_url", "model")
     ):
         raise SettingsError("STT/TTS URL과 모델 이름을 확인하세요.")
+    paths = {}
+    for field in CREDENTIAL_FILES:
+        value = raw[field]
+        if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
+            raise SettingsError(f"{field}에 파일 경로를 지정하세요.")
+        paths[field] = directory / value
     return Settings(
-        tuple(n.strip() for n in names), character, raw["stt_url"], raw["tts_url"], raw["model"]
+        tuple(n.strip() for n in names),
+        character,
+        raw["stt_url"],
+        raw["tts_url"],
+        raw["model"],
+        **paths,
+    )
+
+
+def build_clients(settings: Settings, session: aiohttp.ClientSession | None = None) -> Services:
+    """Cog와 오프라인 검사에서 동일한 경로로 인증 파일과 서비스 설정을 검증합니다."""
+    return Services(
+        WorkerClient(
+            session,
+            settings.stt_url,
+            _read(settings.stt_token_file, "stt_token_file").rstrip("\r\n"),
+        ),
+        WorkerClient(
+            session,
+            settings.tts_url,
+            _read(settings.tts_token_file, "tts_token_file").rstrip("\r\n"),
+        ),
+        CharacterEngine(
+            session,
+            _read(settings.openai_key_file, "openai_key_file").rstrip("\r\n"),
+            settings.model,
+        ),
     )

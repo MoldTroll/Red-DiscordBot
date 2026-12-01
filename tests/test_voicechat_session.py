@@ -221,7 +221,7 @@ async def test_preflight_capacity_revoke_connect_and_reconnect(voice_bot):
         try:
             await asyncio.Future()
         except asyncio.CancelledError:
-            # Simulate a connector that nevertheless returns a newly connected handle.
+            # 연결을 취소한 뒤에도 새 연결 핸들을 반환하는 경우를 재현한다.
             cancelled.set()
             await release.wait()
         return await h.connect(target, receive)

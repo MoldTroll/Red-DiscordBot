@@ -1,4 +1,4 @@
-"""Bounded, in-memory voice sessions. All callbacks run on Red's asyncio loop."""
+"""세션 수와 메모리 사용량을 제한하는 음성 세션 관리 모듈. 모든 콜백은 Red의 asyncio 루프에서 실행한다."""
 
 import asyncio
 import hashlib
@@ -32,7 +32,7 @@ PLAY_TIMEOUT = MAX_WAV_SECONDS + 15
 
 
 class SessionError(Exception):
-    """An operation failed or the requested session is unavailable."""
+    """세션 작업에 실패했거나 요청한 세션을 사용할 수 없을 때 발생하는 예외."""
 
 
 def _normalize(text):
@@ -134,10 +134,10 @@ class _Session:
                     try:
                         await self.answer()
                     finally:
-                        # Drop triggers captured during a response longer than its cooldown.
+                        # 응답 처리가 재호출 대기 시간보다 길어져도 처리 중에 들어온 호출은 건너뛴다.
                         self.next_call = max(self.next_call, self.loop.time())
             except Exception as exc:
-                # Service errors can contain request details. Log only the type.
+                # 서비스 오류에 요청 내용이 포함될 수 있으므로 로그에는 예외 유형만 기록한다.
                 log.warning("Voice utterance processing failed (%s)", type(exc).__name__)
             finally:
                 expiry.cancel()
@@ -186,8 +186,8 @@ class _Session:
             or self.pattern.fullmatch(_normalize(text)) is None
         ):
             return
-        # Use the capture time when admitting queued triggers. Simultaneous speakers
-        # cannot cause a second request even if the first response took a long time.
+        # 대기열의 호출은 발화 수신 시각을 기준으로 판정한다. 응답 처리가 길어져도
+        # 동시에 들어온 발화 때문에 요청을 두 번 보내지 않도록 한다.
         self.next_call = self.loop.time() + CALL_COOLDOWN
         return True
 
@@ -227,7 +227,7 @@ class _Session:
 
 
 class SessionManager:
-    """One session per guild. Keep its slot until any late connector has been closed."""
+    """서버당 세션을 하나만 허용한다. 뒤늦게 연결된 경우에도 연결을 닫을 때까지 자리를 유지한다."""
 
     def __init__(self, is_allowed, connect_voice, reserve_request, *, can_process=None):
         self.is_allowed = is_allowed
@@ -289,7 +289,7 @@ class SessionManager:
                 async with asyncio.timeout(CONNECT_TIMEOUT):
                     await session.handle.close()
             except Exception as exc:
-                # Keep the inactive slot and handle so an explicit stop can retry.
+                # 중지 명령으로 연결 종료를 재시도할 수 있도록 비활성 세션과 연결 핸들을 유지한다.
                 log.warning("Voice disconnect failed (%s)", type(exc).__name__)
                 return False
         if self.sessions.get(guild_id) is session:

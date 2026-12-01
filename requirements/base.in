@@ -3,6 +3,7 @@ apsw
 babel
 click
 discord.py
+filelock
 markdown
 packaging
 pip

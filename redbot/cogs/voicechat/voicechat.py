@@ -1,6 +1,5 @@
 import asyncio
 import logging
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -10,9 +9,9 @@ import discord
 from redbot.core import Config, commands
 from redbot.core.data_manager import cog_data_path
 
-from .services import CharacterEngine, ServiceError, WorkerClient
+from .services import ServiceError
 from .session import MAX_SESSIONS, SessionError, SessionManager
-from .settings import SettingsError, initialize, read_settings
+from .settings import SettingsError, build_clients, initialize, read_settings
 
 
 log = logging.getLogger("red.cogs.voicechat")
@@ -24,13 +23,6 @@ NOTICE = (
     "답변과 감정은 TTS 서버에 보내며, CLOVA 백엔드 사용 시 NAVER Cloud CLOVA Dubbing에도 전송됩니다. "
     "관리자는 voicechat stop 명령으로 중지할 수 있습니다."
 )
-
-
-@dataclass(frozen=True)
-class Services:
-    stt: WorkerClient
-    tts: WorkerClient
-    engine: CharacterEngine
 
 
 async def _connect(channel, on_utterance):
@@ -116,14 +108,7 @@ class VoiceChat(commands.Cog):
         return bool(me and me.voice and me.voice.channel == channel)
 
     async def _services(self, settings):
-        tokens = await self.bot.get_shared_api_tokens("voicechat")
-        if not all(tokens.get(k) for k in ("stt_token", "tts_token", "openai_key")):
-            raise SettingsError("봇 오너가 voicechat의 STT·TTS 토큰과 OpenAI 키를 설정해야 합니다.")
-        return Services(
-            WorkerClient(self._http, settings.stt_url, tokens["stt_token"]),
-            WorkerClient(self._http, settings.tts_url, tokens["tts_token"]),
-            CharacterEngine(self._http, tokens["openai_key"], settings.model),
-        )
+        return await asyncio.to_thread(build_clients, settings, self._http)
 
     async def _require_owner(self, ctx):
         if not await self.bot.is_owner(ctx.author):

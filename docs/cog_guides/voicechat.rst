@@ -15,15 +15,16 @@ VoiceChat은 관리자가 수신을 시작한 음성 채널에서 대화를 듣�
    ``Red-DiscordBot[voicechat]`` 의존성을 설치하고, Linux VM에 배포판의 libopus 런타임을 설치합니다.
    전송 모듈은 음성 연결 시 불러옵니다. 봇에는 음성 채널 보기·연결·말하기와
    해당 채널 채팅에 메시지를 보낼 권한이 필요합니다. 봇 오너가 ``[p]load voicechat``\ 을 실행합니다.
-#. 각 인스턴스의 Cog 데이터 디렉터리 ``<DATA_PATH>/cogs/VoiceChat/``\ 에 생성된
-   UTF-8 ``character.md``\ 에 말투와 성격을 1~4,096자로 씁니다.
-   같은 폴더의 ``voicechat.json``\ 에서 이름, 별칭, 독립 워커 주소와 OpenAI 모델을 지정합니다.
-   변경한 파일과 인증 정보는 다음 수신 시작부터 적용됩니다.
-   Red JSON 드라이버를 쓰면 이 폴더의 ``settings.json``\ 은 Red가 관리합니다.
-#. 각 인스턴스에서 봇 오너가 봇과의 DM에서 ``[p]set api voicechat``\ 으로 입력 창을 엽니다.
-   ``stt_token``\ 과 ``tts_token``\ 은 각각 해당 워커의 ``VOICE_SERVICE_TOKEN``,
-   ``openai_key``\ 는 Responses API를 사용할 프로젝트의 키입니다.
-   키는 Red의 공유 API 토큰 저장소에 보관합니다. 캐릭터 파일에는 클라우드로 전달해도 되는 내용만 씁니다.
+#. 각 인스턴스의 Cog 데이터 디렉터리 ``<DATA_PATH>/cogs/VoiceChat/``\ 에 UTF-8 파일 두 개가 생성됩니다.
+   ``character.md``\ 에는 OpenAI에 보낼 말투와 성격을 1~4,096자로 씁니다.
+   ``voicechat.json``\ 에는 호출 이름, 별칭, 두 워커의 주소, 모델, 인증 파일 세 개의 경로를 지정합니다.
+   Red JSON 드라이버가 관리하는 ``settings.json``\ 은 별도의 파일입니다.
+#. 인증 파일을 준비하고 Red 실행 계정이 읽을 수 있게 설정합니다. 각 파일에 값 하나를 넣습니다. 경로를 바꿀 때도 먼저 새 인증 파일을 준비합니다.
+   ``stt_token_file``\ 과 ``tts_token_file``\ 에는 각 워커의 ``VOICE_SERVICE_TOKEN`` 값을 담은
+   파일을 지정하고, ``openai_key_file``\ 에는 Responses API를 사용할 프로젝트 키 파일을 지정합니다.
+   상대 경로의 기준은 ``voicechat.json``\ 이 있는 디렉터리입니다. 절대 경로도 사용할 수 있습니다.
+   운영 환경에서는 인스턴스 데이터 밖의 접근이 제한된 경로를 직접 지정하세요. 예시처럼 데이터 디렉터리에 두거나
+   그 안에 인증 파일을 가리키는 심볼릭 링크를 두면 Red 백업에도 비밀 값이 담길 수 있으므로 백업 접근 권한도 함께 제한하세요.
 
 ``voicechat.json`` 예시
 
@@ -34,16 +35,60 @@ VoiceChat은 관리자가 수신을 시작한 음성 채널에서 대화를 듣�
      "aliases": ["루비"],
      "stt_url": "http://127.0.0.1:8765",
      "tts_url": "http://127.0.0.1:8766",
-     "model": "gpt-4.1-mini"
+     "model": "gpt-4.1-mini",
+     "stt_token_file": "secrets/stt.token",
+     "tts_token_file": "secrets/tts.token",
+     "openai_key_file": "secrets/openai.key"
    }
 
-이름과 별칭은 각각 32자 이내이며 별칭은 최대 15개입니다. 모델은
-Responses API의 구조화된 JSON 출력을 지원해야 합니다. 각 워커는 독립적으로 설치하고
-실행할 수 있습니다. ``VOICE_HOST``\ 는 기본 loopback, ``VOICE_PORT``\ 는 STT 8765,
-TTS 8766입니다. 예시의 loopback은 **Red를 실행하는 VM 자체**\ 를 가리킵니다.
-원격 추론 장비를 쓸 때는 그 장비의 사설 VPN 주소에 워커를 바인딩하고 두 Red 인스턴스에서
-접근할 수 있게 하거나, TLS를 종료하는 프록시를 통해 HTTPS 주소를 사용합니다.
-Red VM에는 STT/TTS 모델이나 GPU·ML 라이브러리를 설치할 필요가 없습니다.
+이름과 별칭은 각 32자 이내이고 별칭은 최대 15개입니다. 모델은 Responses API의 구조화된 JSON 출력을 지원해야 합니다.
+각 워커는 독립적으로 설치하고 실행할 수 있습니다. ``VOICE_HOST``\ 의 기본값은 loopback이고,
+``VOICE_PORT``\ 는 STT 8765, TTS 8766입니다. 예시의 loopback은 Red를 실행하는 호스트를 가리킵니다.
+원격 워커에는 사설 VPN 주소 또는 TLS로 보호한 HTTPS 주소를 사용합니다. ML 라이브러리는 추론 워커에서만 사용합니다.
+
+설정 검사와 기존 인스턴스 전환
+-------------------------------
+
+사람과 위임받은 자동화는 같은 설정 도구를 사용합니다. Red 가상환경에서 예시의
+``./instance/cogs/VoiceChat``\ 을 대상 인스턴스의 Cog 데이터 디렉터리로 바꾸세요.
+
+.. code-block:: console
+
+   $ python -m redbot.cogs.voicechat.configure --directory ./instance/cogs/VoiceChat check
+
+``check``\ 는 로컬 설정, 모델 이름 형식과 인증 파일을 검사합니다. 결과에 비밀 값을 담지 않으며
+워커와 OpenAI에 접속하지 않습니다. 실제 인증은 수신을 시작하고 호출문으로 응답을 받을 때 확인합니다.
+
+운영 중 ``voicechat.json``\ 을 변경할 때는 먼저 ``revision``\ 으로 현재 JSON의 SHA-256을 기록합니다.
+편집기에서 변경할 항목만 담은 UTF-8 ``changes.json``\ 을 준비합니다. 예를 들어 별칭만 바꾸는 패치는
+아래와 같습니다. 인증 파일 경로도 같은 방식으로 변경할 수 있습니다.
+
+.. code-block:: json
+
+   {"aliases": ["루비", "루"]}
+
+.. code-block:: console
+
+   $ python -m redbot.cogs.voicechat.configure --directory ./instance/cogs/VoiceChat revision
+   $ python -m redbot.cogs.voicechat.configure --directory ./instance/cogs/VoiceChat apply --patch ./changes.json --expect <revision>
+
+``<revision>``\ 에는 편집을 시작할 때 확인한 해시를 넣습니다. ``apply``\ 는 잠금 아래 이전 해시를 확인하고
+패치와 기존 설정을 합칩니다. 로컬 검사에 성공하면 파일을 원자적으로 교체하며, 패치에 없는 항목은 유지합니다.
+다른 작업자가 먼저 반영해 해시가 달라졌다면 최신 설정의 변경 내용을 확인하고, 새 해시를 기준으로 패치를 다시 준비하세요.
+파일 잠금은 이 도구를 쓰는 작성자 사이에 적용됩니다. 운영 JSON은 Red 서비스 계정으로
+같은 도구를 사용해 갱신하세요. 편집기에서 운영 JSON을 직접 저장하면 잠금에 참여하지 않습니다.
+캐릭터 파일과 인증 파일은 호스트에서 별도로 교체합니다. 설정 변경은 다음 수신 시작부터 적용됩니다.
+
+기존 ``voicechat.json``\ 에 새 경로 항목이 없으면 각각 ``secrets/stt.token``, ``secrets/tts.token``,
+``secrets/openai.key``\ 를 사용합니다. 로더는 원본 JSON을 수정하지 않습니다.
+Red 공유 API 토큰을 사용하던 인스턴스는 아래 순서로 전환합니다.
+
+#. 기존 세션을 ``[p]voicechat stop``\ 으로 중지하고 지정한 경로에 세 인증 파일을 준비합니다.
+   Cog는 파일에서만 인증 값을 읽습니다. 파일을 읽을 수 없을 때 공유 API 토큰을 대신 사용하지 않습니다.
+#. 위 ``check``\ 를 실행한 뒤 허용 서버에서 ``[p]voicechat start``\ 로 두 워커의 인증 상태를 확인합니다.
+   실제 호출문으로 응답과 재생까지 확인하면 OpenAI 인증도 검증되며 GPT 요청 1회가 사용됩니다.
+#. 전환을 확인한 인스턴스에서 봇 오너가 ``[p]set api remove voicechat``\ 을 실행하면
+   Red 공유 저장소의 이전 ``voicechat`` 서비스와 그 아래 모든 키가 삭제됩니다.
 
 서버 허용과 수신
 ----------------
@@ -83,16 +128,17 @@ Red VM에는 STT/TTS 모델이나 GPU·ML 라이브러리를 설치할 필요가
   75초간 기다립니다. 재생 가능한 WAV는 최대 8 MiB·120초, mono/stereo PCM16,
   8~192 kHz입니다. 재생 대기는 최대 135초이며 대기 중에도 수신 중지와 허용 회수가 가능합니다.
 * 이 Cog는 대화, 음성, 모델 응답을 디스크에 기록하지 않습니다. Red에는 서버 허용 목록,
-  인스턴스의 월 요청 상한·사용량, 설정과 키가 남습니다. Discord에는 시작 안내와 명령 메시지가 남을 수 있습니다.
+  인스턴스의 월 요청 상한·사용량이 남습니다. 설정과 인증 파일은 지정한 경로에 보관합니다. Discord에는 시작 안내와 명령 메시지가 남을 수 있습니다.
 
 동시 처리와 요청 상한
 ---------------------
 
 인스턴스당 동시에 최대 2개 서버, 서버당 1개 음성 채널에서 처리합니다. 각 발화는 최대 30초입니다.
 여러 인스턴스가 STT 워커를 공유하면 워커의 동시 처리 한도를 넘긴 요청은 HTTP 503으로
-누락될 수 있습니다. 워커의 ``STT_MAX_CONCURRENCY``\ 를 추론 처리량에 맞게 설정하거나
-인스턴스별 워커를 사용하세요. 여러 인스턴스가 같은 TTS 워커에 동시에 합성을 요청하면
-워커가 HTTP 429를 반환해 해당 답변이 재생되지 않을 수 있습니다.
+누락될 수 있습니다. 두 인스턴스를 동시에 처리하는 예에서는 추론 여유를 확인한 뒤
+``STT_MAX_CONCURRENCY=2``\ 를 설정하거나 인스턴스별 워커를 사용합니다.
+같은 TTS 워커의 합성이 겹치면 HTTP 429로 재생이 생략될 수 있습니다. 이때 이미 사용한
+GPT 요청 예산은 유지되며 Cog는 같은 답변을 얻기 위해 GPT를 다시 호출하지 않습니다.
 같은 채널에서 여러 인스턴스를 시작할 때는 다른 호출 이름과 별칭을 설정하세요.
 서버별 대기열이 가득 차면 추가 발화를 버리고, 재생 중 유입되는 음성과 연속 호출을 제한합니다.
 워커 오류 후에는 잠시 대기하며 실패한 GPT 요청을 자동 재시도하지 않습니다.

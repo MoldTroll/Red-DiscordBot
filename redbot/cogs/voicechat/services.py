@@ -1,4 +1,4 @@
-"""Bounded HTTP clients for voice workers and the transport-independent character engine."""
+"""음성 워커용 HTTP 클라이언트와 음성 연결 없이도 쓸 수 있는 캐릭터 응답 엔진. 요청 시간과 데이터 크기를 제한한다."""
 
 import io
 import json
@@ -29,7 +29,7 @@ _REPLY_SCHEMA = {
 
 
 class ServiceError(Exception):
-    """Public-safe error. Never include credentials, response bodies or transcripts."""
+    """사용자에게 표시할 수 있는 오류. 오류 메시지에서 인증 정보, 응답 본문, 전사 내용을 제외한다."""
 
 
 @dataclass(frozen=True)
@@ -216,7 +216,7 @@ def _parse_reply(body: bytes) -> Reply:
 
 
 class CharacterEngine:
-    """Generate one reply from a character profile and a caller-supplied text history."""
+    """캐릭터 설정과 호출자가 제공한 대화 기록을 바탕으로 답변 하나를 생성한다."""
 
     def __init__(self, session: aiohttp.ClientSession, api_key: str, model: str):
         self.session = session

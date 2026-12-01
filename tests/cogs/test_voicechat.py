@@ -131,6 +131,7 @@ async def test_transport_receives_only_in_announced_channel(cog, vc_ctx, monkeyp
     async def connect(target, callback):
         assert target == channel
         assert channel.send.await_args.args == (NOTICE,)
+        assert "OpenAI" in NOTICE and "NAVER Cloud CLOVA Dubbing" in NOTICE
         callbacks.append(callback)
         return handle
 
@@ -223,31 +224,27 @@ async def test_core_disable_stops_session(cog, vc_ctx, monkeypatch):
 
 
 async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch):
-    from redbot.cogs.voicechat import voicechat as module
     from redbot.cogs.voicechat.services import Reply
 
     guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
     guild.me.voice = SimpleNamespace(channel=channel)
     await cog.allow.callback(cog, vc_ctx, guild.id)
-    monkeypatch.setattr(
-        cog.bot,
-        "get_shared_api_tokens",
-        AsyncMock(
-            return_value={
-                "stt_token": "local-stt",
-                "tts_token": "local-tts",
-                "openai_key": "local-gpt",
-            }
-        ),
-    )
+    token_dir = cog.directory / "secrets"
+    token_dir.mkdir()
+    for name, value in (
+        ("stt.token", "local-stt"),
+        ("tts.token", "local-tts"),
+        ("openai.key", "local-gpt"),
+    ):
+        (token_dir / name).write_text(value + "\n", encoding="utf-8")
     stt, tts, engine = AsyncMock(), AsyncMock(), AsyncMock()
     stt.transcribe.return_value = "야 레드 말 좀 해봐"
     engine.respond.return_value = Reply("테스트 캐릭터의 대답", "happy")
     tts.synthesize.return_value = b"fake-wav"
     workers = MagicMock(side_effect=[stt, tts])
     make_engine = MagicMock(return_value=engine)
-    monkeypatch.setattr(module, "WorkerClient", workers)
-    monkeypatch.setattr(module, "CharacterEngine", make_engine)
+    monkeypatch.setattr(settings, "WorkerClient", workers)
+    monkeypatch.setattr(settings, "CharacterEngine", make_engine)
     played = asyncio.Event()
     handle = SimpleNamespace(
         channel=channel, play_wav=AsyncMock(side_effect=lambda _: played.set()), close=AsyncMock()
@@ -276,10 +273,11 @@ async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch)
     assert (await cog.config.budget())["used"] == 1
     assert {p.name for p in cog.directory.iterdir()} <= {
         "character.md",
+        "secrets",
         "settings.json",
         "voicechat.json",
     }
-    for file in cog.directory.iterdir():
+    for file in (p for p in cog.directory.iterdir() if p.is_file()):
         content = file.read_text(encoding="utf-8")
         if file.suffix == ".json":
             content = json.dumps(json.loads(content), ensure_ascii=False)
@@ -342,6 +340,29 @@ async def test_revoke_during_stt_health_prevents_next_request(cog, vc_ctx, monke
     vc_ctx.author.voice.channel.send.assert_not_awaited()
 
 
+def test_legacy_settings_keep_file_bytes_and_require_token_files(tmp_path):
+    settings.initialize(tmp_path)
+    config = tmp_path / "voicechat.json"
+    legacy = {
+        k: v for k, v in settings.DEFAULT_SETTINGS.items() if k not in settings.CREDENTIAL_FILES
+    }
+    before = json.dumps(legacy, ensure_ascii=False).encode("utf-8")
+    config.write_bytes(before)
+    loaded = settings.read_settings(tmp_path)
+    assert loaded.stt_token_file == tmp_path / "secrets/stt.token"
+    with pytest.raises(settings.SettingsError, match="stt_token_file"):
+        settings.build_clients(loaded)
+    assert config.read_bytes() == before
+
+
+@pytest.mark.parametrize("value", ["", None, 1, [], "abc\x00file"])
+def test_invalid_token_path_does_not_reach_clients(tmp_path, value):
+    settings.initialize(tmp_path)
+    values = dict(settings.DEFAULT_SETTINGS, openai_key_file=value)
+    with pytest.raises(settings.SettingsError, match="openai_key_file"):
+        settings.read_settings(tmp_path, values=values)
+
+
 @pytest.mark.parametrize("mutation", ["allow", "revoke"])
 async def test_reload_waits_for_durable_permission_change(cog, vc_ctx, monkeypatch, mutation):
     guild_id = vc_ctx.guild.id
@@ -377,6 +398,13 @@ async def test_reload_waits_for_durable_permission_change(cog, vc_ctx, monkeypat
     with pytest.raises(commands.CheckFailure):
         await cog.allow.callback(cog, vc_ctx, 999)
     assert 999 not in await loaded.config.allowed_guilds()
+
+
+def test_oversized_json_number_is_a_settings_error(tmp_path):
+    settings.initialize(tmp_path)
+    (tmp_path / "voicechat.json").write_text("1" * 5000, encoding="utf-8")
+    with pytest.raises(settings.SettingsError):
+        settings.read_settings(tmp_path)
 
 
 @pytest.mark.parametrize("action", ["reserve", "limit"])

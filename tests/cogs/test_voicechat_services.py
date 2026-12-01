@@ -152,7 +152,7 @@ async def test_worker_redirect_and_error_do_not_forward_tokens_or_reveal_bodies(
         (7_999, 1, 1, False),
         (192_000, 2, 1, True),
         (192_001, 2, 1, False),
-        # A standard stereo PCM16 WAV has a 44-byte header and four bytes per frame.
+        # 표준 스테레오 PCM16 WAV는 헤더가 44바이트이고 프레임당 4바이트를 사용한다.
         (48_000, 2, (8 * 1024 * 1024 - 44) // 4, True),
         (48_000, 2, (8 * 1024 * 1024 - 44) // 4 + 1, False),
     ],
