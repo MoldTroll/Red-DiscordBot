@@ -264,6 +264,9 @@ class _VoiceState(VoiceConnectionState):
         # discord.py also disconnects internally from the gateway poller. A
         # stale protocol may close its sockets but must not leave another VC.
         if self.guild.voice_client is self.voice_client:
+            if self.voice_client.channel is None:
+                # discord.py resolved an external move to an uncached channel.
+                self.voice_client.channel = self.voice_client._join_channel
             await super()._voice_disconnect()
         else:
             self._expecting_disconnect = True
@@ -273,10 +276,15 @@ class _VoiceClient(discord.VoiceClient):
     supported_modes = (_MODE,)
 
     def __init__(self, client, channel):
+        self._join_channel = channel
         self.speakers: dict[int, int] = {}
         self.handle: VoiceHandle | None = None
         self.gateway = None
         super().__init__(client, channel)
+
+    @property
+    def guild(self):
+        return self._join_channel.guild
 
     def create_connection_state(self):
         return _VoiceState(self, hook=self._voice_event)
@@ -310,7 +318,22 @@ class _VoiceClient(discord.VoiceClient):
         if self.handle:
             self.handle.receiver.streams.pop(user_id, None)
 
+    def _can_speak(self):
+        member = self.guild.me
+        voice = member.voice if member else None
+        return (
+            self.guild.voice_client is self
+            and self.channel == self._join_channel
+            and voice is not None
+            and voice.channel == self._join_channel
+            and not (voice.mute or voice.self_mute)
+            and self.handle is not None
+            and self.handle.closing is None
+        )
+
     def _get_voice_packet(self, opus):
+        if not self._can_speak():
+            raise RuntimeError("VoiceChat cannot speak in this channel")
         # Stock 2.7.1 sends clear Opus inside the outer encryption when DAVE is
         # unavailable. Require DAVE even if readiness changes during playback.
         state = self._connection
@@ -324,12 +347,15 @@ class _VoiceClient(discord.VoiceClient):
     async def disconnect(self, *, force=False):
         if self.guild.voice_client is self:
             await super().disconnect(force=force)
-        elif self.is_connected():
+        else:
             await self._connection.disconnect(force=True, wait=False)
 
     def cleanup(self):
         if self.guild.voice_client is self:
-            super().cleanup()
+            # VoiceProtocol.cleanup derives the cache key from .channel, which
+            # may be None after an external move to an uncached channel.
+            key, _ = self._join_channel._get_voice_client_key()
+            self._state._remove_voice_client(key)
         if self.handle:
             self.handle._start_close()
 
@@ -341,7 +367,6 @@ class VoiceHandle:
         self.receiver = _Receiver(channel, on_utterance)
         self.packets = queue.Queue(maxsize=128)
         self.closing = None
-        self.play_lock = asyncio.Lock()
         self.playback = None
         self.loop = asyncio.get_running_loop()
         client.handle = self
@@ -404,44 +429,39 @@ class VoiceHandle:
 
     async def play_wav(self, wav_bytes: bytes) -> None:
         """Play a PCM16 WAV to completion. Cancelling the wait stops playback."""
-        async with self.play_lock:
-            own_voice = self.channel.guild.me.voice
-            if self.closing or not self._owned() or not self.client.is_connected():
-                raise RuntimeError("VoiceChat is disconnected")
-            if (
-                own_voice is None
-                or own_voice.channel != self.channel
-                or own_voice.mute
-                or own_voice.self_mute
-            ):
-                raise RuntimeError("VoiceChat cannot speak in this channel")
-            if not self.client._connection.can_encrypt:
-                raise RuntimeError("DAVE session is not ready for playback")
-            future = self.loop.create_future()
-            source = _WavSource(wav_bytes)
+        if self.playback is not None:
+            raise RuntimeError("VoiceChat is already playing")
+        if self.closing or not self._owned() or not self.client.is_connected():
+            raise RuntimeError("VoiceChat is disconnected")
+        if not self.client._can_speak():
+            raise RuntimeError("VoiceChat cannot speak in this channel")
+        if not self.client._connection.can_encrypt:
+            raise RuntimeError("DAVE session is not ready for playback")
+        future = self.loop.create_future()
+        source = _WavSource(wav_bytes)
 
-            def finished(error):
-                if not future.done():
-                    if error is None:
-                        future.set_result(None)
-                    else:
-                        future.set_exception(error)
+        def finished(error):
+            if not future.done():
+                if error is None:
+                    future.set_result(None)
+                else:
+                    future.set_exception(error)
 
-            try:
-                self.client.play(
-                    source, after=lambda exc: self.loop.call_soon_threadsafe(finished, exc)
-                )
-            except BaseException:
-                source.cleanup()
-                raise
-            self.playback = future
-            try:
-                await future
-            except asyncio.CancelledError:
-                self.client.stop()
-                raise
-            finally:
-                self.playback = None
+        try:
+            self.client.play(
+                source, after=lambda exc: self.loop.call_soon_threadsafe(finished, exc)
+            )
+        except BaseException:
+            source.cleanup()
+            raise
+        self.playback = future
+        try:
+            await future
+        except asyncio.CancelledError:
+            self.client.stop()
+            raise
+        finally:
+            self.playback = None
 
     def _start_close(self):
         if self.closing is None:
@@ -472,18 +492,20 @@ class VoiceHandle:
         await asyncio.shield(self._start_close())
 
     async def _close(self):
-        self.client._connection.remove_socket_listener(self._from_socket)
         self.pump.cancel()
         if self.playback and not self.playback.done():
             self.playback.set_exception(RuntimeError("VoiceChat closed during playback"))
-        self.client.stop()
         try:
-            await self.receiver.close()
-            await asyncio.gather(self.pump, return_exceptions=True)
+            self.client._connection.remove_socket_listener(self._from_socket)
+            self.client.stop()
         finally:
-            self.client.handle = None
-            self.client.speakers.clear()
-            await self.client.disconnect(force=True)
+            try:
+                await self.receiver.close()
+                await asyncio.gather(self.pump, return_exceptions=True)
+            finally:
+                self.client.handle = None
+                self.client.speakers.clear()
+                await self.client.disconnect(force=True)
 
 
 async def connect_voice(
@@ -537,6 +559,6 @@ async def connect_voice(
     except BaseException:
         if client and client.handle:
             await client.handle.close()
-        elif client and guild.voice_client is client:
+        elif client:
             await asyncio.shield(client.disconnect(force=True))
         raise

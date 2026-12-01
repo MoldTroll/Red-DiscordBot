@@ -37,7 +37,7 @@ def endpoint(monkeypatch):
     monkeypatch.setattr(discord.opus.Decoder, "get_opus_version", lambda: "test")
 
     def init_client(voice, bot, target):
-        voice.channel = target
+        voice._join_channel = voice.channel = target
         voice.handle = None
         voice.gateway = None
         voice.speakers = {}
@@ -104,6 +104,8 @@ async def test_cancel_playback_and_propagate_player_error(endpoint):
         playing = asyncio.create_task(handle.play_wav(wav_sample()))
         await asyncio.sleep(0)
         after = voice.play.call_args.kwargs["after"]
+        with pytest.raises(RuntimeError, match="already playing"):
+            await handle.play_wav(wav_sample())
         playing.cancel()
         with pytest.raises(asyncio.CancelledError):
             await playing
@@ -303,3 +305,35 @@ async def test_failed_close_retries_only_owned_disconnect(endpoint, replaced):
         replacement.disconnect.assert_not_called()
     else:
         assert attempts == 2 and endpoint.guild.voice_client is None
+
+
+async def test_replaced_client_is_cleaned_even_during_incomplete_join(endpoint):
+    connect = endpoint.connect.side_effect
+    replacement = Mock()
+    captured = None
+
+    async def interrupted_join(**kwargs):
+        nonlocal captured
+        captured = await connect(**kwargs)
+        captured._connection.is_connected = lambda: False
+        captured.channel = None
+        endpoint.guild.voice_client = replacement
+        raise OSError("gateway interrupted")
+
+    endpoint.connect.side_effect = interrupted_join
+    with pytest.raises(OSError, match="gateway interrupted"):
+        await transport.connect_voice(endpoint, AsyncMock())
+    captured._connection.disconnect.assert_awaited_once_with(force=True, wait=False)
+    assert endpoint.guild.voice_client is replacement
+    replacement.disconnect.assert_not_called()
+
+
+async def test_uncached_external_move_keeps_original_guild_ownership(endpoint):
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    handle.client.channel = None
+    try:
+        with pytest.raises(RuntimeError, match="disconnected"):
+            await handle.play_wav(wav_sample())
+    finally:
+        await handle.close()
+    assert endpoint.guild.voice_client is None
