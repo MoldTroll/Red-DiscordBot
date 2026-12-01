@@ -314,3 +314,66 @@ async def test_close_failure_reports_retry(cog, vc_ctx, monkeypatch, command):
         assert await cog.config.allowed_guilds() == []
     await callback(*args)
     assert close.await_count == 2
+
+
+async def test_revoke_handles_storage_failure_and_retry(cog, vc_ctx, monkeypatch):
+    await cog.allow.callback(cog, vc_ctx, 123)
+    driver = cog.config._driver
+    with monkeypatch.context() as patch:
+        patch.setattr(driver, "set", AsyncMock(side_effect=OSError()))
+        await cog.revoke.callback(cog, vc_ctx, 123)
+    assert 123 not in cog._allowed
+    assert "재시작 전에 revoke" in vc_ctx.send.await_args.args[0]
+    await cog.revoke.callback(cog, vc_ctx, 123)
+    assert await cog.config.allowed_guilds() == []
+
+
+async def test_revoke_during_stt_health_prevents_next_request(cog, vc_ctx, monkeypatch):
+    await cog.allow.callback(cog, vc_ctx, 123)
+    clients = SimpleNamespace(stt=AsyncMock(), tts=AsyncMock())
+
+    async def revoke():
+        await cog.revoke.callback(cog, vc_ctx, 123)
+
+    clients.stt.health.side_effect = revoke
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
+    await cog.start.callback(cog, vc_ctx)
+    clients.tts.health.assert_not_awaited()
+    vc_ctx.author.voice.channel.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mutation", ["allow", "revoke"])
+async def test_reload_waits_for_durable_permission_change(cog, vc_ctx, monkeypatch, mutation):
+    guild_id = vc_ctx.guild.id
+    if mutation == "revoke":
+        await cog.allow.callback(cog, vc_ctx, guild_id)
+    driver = cog.config._driver
+    original = driver.set
+    saving, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_save(*args, **kwargs):
+        saving.set()
+        await release.wait()
+        await original(*args, **kwargs)
+
+    monkeypatch.setattr(driver, "set", slow_save)
+    command = cog.bot.get_command("voicechat " + mutation)
+    write = asyncio.create_task(command.callback(cog, vc_ctx, guild_id))
+    await asyncio.wait_for(saving.wait(), 3)
+    removing = asyncio.create_task(cog.bot.remove_cog("VoiceChat"))
+    try:
+        async with asyncio.timeout(3):
+            while not cog._closing:
+                await asyncio.sleep(0)
+        assert not cog._is_allowed(guild_id)
+        assert not removing.done()
+    finally:
+        release.set()
+        await write
+        await removing
+        await voicechat.setup(cog.bot)
+    loaded = cog.bot.get_cog("VoiceChat")
+    assert loaded._is_allowed(guild_id) == (mutation == "allow")
+    with pytest.raises(commands.CheckFailure):
+        await cog.allow.callback(cog, vc_ctx, 999)
+    assert 999 not in await loaded.config.allowed_guilds()

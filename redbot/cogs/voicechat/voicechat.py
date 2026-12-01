@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -14,11 +15,13 @@ from .session import MAX_SESSIONS, SessionError, SessionManager
 from .settings import SettingsError, initialize, read_settings
 
 
+log = logging.getLogger("red.cogs.voicechat")
+
 NOTICE = (
     "음성 대화 수신을 시작합니다. 이 채널의 발화는 STT 서버로 전송됩니다. "
     "최근 2분 안의 전사 최대 20개를 임시 화자 표시·시각과 함께 메모리에 보관합니다. "
     "호출문이 감지되면 이 대화와 캐릭터 설정을 OpenAI에 보내고, "
-    "답변과 감정은 TTS 서버에 보내 음성으로 재생합니다. "
+    "답변과 감정은 TTS 서버에 보내며, CLOVA 백엔드 사용 시 NAVER Cloud CLOVA Dubbing에도 전송됩니다. "
     "관리자는 voicechat stop 명령으로 중지할 수 있습니다."
 )
 
@@ -31,7 +34,7 @@ class Services:
 
 
 async def _connect(channel, on_utterance):
-    # The transport is an independently packaged feature and is needed only at start.
+    # 별도로 배포하는 음성 전송 모듈은 수신을 시작할 때 불러온다.
     from .transport import connect_voice
 
     async def receive(user_id: int, pcm: bytes):
@@ -53,9 +56,10 @@ class VoiceChat(commands.Cog):
         )
         self._allowed = set()
         self._permissions_lock = asyncio.Lock()
+        self._closing = False
         self._pending = {}
         self._sessions = SessionManager(
-            self._allowed.__contains__,
+            self._is_allowed,
             _connect,
             self._reserve_request,
             can_process=self._can_process,
@@ -72,21 +76,26 @@ class VoiceChat(commands.Cog):
             auto_decompress=False,
         )
 
+    def _is_allowed(self, guild_id):
+        return not self._closing and guild_id in self._allowed
+
     async def cog_unload(self):
-        self._allowed.clear()
+        self._closing = True
         for cancelled in self._pending.values():
             cancelled.set()
         try:
             await self._sessions.close()
         finally:
+            async with self._permissions_lock:
+                self._allowed.clear()
             if self._http:
                 await self._http.close()
 
     async def red_delete_data_for_user(self, **kwargs):
-        """The cog stores guild permissions and aggregate usage on disk."""
+        """디스크에는 서버별 수신 허용 여부와 인스턴스 전체의 요청 횟수를 저장한다."""
 
     async def _reserve_request(self):
-        # Reserve before sending, including when a response times out or is cancelled.
+        # 응답 시간 초과나 취소도 사용량에 포함되도록 요청을 보내기 전에 사용 횟수를 올린다.
         async with self.config.budget() as budget:
             month = datetime.now(timezone.utc).strftime("%Y-%m")
             if month < budget["month"]:
@@ -142,6 +151,8 @@ class VoiceChat(commands.Cog):
         if not 0 < guild_id < 2**64:
             return await ctx.send("유효한 서버 ID를 입력하세요.")
         async with self._permissions_lock:
+            if self._closing:
+                raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
             allowed = self._allowed | {guild_id}
             await self.config.allowed_guilds.set(sorted(allowed))
             self._allowed.add(guild_id)
@@ -153,21 +164,29 @@ class VoiceChat(commands.Cog):
         """허용을 회수하고 연결 중이거나 처리 중인 음성 대화를 종료합니다."""
         await self._require_owner(ctx)
         async with self._permissions_lock:
+            if self._closing:
+                raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
             self._allowed.discard(guild_id)
             self._cancel_start(guild_id)
             stopping = asyncio.create_task(self._sessions.stop(guild_id))
+            saved = False
             try:
                 await self.config.allowed_guilds.set(sorted(self._allowed))
+                saved = True
+            except Exception as exc:
+                log.error("서버 허용 회수 저장 실패 (%s)", type(exc).__name__)
             finally:
                 try:
                     await stopping
                     disconnected = True
                 except SessionError:
                     disconnected = False
-        if disconnected:
-            await ctx.send(f"서버 {guild_id}의 수신 허용을 회수했습니다.")
-        else:
-            await ctx.send(f"서버 {guild_id}의 허용을 회수했습니다. 음성 연결 해제에 실패해 revoke를 다시 실행해야 합니다.")
+        message = f"서버 {guild_id}의 수신 허용을 회수했습니다."
+        if not saved:
+            message += " 허용 목록 저장에 실패했습니다. 재시작 전에 revoke를 다시 실행하세요."
+        if not disconnected:
+            message += " 음성 연결 해제에 실패했습니다. revoke로 해제를 다시 시도하세요."
+        await ctx.send(message)
 
     @voicechat.command()
     @commands.is_owner()
@@ -190,7 +209,7 @@ class VoiceChat(commands.Cog):
     async def start(self, ctx):
         """현재 음성 채널에 전송 범위를 알린 뒤 수신을 시작합니다."""
         guild_id = ctx.guild.id
-        if guild_id not in self._allowed:
+        if not self._is_allowed(guild_id):
             return await ctx.send("봇 오너가 이 서버의 수신을 허용해야 합니다.")
         channel = getattr(ctx.author.voice, "channel", None)
         if not isinstance(channel, discord.VoiceChannel):
@@ -211,6 +230,8 @@ class VoiceChat(commands.Cog):
             if cancelled.is_set():
                 return
             await services.stt.health()
+            if cancelled.is_set():
+                return
             await services.tts.health()
             if cancelled.is_set() or getattr(ctx.author.voice, "channel", None) != channel:
                 return
