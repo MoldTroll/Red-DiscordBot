@@ -445,8 +445,27 @@ class VoiceHandle:
 
     def _start_close(self):
         if self.closing is None:
-            self.closing = asyncio.create_task(self._close(), name="VoiceChat disconnect")
+            operation = self._close()
+        elif self.closing.done() and (
+            self.closing.cancelled() or self.closing.exception() is not None
+        ):
+            operation = self._retry_disconnect()
+        else:
+            return self.closing
+        self.closing = asyncio.create_task(operation, name="VoiceChat disconnect")
+        self.closing.add_done_callback(self._report_close_failure)
         return self.closing
+
+    @staticmethod
+    def _report_close_failure(task):
+        if not task.cancelled() and task.exception() is not None:
+            log.warning("VoiceChat disconnect failed")
+
+    async def _retry_disconnect(self):
+        # The worker, listener and player have already been stopped. Retry
+        # only the Discord leave, and only while this client owns the guild.
+        if self.channel.guild.voice_client is self.client:
+            await self.client.disconnect(force=True)
 
     async def close(self) -> None:
         """Stop capture and playback and release this handle's guild connection."""

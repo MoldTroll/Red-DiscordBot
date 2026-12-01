@@ -272,3 +272,34 @@ async def test_gateway_and_callback_logs_omit_private_payloads(endpoint, caplog)
     assert "VoiceChat utterance callback failed" in caplog.text
     assert secret not in caplog.text
     assert not any("websocket frame" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_failed_close_retries_only_owned_disconnect(endpoint, replaced):
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    voice = handle.client
+    original_disconnect = voice.disconnect
+    attempts = 0
+
+    async def transient_disconnect(*, force):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("temporary gateway failure")
+        await original_disconnect(force=force)
+
+    voice.disconnect = transient_disconnect
+    with pytest.raises(OSError, match="temporary gateway failure"):
+        await handle.close()
+    assert handle.pump.done() and handle.receiver.worker.done()
+    assert endpoint.guild.voice_client is voice
+    if replaced:
+        endpoint.guild.voice_client = replacement = Mock()
+    await asyncio.gather(handle.close(), handle.close())
+    await handle.close()
+    voice._connection.remove_socket_listener.assert_called_once()
+    if replaced:
+        assert attempts == 1 and endpoint.guild.voice_client is replacement
+        replacement.disconnect.assert_not_called()
+    else:
+        assert attempts == 2 and endpoint.guild.voice_client is None
