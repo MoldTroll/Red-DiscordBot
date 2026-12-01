@@ -96,7 +96,8 @@ class VoiceChat(commands.Cog):
 
     async def _reserve_request(self):
         # 응답 시간 초과나 취소도 사용량에 포함되도록 요청을 보내기 전에 사용 횟수를 올린다.
-        async with self.config.budget() as budget:
+        group = self.config.budget
+        async with group.get_lock(), group(acquire_lock=False) as budget:
             month = datetime.now(timezone.utc).strftime("%Y-%m")
             if month < budget["month"]:
                 return False
@@ -195,7 +196,8 @@ class VoiceChat(commands.Cog):
         await self._require_owner(ctx)
         if requests is not None and not 0 <= requests <= 20_000:
             return await ctx.send("월 요청 한도는 0~20000회로 지정하세요.")
-        async with self.config.budget() as budget:
+        group = self.config.budget
+        async with group.get_lock(), group(acquire_lock=False) as budget:
             if requests is not None:
                 budget["limit"] = requests
             month = datetime.now(timezone.utc).strftime("%Y-%m")

@@ -377,3 +377,21 @@ async def test_reload_waits_for_durable_permission_change(cog, vc_ctx, monkeypat
     with pytest.raises(commands.CheckFailure):
         await cog.allow.callback(cog, vc_ctx, 999)
     assert 999 not in await loaded.config.allowed_guilds()
+
+
+@pytest.mark.parametrize("action", ["reserve", "limit"])
+@pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
+async def test_budget_read_failure_releases_shared_lock(cog, vc_ctx, monkeypatch, action, failure):
+    lock = cog.config.budget.get_lock()
+    with monkeypatch.context() as patch:
+        patch.setattr(cog.config._driver, "get", AsyncMock(side_effect=failure))
+        operation = (
+            cog._reserve_request() if action == "reserve" else cog.limit.callback(cog, vc_ctx, 5)
+        )
+        with pytest.raises(failure):
+            await operation
+    assert not lock.locked()
+    async with asyncio.timeout(2):
+        await cog.limit.callback(cog, vc_ctx, 1)
+        assert await cog._reserve_request()
+        assert not await cog._reserve_request()
