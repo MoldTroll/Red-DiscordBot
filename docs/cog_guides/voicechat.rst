@@ -41,7 +41,7 @@ VoiceChat은 관리자가 수신을 시작한 음성 채널에서 대화를 듣�
      "openai_key_file": "secrets/openai.key"
    }
 
-이름과 별칭은 각 32자 이내이고 별칭은 최대 15개입니다. 모델은 Responses API의 구조화된 JSON 출력을 지원해야 합니다.
+이름과 별칭은 각 32자 이내이고 별칭은 최대 15개입니다. 모델 이름에는 공백을 넣지 마세요. 모델은 Responses API의 구조화된 JSON 출력을 지원해야 합니다.
 각 워커는 독립적으로 설치하고 실행할 수 있습니다. ``VOICE_HOST``\ 의 기본값은 loopback이고,
 ``VOICE_PORT``\ 는 STT 8765, TTS 8766입니다. 예시의 loopback은 Red를 실행하는 호스트를 가리킵니다.
 원격 워커에는 사설 VPN 주소 또는 TLS로 보호한 HTTPS 주소를 사용합니다. ML 라이브러리는 추론 워커에서만 사용합니다.

@@ -231,3 +231,9 @@ async def test_rejects_invalid_pcm_before_network_io(pcm):
 def test_worker_base_urls_cannot_carry_secrets(url):
     with pytest.raises(ServiceError):
         WorkerClient(None, url, "token")
+
+
+@pytest.mark.parametrize("model", [" model", "model ", "model\n", "model name"])
+def test_model_with_whitespace_is_rejected_before_network_io(model):
+    with pytest.raises(ServiceError):
+        CharacterEngine(None, "local-key", model)

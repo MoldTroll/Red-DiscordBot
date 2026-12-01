@@ -221,7 +221,12 @@ class CharacterEngine:
     def __init__(self, session: aiohttp.ClientSession, api_key: str, model: str):
         self.session = session
         self._key = _check_token(api_key)
-        if not isinstance(model, str) or not model.strip() or len(model) > 128:
+        if (
+            not isinstance(model, str)
+            or not model
+            or len(model) > 128
+            or any(c.isspace() for c in model)
+        ):
             raise ServiceError("A Responses API model is required.")
         self.model = model
 
