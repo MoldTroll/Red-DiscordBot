@@ -408,6 +408,26 @@ def open_file_from_tar(tar: tarfile.TarFile, arcname: str) -> Optional[IO[bytes]
     return fp
 
 
+def _is_reserved_windows_component(name: str) -> bool:
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(name)
+    # Before Python 3.13, pathlib only recognized reserved device names.
+    return ":" in name or name.endswith((" ", ".")) or Path(name).is_reserved()
+
+
+def _backup_data_filter(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo:
+    # Red backs up regular files. Older archives may also contain directory entries.
+    if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+        raise tarfile.FilterError("Expected a regular file or directory.")
+
+    path = Path(member.name)
+    if path.anchor or ".." in path.parts:
+        raise tarfile.FilterError("Expected a relative path without parent directory components.")
+    if os.name == "nt" and any(_is_reserved_windows_component(part) for part in path.parts):
+        raise tarfile.FilterError("Reserved Windows path.")
+    return tarfile.data_filter(member, destination)
+
+
 class RestoreInfo:
     STORAGE_BACKENDS = {
         BackendType.JSON: "JSON",
@@ -648,8 +668,7 @@ class RestoreInfo:
         self.storage_details = driver_cls.get_config_details()
 
     def extractall(self) -> None:
-        data_filter = getattr(tarfile, "data_filter", None)
-        if data_filter is None:
+        if getattr(tarfile, "data_filter", None) is None:
             self._error_and_exit(
                 "Backup restore requires Python's tarfile data filter. Update Python and retry."
             )
@@ -661,11 +680,12 @@ class RestoreInfo:
             progress_tracker = progress.track(to_extract, description="Extracting data")
             try:
                 self.tar.extractall(
-                    path=self.data_path, members=progress_tracker, filter=data_filter
+                    path=self.data_path, members=progress_tracker, filter=_backup_data_filter
                 )
             except tarfile.FilterError:
                 self._error_and_exit(
-                    "The tarfile data filter rejected a backup entry. "
+                    "The backup extraction policy rejected an entry. Only regular files and "
+                    "directories with safe relative paths can be restored. "
                     "The data directory may contain partially restored files."
                 )
 

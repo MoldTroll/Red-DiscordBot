@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import tarfile
 from unittest.mock import Mock
 
@@ -80,10 +81,34 @@ def test_rejected_entry_aborts_restore(tmp_path, save_config, monkeypatch):
     monkeypatch.setattr(tarfile.TarFile, "errorlevel", 0)
     result = restore_backup(tmp_path)
     assert result.exit_code == 1
-    assert "data filter rejected a backup entry" in result.output
+    assert "backup extraction policy rejected an entry" in result.output
     assert (tmp_path / "restored" / "empty").is_dir()
     assert not (tmp_path / "restored" / "core" / "settings.json").exists()
     save_config.assert_not_called()
+
+
+@requires_data_filter
+@pytest.mark.parametrize("entry_type", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.FIFOTYPE])
+def test_backup_filter_rejects_non_data_entries(tmp_path, entry_type):
+    member = tarfile.TarInfo("sample")
+    member.type = entry_type
+    with pytest.raises(tarfile.FilterError, match="regular file or directory"):
+        setup._backup_data_filter(member, str(tmp_path))
+
+
+@requires_data_filter
+def test_backup_filter_requires_relative_paths(tmp_path):
+    for name in (str(tmp_path / "data.json"), "core/../core/data.json"):
+        with pytest.raises(tarfile.FilterError, match="relative path"):
+            setup._backup_data_filter(tarfile.TarInfo(name), str(tmp_path))
+
+
+@requires_data_filter
+@pytest.mark.skipif(os.name != "nt", reason="Windows path rules")
+@pytest.mark.parametrize("name", ["C:sample", "core/data.", "core/file:stream", "core/NUL"])
+def test_backup_filter_rejects_windows_aliases(tmp_path, name):
+    with pytest.raises(tarfile.FilterError):
+        setup._backup_data_filter(tarfile.TarInfo(name), str(tmp_path))
 
 
 def test_restore_requires_data_filter(tmp_path, save_config, monkeypatch):
