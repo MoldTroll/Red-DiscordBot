@@ -69,29 +69,13 @@ class Reports(commands.Cog):
         if requester != "discord_deleted_user":
             return
 
-        all_reports = await self.config.custom("REPORT").all()
-
-        steps = 0
-        paths = []
-
-        # this doesn't use async iter intentionally due to the nested iterations
-        for guild_id_str, tickets in all_reports.items():
-            for ticket_number, ticket in tickets.items():
-                steps += 1
-                if not steps % 100:
-                    await asyncio.sleep(0)  # yield context
-
-            if ticket.get("report", {}).get("user_id", 0) == user_id:
-                paths.append((guild_id_str, ticket_number))
-
         async with self.config.custom("REPORT").all() as all_reports:
-            async for guild_id_str, ticket_number in AsyncIter(paths, steps=100):
-                r = all_reports[guild_id_str][ticket_number]["report"]
-                r["user_id"] = 0xDE1
-                # this might include EUD, and a report of a deleted user
-                # that's been unhandled for long enough for the
-                # user to be deleted and the bot receive a request like this...
-                r["report"] = "[REPORT DELETED DUE TO DISCORD REQUEST]"
+            tickets = (ticket for guild in all_reports.values() for ticket in guild.values())
+            async for ticket in AsyncIter(tickets, steps=100):
+                report = ticket.get("report", {})
+                if report.get("user_id") == user_id:
+                    report["user_id"] = 0xDE1
+                    report["report"] = "[REPORT DELETED DUE TO DISCORD REQUEST]"
 
     @property
     def tunnels(self):
@@ -234,9 +218,11 @@ class Reports(commands.Cog):
         except (discord.Forbidden, discord.HTTPException):
             return None
 
-        await self.config.custom("REPORT", guild.id, ticket_number).report.set(
-            {"user_id": author.id, "report": report}
-        )
+        # Deletion writes the whole REPORT group back after scanning it.
+        async with self.config.custom("REPORT").get_lock():
+            await self.config.custom("REPORT", guild.id, ticket_number).report.set(
+                {"user_id": author.id, "report": report}
+            )
         return ticket_number
 
     @commands.group(name="report", usage="[text]", invoke_without_command=True)
