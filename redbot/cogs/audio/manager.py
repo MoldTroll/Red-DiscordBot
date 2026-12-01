@@ -250,13 +250,13 @@ class ServerManager:
             yaml.safe_dump(data, f)
 
     async def _get_jar_args(self) -> Tuple[List[str], Optional[str]]:
-        (java_available, java_version) = await self._has_java()
+        java_available, java_version = await self._has_java()
 
         if not java_available:
-            if self._java_version is None:
+            if java_version is None:
                 extras = ""
             else:
-                version = ".".join(map(str, self._java_version))
+                version = ".".join(map(str, java_version))
                 extras = f" however you have version {version} (executable: {self._java_exc})"
             supported_versions = humanize_list(
                 list(map(str, version_pins.SUPPORTED_JAVA_VERSIONS)),
@@ -283,10 +283,7 @@ class ServerManager:
             )
         java_xms, java_xmx = list((await self._config.java.all()).values())
         match = re.match(r"^(\d+)([MG])$", java_xmx, flags=re.IGNORECASE)
-        command_args = [self._java_exc]
-        if self._java_version[0] < 12:
-            command_args.append("-Djdk.tls.client.protocols=TLSv1.2")
-        command_args.append(f"-Xms{java_xms}")
+        command_args = [self._java_exc, f"-Xms{java_xms}"]
         meta = 0, None
         invalid = None
         if match and (
