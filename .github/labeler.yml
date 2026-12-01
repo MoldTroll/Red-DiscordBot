@@ -327,6 +327,7 @@
   - tests/*/__init__.py
   # repository tools
   - tools/*
+  - tools/voice_services/**/*
 
 
 # "Category: RPC/ZMQ methods": []  # can't be matched by file patterns
