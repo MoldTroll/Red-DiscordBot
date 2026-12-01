@@ -529,7 +529,7 @@ class RestoreInfo:
     @functools.cached_property
     def restore_downloader(self) -> bool:
         if self._restore_downloader is not None:
-            return self.can_restore_downloader
+            return self._restore_downloader and self.can_restore_downloader
         return self.can_restore_downloader and click.confirm(
             "Do you want to restore 3rd-party repos and cogs installed through Downloader?",
             default=True,
@@ -972,8 +972,9 @@ def backup(instance: str, destination_folder: Path) -> None:
     "--no-prompt",
     "interactive",
     is_flag=True,
+    flag_value=False,
     default=True,
-    help="Don't ask for user input during the process. Most of the values",
+    help="Don't ask for user input during the process.",
 )
 @click.option(
     "--no-restore-downloader",
