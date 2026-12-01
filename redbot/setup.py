@@ -529,7 +529,7 @@ class RestoreInfo:
     @functools.cached_property
     def restore_downloader(self) -> bool:
         if self._restore_downloader is not None:
-            return self.can_restore_downloader
+            return self._restore_downloader and self.can_restore_downloader
         return self.can_restore_downloader and click.confirm(
             "Do you want to restore 3rd-party repos and cogs installed through Downloader?",
             default=True,
@@ -685,13 +685,14 @@ class RestoreInfo:
                 await _downloader._restore_from_backup()
             finally:
                 await driver_cls.teardown()
-        elif self.backup_version == 1:
-            self._info(
-                "Downloader's data isn't included in the backup file"
-                " - this backup was created with Red 3.5.24 or older."
-            )
         elif not self.can_restore_downloader:
-            self._warning("Downloader's data isn't included in the backup file.")
+            if self.backup_version == 1:
+                self._info(
+                    "Downloader's data isn't included in the backup file"
+                    " - this backup was created with Red 3.5.24 or older."
+                )
+            else:
+                self._warning("Downloader's data isn't included in the backup file.")
 
     async def run(
         self,
@@ -972,8 +973,9 @@ def backup(instance: str, destination_folder: Path) -> None:
     "--no-prompt",
     "interactive",
     is_flag=True,
+    flag_value=False,
     default=True,
-    help="Don't ask for user input during the process. Most of the values",
+    help="Don't ask for user input during the process.",
 )
 @click.option(
     "--no-restore-downloader",
