@@ -1,0 +1,4 @@
+aiohttp==3.14.5
+ctranslate2==4.9.1
+faster-whisper==1.2.1
+numpy>=1.24,<3
