@@ -685,13 +685,14 @@ class RestoreInfo:
                 await _downloader._restore_from_backup()
             finally:
                 await driver_cls.teardown()
-        elif self.backup_version == 1:
-            self._info(
-                "Downloader's data isn't included in the backup file"
-                " - this backup was created with Red 3.5.24 or older."
-            )
         elif not self.can_restore_downloader:
-            self._warning("Downloader's data isn't included in the backup file.")
+            if self.backup_version == 1:
+                self._info(
+                    "Downloader's data isn't included in the backup file"
+                    " - this backup was created with Red 3.5.24 or older."
+                )
+            else:
+                self._warning("Downloader's data isn't included in the backup file.")
 
     async def run(
         self,

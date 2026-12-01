@@ -1,7 +1,7 @@
 import io
 import json
-import runpy
 import tarfile
+from importlib.util import find_spec, module_from_spec
 
 import pytest
 from click.testing import CliRunner
@@ -10,7 +10,7 @@ from redbot.core import _downloader, data_manager
 
 
 @pytest.fixture
-def backup(tmp_path, has_repo_metadata):
+def backup(tmp_path, backup_version, has_repo_metadata):
     data_path = tmp_path / "restored"
     instance = {"DATA_PATH": str(data_path), "STORAGE_TYPE": "JSON", "STORAGE_DETAILS": {}}
     downloader_files = {
@@ -23,10 +23,11 @@ def backup(tmp_path, has_repo_metadata):
         ]
     files = {
         "instance.json": {"test": instance},
-        "backup_details.json": {"backup_version": 2},
         "core/settings.json": {"restored": True},
         **downloader_files,
     }
+    if backup_version == 2:
+        files["backup_details.json"] = {"backup_version": 2}
     backup = tmp_path / "backup.tar"
     with tarfile.open(backup, "w") as tar:
         for name, contents in files.items():
@@ -37,6 +38,7 @@ def backup(tmp_path, has_repo_metadata):
     return backup, data_path, downloader_files
 
 
+@pytest.mark.parametrize("backup_version", [1, 2], ids=["v1", "v2"])
 @pytest.mark.parametrize("has_repo_metadata", [True, False], ids=["with-repos", "without-repos"])
 @pytest.mark.parametrize(
     ("options", "answers", "want_restore"),
@@ -49,7 +51,15 @@ def backup(tmp_path, has_repo_metadata):
     ],
 )
 def test_downloader_restore_option(
-    tmp_path, mocker, monkeypatch, backup, has_repo_metadata, options, answers, want_restore
+    tmp_path,
+    mocker,
+    monkeypatch,
+    backup,
+    backup_version,
+    has_repo_metadata,
+    options,
+    answers,
+    want_restore,
 ):
     backup_path, data_path, downloader_files = backup
     # Setup reads the instance registry when the CLI module is loaded.
@@ -60,15 +70,23 @@ def test_downloader_restore_option(
     mocker.patch("redbot.core._cog_manager.CogManager")
     init_downloader = mocker.patch.object(_downloader, "_init_without_bot")
     restore_repos = mocker.patch.object(_downloader, "_restore_from_backup")
-    restore = runpy.run_module("redbot.setup")["restore"]
+    spec = find_spec("redbot.setup")
+    setup = module_from_spec(spec)
+    spec.loader.exec_module(setup)
 
-    result = CliRunner().invoke(restore, [*options, str(backup_path)], input=answers)
+    result = CliRunner().invoke(setup.restore, [*options, str(backup_path)], input=answers)
 
     assert result.exit_code == 0, result.output
     assert json.loads((data_path / "core/settings.json").read_text()) == {"restored": True}
     assert result.output.count("Do you want to restore 3rd-party repos") == (
         has_repo_metadata and not options
     )
+    missing = "Downloader's data isn't included in the backup file"
+    if has_repo_metadata:
+        assert missing not in result.output
+    else:
+        level = "INFO" if backup_version == 1 else "WARNING"
+        assert f"{level}: {missing}" in result.output
     should_restore = want_restore and has_repo_metadata
     for name in downloader_files:
         assert (data_path / name).exists() == should_restore
