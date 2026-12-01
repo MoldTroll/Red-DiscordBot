@@ -648,11 +648,26 @@ class RestoreInfo:
         self.storage_details = driver_cls.get_config_details()
 
     def extractall(self) -> None:
+        data_filter = getattr(tarfile, "data_filter", None)
+        if data_filter is None:
+            self._error_and_exit(
+                "Backup restore requires Python's tarfile data filter. Update Python and retry."
+            )
+
         to_extract = self.get_tar_members_to_extract()
+        # A filter rejection must abort the restore before the instance is registered.
+        self.tar.errorlevel = max(self.tar.errorlevel, 1)
         with detailed_progress(unit="files") as progress:
             progress_tracker = progress.track(to_extract, description="Extracting data")
-            # tar.errorlevel == 0 so errors are printed to stderr
-            self.tar.extractall(path=self.data_path, members=progress_tracker)
+            try:
+                self.tar.extractall(
+                    path=self.data_path, members=progress_tracker, filter=data_filter
+                )
+            except tarfile.FilterError:
+                self._error_and_exit(
+                    "The tarfile data filter rejected a backup entry. "
+                    "The data directory may contain partially restored files."
+                )
 
     def get_basic_config(self, use_json: bool = False) -> dict:
         default_dirs = deepcopy(data_manager.basic_config_default)
@@ -755,11 +770,6 @@ async def restore_instance(
     else:
         restore_downloader = not skip_downloader_restore
     with tar:
-        # The filter functionality exists on Python 3.11.4+.
-        # We'll use the value consistent with the 3.11's default
-        # since there's no reason we shouldn't trust the archive
-        # that we generated ourselves.
-        tar.extraction_filter = getattr(tarfile, "fully_trusted_filter", None)
         restore_info = RestoreInfo.from_tar(
             tar,
             restore_downloader=restore_downloader,

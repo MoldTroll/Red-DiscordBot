@@ -92,6 +92,11 @@ To make a backup, perform the following steps:
 Restoring backups
 *****************
 
+Restoring a backup requires Python's ``tarfile`` data extraction filter, available
+since Python 3.11.4. If the filter rejects an entry, the restore stops before
+registering the instance. Files already extracted remain in the data directory.
+Review those files and use an empty data directory when retrying the restore.
+
 Windows
 -------
 
