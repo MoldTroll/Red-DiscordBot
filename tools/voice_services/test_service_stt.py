@@ -1,22 +1,24 @@
-"""Loopback HTTP contract for the standalone Korean STT worker."""
+"""한국어 STT 워커의 루프백 HTTP 계약과 실행 설정을 검증한다."""
 
 import asyncio
 import io
 import logging
 import os
 import threading
+import traceback
 import unittest
 import wave
 from contextlib import ExitStack
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
-from service_stt import Config, create_app, load_transcriber
+from service_stt import MAX_TOKEN_BYTES, Config, create_app, load_transcriber
 
 
 TOKEN = "stt-test-secret"
@@ -57,7 +59,7 @@ class TestSTTContract(unittest.IsolatedAsyncioTestCase):
         transcribe.assert_not_called()
 
     async def test_invalid_header_octets_rejected_before_the_handler(self):
-        # The HTTP parser represents a non-UTF-8 header octet with surrogateescape.
+        # HTTP 파서는 UTF-8로 해석할 수 없는 헤더 바이트를 surrogateescape로 보존한다.
         app = create_app(Config(token=TOKEN), Mock())
         request = Mock()
         request.headers.getall.return_value = ["Bearer \udcff"]
@@ -67,7 +69,7 @@ class TestSTTContract(unittest.IsolatedAsyncioTestCase):
     async def test_mono_pcm_and_korean_transcript(self):
         transcribe = Mock(return_value="안녕하세요")
         client = await self.client(transcribe, max_seconds=1)
-        pcm = PCM * 5  # Exactly the one-second limit, excluding the WAV header.
+        pcm = PCM * 5  # WAV 헤더를 제외한 PCM 길이는 정확히 1초다.
         async with client.post("/transcribe", headers=WAV_HEADERS, data=wav(pcm)) as response:
             self.assertEqual(response.status, 200)
             self.assertEqual(await response.json(), {"text": "안녕하세요"})
@@ -167,6 +169,101 @@ class TestSTTContract(unittest.IsolatedAsyncioTestCase):
         for secret in (TOKEN, raw_marker.decode(), transcript, model_error):
             self.assertNotIn(secret, stream.getvalue())
             self.assertNotIn(secret, error_body)
+
+
+class TestSTTCredentials(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        model = directory / "model"
+        model.mkdir()
+        for name in ("model.bin", "config.json", "tokenizer.json"):
+            (model / name).touch()
+        self.token_file = directory / "private-token-location"
+        self.enterContext(patch.dict(os.environ, {"STT_MODEL": str(model)}, clear=True))
+
+    def assert_credentials_rejected(self):
+        with self.assertRaises(ValueError) as raised:
+            Config.from_env()
+        error = "".join(traceback.format_exception(raised.exception))
+        for private in (TOKEN, self.token_file.name, str(self.token_file)):
+            self.assertNotIn(private, error)
+
+    def test_token_file_with_optional_final_newline(self):
+        os.environ["VOICE_SERVICE_TOKEN_FILE"] = str(self.token_file)
+        for ending in (b"", b"\n", b"\r\n"):
+            with self.subTest(ending=ending):
+                content = TOKEN.encode("ascii") + ending
+                self.token_file.write_bytes(content)
+                config = Config.from_env()
+                self.assertEqual(config.token, TOKEN)
+                self.assertNotIn(TOKEN, repr(config))
+                self.assertNotIn(self.token_file.name, repr(config))
+                self.assertEqual(self.token_file.read_bytes(), content)
+
+    def test_invalid_token_file_contents(self):
+        os.environ["VOICE_SERVICE_TOKEN_FILE"] = str(self.token_file)
+        token = TOKEN.encode("ascii")
+        for content in (
+            b"",
+            b"\n",
+            token + b"\nnext",
+            token + b"\n\n",
+            token + b"\r\n\r\n",
+            token + b"\r",
+            b"\xef\xbb\xbf" + token,
+            token + "한".encode(),
+            b" " + token,
+            token + b" ",
+            token + b"\t",
+            token + b"\x00",
+            b"x" * (MAX_TOKEN_BYTES + 1),
+        ):
+            with self.subTest(content_length=len(content)):
+                self.token_file.write_bytes(content)
+                self.assert_credentials_rejected()
+                self.assertEqual(self.token_file.read_bytes(), content)
+
+    def test_missing_credentials_or_unusable_file(self):
+        self.assert_credentials_rejected()
+        os.environ["VOICE_SERVICE_TOKEN_FILE"] = ""
+        self.assert_credentials_rejected()
+        os.environ["VOICE_SERVICE_TOKEN_FILE"] = str(self.token_file)
+        self.assert_credentials_rejected()
+        self.assertFalse(self.token_file.exists())
+
+    def test_replaced_token_file_applies_only_to_the_next_start(self):
+        os.environ["VOICE_SERVICE_TOKEN_FILE"] = str(self.token_file)
+        self.token_file.write_bytes(TOKEN.encode("ascii"))
+        running = Config.from_env()
+        replacement = self.token_file.with_suffix(".new")
+        content = b"x" * MAX_TOKEN_BYTES + b"\r\n"
+        replacement.write_bytes(content)
+        replacement.replace(self.token_file)
+        self.assertEqual(running.token, TOKEN)
+        self.assertEqual(Config.from_env().token, "x" * MAX_TOKEN_BYTES)
+        self.assertEqual(self.token_file.read_bytes(), content)
+
+    def test_direct_token_remains_compatible(self):
+        os.environ["VOICE_SERVICE_TOKEN"] = TOKEN
+        config = Config.from_env()
+        self.assertEqual(config.token, TOKEN)
+        self.assertNotIn(TOKEN, repr(config))
+        for invalid in ("", " " + TOKEN, TOKEN + "\t", TOKEN + "\n", TOKEN + "한"):
+            with self.subTest(invalid=invalid):
+                os.environ["VOICE_SERVICE_TOKEN"] = invalid
+                self.assert_credentials_rejected()
+
+    def test_conflicting_sources_are_rejected_even_if_one_is_empty(self):
+        self.token_file.write_bytes(TOKEN.encode("ascii"))
+        for direct, path in (
+            (TOKEN, str(self.token_file)),
+            ("", str(self.token_file)),
+            (TOKEN, ""),
+        ):
+            with self.subTest(direct=direct, path_configured=bool(path)):
+                os.environ.update(VOICE_SERVICE_TOKEN=direct, VOICE_SERVICE_TOKEN_FILE=path)
+                self.assert_credentials_rejected()
+        self.assertEqual(self.token_file.read_bytes(), TOKEN.encode("ascii"))
 
 
 class TestSTTBackend(unittest.TestCase):

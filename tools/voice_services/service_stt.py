@@ -1,4 +1,4 @@
-"""Authenticated, local-model Korean speech transcription worker (Python 3.11+)."""
+"""로컬 모델로 한국어 발화를 전사하는 인증 HTTP 워커 (Python 3.11 이상)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,38 @@ from aiohttp import web
 SAMPLE_RATE = 16_000
 BYTES_PER_SECOND = SAMPLE_RATE * 2
 PCM_SUBTYPE = bytes.fromhex("01000000 0000 1000 8000 00aa00389b71")
+MAX_TOKEN_BYTES = 8190 - len("Bearer ")  # aiohttp 기본 헤더 값 길이에서 인증 접두사를 뺀다.
+
+
+def read_service_token() -> str:
+    """시작 시 파일 참조 또는 기존 환경 설정에서 인증 토큰 하나를 읽는다."""
+    path_value = os.environ.get("VOICE_SERVICE_TOKEN_FILE")
+    token = os.environ.get("VOICE_SERVICE_TOKEN")
+    if path_value is not None:
+        if token is not None:
+            raise ValueError(
+                "Configure only one of VOICE_SERVICE_TOKEN_FILE and VOICE_SERVICE_TOKEN"
+            )
+        try:
+            path = Path(path_value)
+            if not path.is_file():
+                raise OSError
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_TOKEN_BYTES + 3)
+            token = raw.removesuffix(b"\r\n" if raw.endswith(b"\r\n") else b"\n").decode("ascii")
+        except (OSError, ValueError):
+            raise ValueError(
+                "VOICE_SERVICE_TOKEN_FILE must be a readable ASCII token file"
+            ) from None
+    if (
+        not token
+        or len(token) > MAX_TOKEN_BYTES
+        or not token.isascii()
+        or not token.isprintable()
+        or " " in token
+    ):
+        raise ValueError("Configure a single printable ASCII token using VOICE_SERVICE_TOKEN_FILE")
+    return token
 
 
 @dataclass(frozen=True)
@@ -39,9 +71,7 @@ class Config:
                 raise ValueError(f"{name} must be a positive integer")
             return int(value)
 
-        token = os.environ.get("VOICE_SERVICE_TOKEN", "")
-        if not token or not token.isascii() or not token.isprintable() or " " in token:
-            raise ValueError("Set VOICE_SERVICE_TOKEN to a nonempty printable ASCII token")
+        token = read_service_token()
         host = os.environ.get("VOICE_HOST", "127.0.0.1")
         if not host.strip():
             raise ValueError("VOICE_HOST must contain a bind address")
@@ -74,7 +104,7 @@ class Config:
 
 
 def load_transcriber(config: Config) -> Callable[[bytes], str]:
-    # The worker only accepts a complete local model. Keep Hub clients offline too.
+    # 모델 파일은 모두 로컬에 있어야 한다. Hub 클라이언트의 네트워크 접근도 끈다.
     os.environ["HF_HUB_OFFLINE"] = "1"
     logging.getLogger("faster_whisper").disabled = True
     import numpy as np
@@ -104,8 +134,7 @@ def load_transcriber(config: Config) -> Callable[[bytes], str]:
         )
         return " ".join(s.text.strip() for s in segments if s.text.strip())
 
-    # Exercise both native backends before advertising readiness. VAD would
-    # discard the probe before the decoder ran if enabled for the second call.
+    # 무음 샘플을 VAD가 먼저 걸러 내므로 디코더는 VAD를 끄고 따로 점검한다.
     probe = np.zeros(SAMPLE_RATE, dtype=np.float32)
     get_speech_timestamps(probe)
     decode(probe, vad=False)
@@ -118,7 +147,7 @@ def load_transcriber(config: Config) -> Callable[[bytes], str]:
 
 
 def extract_pcm(wav: bytes, max_bytes: int) -> bytes:
-    """Validate the RIFF boundaries and extract a single packed PCM16 data chunk."""
+    """RIFF 청크 경계를 검증하고 PCM16 데이터 청크 하나를 반환한다."""
     if (
         len(wav) < 12
         or wav[:4] != b"RIFF"
@@ -143,7 +172,7 @@ def extract_pcm(wav: bytes, max_bytes: int) -> bytes:
             if have_format or size < 16:
                 raise web.HTTPBadRequest(text="Invalid WAV format chunk")
             codec, *audio_format = struct.unpack_from("<HHIIHH", wav, start)
-            if codec == 0xFFFE and size >= 40:  # WAVE_FORMAT_EXTENSIBLE with PCM subtype
+            if codec == 0xFFFE and size >= 40:  # WAVE_FORMAT_EXTENSIBLE의 PCM 하위 형식
                 extra, valid_bits = struct.unpack_from("<HH", wav, start + 16)
                 subtype = wav[start + 24 : start + 40]
                 if 22 <= extra <= size - 18 and valid_bits == 16 and subtype == PCM_SUBTYPE:
@@ -164,7 +193,7 @@ def extract_pcm(wav: bytes, max_bytes: int) -> bytes:
 
 def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Application:
     max_bytes = config.max_seconds * BYTES_PER_SECOND
-    body_limit = max_bytes + 65536  # Allow space for RIFF headers and metadata.
+    body_limit = max_bytes + 65536  # RIFF 헤더와 메타데이터 공간을 포함한다.
     slots = asyncio.BoundedSemaphore(config.max_concurrency)
 
     @web.middleware
@@ -188,7 +217,7 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
         try:
             return transcribe(pcm)
         except Exception:
-            # Native and model errors may contain inputs. Emit a fixed message only.
+            # 추론 오류에 입력이 포함될 수 있으므로 고정된 메시지만 기록한다.
             logging.getLogger(__name__).error("STT inference failed")
             return None
 
@@ -212,8 +241,7 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
             if pcm.count(0) == len(pcm):
                 return web.json_response({"text": ""})
             future = asyncio.get_running_loop().run_in_executor(None, run_inference, pcm)
-            # Cancelling an HTTP handler cannot stop native inference. The slot
-            # belongs to the running job until it finishes, even after disconnect.
+            # 연결이 끊겨도 네이티브 추론은 계속된다. 추론이 끝나야 슬롯을 반환한다.
             future.add_done_callback(lambda _: slots.release())
             result = await asyncio.shield(future)
             if result is None:
@@ -223,8 +251,7 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
             if future is None:
                 slots.release()
 
-    # Protocol parse errors may include raw request bytes. Suppress framework
-    # access and protocol logging even when run by an external AppRunner.
+    # HTTP 파싱 오류에 원문이 포함될 수 있다. 외부 AppRunner에서도 접근·프로토콜 로그를 끈다.
     protocol_logger = logging.getLogger("voice_stt.protocol")
     protocol_logger.disabled = True
     app = web.Application(
