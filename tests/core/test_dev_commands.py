@@ -152,6 +152,33 @@ def _get_dev_output(
     )
 
 
+@pytest.mark.parametrize(
+    "token,message,expected",
+    (
+        (
+            "Sample.Marker",
+            "Sample.Marker / SAMPLE.MARKER / sample.marker / Sample-Marker",
+            "[EXPUNGED] / [EXPUNGED] / [EXPUNGED] / Sample-Marker",
+        ),
+        ("Sample.Marker", "ordinary output", "ordinary output"),
+        ("", "ordinary output", "ordinary output"),
+        (None, "ordinary output", "ordinary output"),
+    ),
+)
+async def test_dev_output_masks_token_before_sending(
+    token: Optional[str], message: str, expected: str
+) -> None:
+    output = _get_dev_output("message", env={"message": message})
+    output.ctx.bot = MagicMock()
+    output.ctx.bot.http.token = token
+
+    await output.run_debug()
+    await output.send(tick=False)
+
+    pages = output.ctx.send_interactive.await_args.args[0]
+    assert list(pages) == [expected]
+
+
 async def _run_dev_output(
     monkeypatch: pytest.MonkeyPatch,
     source: str,
