@@ -4,11 +4,13 @@ import asyncio
 import io
 import struct
 import wave
+from importlib.metadata import requires
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
+from packaging.requirements import Requirement
 
 from redbot.cogs.voicechat import transport
 
@@ -187,3 +189,18 @@ def test_truncated_pcm_wav_propagates_read_error():
             source.read()
     finally:
         source.cleanup()
+
+
+def test_native_voice_packages_require_explicit_extra():
+    dependencies = [Requirement(spec) for spec in requires("Red-DiscordBot")]
+
+    def installed_with(extra):
+        return {
+            req.name.lower()
+            for req in dependencies
+            if req.marker is None or req.marker.evaluate({"extra": extra})
+        }
+
+    native = {"davey", "pynacl"}
+    assert native <= installed_with("voicechat")
+    assert not native.intersection(installed_with("dev"))

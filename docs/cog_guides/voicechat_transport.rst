@@ -25,7 +25,12 @@ a reply and ``await handle.close()`` to release the connection.
 Installation
 ------------
 
-In each bot's virtual environment, install the extra from the checkout containing
+The native path was tested with CPython 3.11 on Windows x64. The optional
+wheels were also resolved for CPython 3.11 on x86-64 Linux. On Windows x64,
+CPython 3.15 has no matching davey 0.1.7 wheel; use the verified 3.11
+combination for voice. The regular ``dev`` extra does not install voice libraries.
+
+In the bot's virtual environment, install the extra from the checkout containing
 this transport. On Debian or Ubuntu, install the distribution's ``libopus0``
 package. The Windows discord.py wheel includes an Opus DLL. From the checkout::
 
