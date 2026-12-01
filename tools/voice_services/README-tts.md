@@ -4,48 +4,60 @@
 
 ## CLOVA로 시작하기
 
-CLOVA 합성은 네이버에서 수행한다. 2 vCPU·4 GB 봇 VM에 워커를 함께 두면 두 인스턴스가 같은 주소와 토큰을 사용할 수 있다. 봇이 다른 VM에 있다면 아래 원격 연결 설정을 사용한다.
+CLOVA 합성은 네이버에서 수행한다. 봇 VM에 워커를 함께 두면 두 인스턴스가 같은 주소와 토큰을 사용할 수 있다. 봇이 다른 VM에 있다면 아래 원격 연결 설정을 사용한다.
 
 ```bash
-python3.11 -m venv ~/.venvs/red-tts
-source ~/.venvs/red-tts/bin/activate
+python3.11 -m venv .venv
+source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install --only-binary=:all: -r tools/voice_services/requirements-tts.txt
 python -m pip check
 ```
 
-네이버 클라우드 콘솔에서 애플리케이션의 CLOVA Voice 사용을 활성화한다. 서비스 관리자의 비밀 저장소 또는 워커 계정만 읽을 수 있는 환경 파일에 다음 값을 설정한다.
+네이버 클라우드 콘솔에서 애플리케이션의 CLOVA Voice 사용을 활성화한다. 운영자가 비밀 저장소에서 자격 증명을 각각 별도 파일로 제공하고 워커 서비스 계정에 읽기 권한을 부여한다. 환경 설정에는 파일 경로를 넣는다.
 
 | 환경 변수 | 값 또는 기본값 |
 | --- | --- |
 | `TTS_BACKEND` | `clova` (기본값) 또는 `qwen` |
-| `VOICE_SERVICE_TOKEN` | 필수. 봇과 이 TTS 워커가 공유하는 임의의 Bearer 토큰. 예를 들어 `openssl rand -hex 32`로 생성한다. |
+| `VOICE_SERVICE_TOKEN_FILE` | 필수. 봇과 TTS 워커가 공유하는 Bearer 토큰 파일 경로. |
 | `VOICE_HOST`, `VOICE_PORT` | 기본값 `127.0.0.1`, `8766` |
-| `CLOVA_CLIENT_ID`, `CLOVA_CLIENT_SECRET` | CLOVA 사용 시 워커에만 설정한다. |
+| `CLOVA_CLIENT_ID_FILE`, `CLOVA_CLIENT_SECRET_FILE` | CLOVA 클라이언트 ID 파일과 비밀 키 파일 경로. CLOVA 워커만 읽는다. |
 | `CLOVA_SPEAKER` | 기본값 `vara`. `vmikyung`, `vdain`, `vyuna`, `vgoeun`, `vdaeseong`도 네 감정을 지원한다. |
 | `TTS_MAX_REQUESTS_PER_MINUTE` | 기본값 `30`. 두 봇을 합쳐 한 워커 프로세스가 최근 60초간 수락할 합성 요청 수. |
-| `TTS_TIMEOUT_SECONDS` | 기본값 `60`. 합성 요청에 응답을 기다리는 최대 시간(초). |
+| `TTS_TIMEOUT_SECONDS` | 기본값 `60`. 합성 요청에 응답을 기다리는 최대 시간(초). 기본 Cog와 조합할 때 지원 범위는 1~60초다. Cog의 HTTP 제한 75초에 전송 시간을 남긴다. |
 
-환경을 로드한 뒤 가상환경의 Python으로 워커를 실행한다. 서비스 관리자를 사용하는 경우 같은 가상환경과 환경 변수를 지정한다.
+### 사람이 설정할 때
+
+가상 경로 예시인 `.data/tts/` 아래 파일 세 개를 운영자의 비밀 저장소나 볼륨으로 제공한다. Unix에서는 서비스 계정 소유의 0700 디렉터리와 0600 파일, Windows에서는 해당 계정만 읽을 수 있는 ACL을 사용한다. 파일마다 공백 없는 출력 가능한 ASCII 값 하나(1~4096바이트)를 저장한다. 마지막 LF 또는 CRLF 한 개는 허용한다. 예전 원문 환경 변수 `VOICE_SERVICE_TOKEN`, `CLOVA_CLIENT_ID`, `CLOVA_CLIENT_SECRET`를 쓰던 설치는 같은 값을 각 파일로 옮긴 후 해당 변수를 해제한다. 활성 백엔드의 원문 변수가 남아 있으면 설정 검사가 실패한다. Qwen은 워커 토큰 파일 하나만 요구한다.
+
+저장소 루트에서 아래 경로를 운영자가 준비한 경로로 바꾼다. 서비스 관리자로 실행할 때도 같은 작업 디렉터리와 경로를 지정한다. `--check-config`는 설정과 파일 접근을 검증하고 성공 시 0, 실패 시 0이 아닌 종료 코드를 반환한다. 이 단계에는 모델 로드·포트 바인딩·외부 합성이 없다.
 
 ```bash
-python tools/voice_services/service_tts.py
+export VOICE_SERVICE_TOKEN_FILE=.data/tts/worker-token
+export CLOVA_CLIENT_ID_FILE=.data/tts/client-id
+export CLOVA_CLIENT_SECRET_FILE=.data/tts/client-secret
+python tools/voice_services/service_tts.py --check-config && python tools/voice_services/service_tts.py
 ```
+
+### 위임한 자동화에서 설정할 때
+
+작업 지시에는 백엔드, 작업 디렉터리, 비밀 파일 경로, 바꿀 설정 이름만 전달한다. 자동화는 서비스 관리자의 최신 설정에서 위임받은 항목만 수정한다. 설정 파일이나 관리자가 버전 검사를 지원하면 처음 읽은 버전과 비교해 저장하고, 중간에 변경되었으면 최신값을 다시 읽어 적용한다. 기존 비밀 파일은 운영자가 관리한다. 워커는 기동 시 읽기만 하므로 파일 교체 후에는 재시작한다. 자동화도 같은 서비스 계정과 환경으로 `python tools/voice_services/service_tts.py --check-config`의 종료 코드를 확인한 뒤 기동하고 `GET /health`로 준비 상태를 확인한다. 이 패키지의 설정 진입점은 Python CLI다. 외부 실행기가 워커를 시작할 때도 같은 `*_FILE` 환경 변수를 전달한다.
 
 ## 로컬 GPU에서 Qwen 사용하기
 
-7950X·64 GB·RTX 5070 Ti 호스트가 원격 추론 후보라면 CUDA가 보이는 Linux 환경에 워커를 배치한다. 아래 예시는 Python 3.12와 공식 CUDA 12.8 wheel을 사용한다. 시스템 패키지 관리자로 SoX를 설치하고 `nvidia-smi`로 드라이버와 GPU를 확인한다. 패키지 설치 시 필요한 Python SoX 래퍼는 소스 배포를 사용한다. [Qwen 설치·API](https://github.com/QwenLM/Qwen3-TTS) · [PyTorch CUDA wheel](https://pytorch.org/get-started/previous-versions/)
+원격 추론용 워커는 지원되는 NVIDIA GPU와 CUDA 드라이버가 있는 호스트에 배치한다. 아래 예시는 Python 3.12와 공식 CUDA 12.8 wheel을 사용한다. 시스템 패키지 관리자로 SoX를 설치하고 `nvidia-smi`로 드라이버와 GPU를 확인한다. 패키지 설치 시 필요한 Python SoX 래퍼는 소스 배포를 사용한다. [Qwen 설치·API](https://github.com/QwenLM/Qwen3-TTS) · [PyTorch CUDA wheel](https://pytorch.org/get-started/previous-versions/)
 
 ```bash
-python3.12 -m venv ~/.venvs/red-tts-qwen
-source ~/.venvs/red-tts-qwen/bin/activate
+python3.12 -m venv .venv-qwen
+source .venv-qwen/bin/activate
 python -m pip install --upgrade pip
 python -m pip install --only-binary=:all: torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install --only-binary=:all: --no-binary=sox -r tools/voice_services/requirements-tts-local.txt
 python -m pip check
 python -c 'import torch; print(torch.cuda.is_available(), torch.version.cuda)'
 export TTS_BACKEND=qwen
-# VOICE_SERVICE_TOKEN 등 공통 환경 변수를 로드한다.
+export VOICE_SERVICE_TOKEN_FILE=.data/tts/worker-token
+python tools/voice_services/service_tts.py --check-config
 python tools/voice_services/service_tts.py
 ```
 
@@ -53,12 +65,16 @@ python tools/voice_services/service_tts.py
 
 ## Windows에서 직접 실행하기
 
-PowerShell에서도 같은 워커와 환경 변수를 사용한다. 저장소 루트에서 아래 명령으로 CLOVA용 환경을 만들고, 서비스 계정의 환경에 토큰과 CLOVA 키를 지정한 후 실행한다.
+PowerShell에서도 같은 워커와 환경 변수를 사용한다. 저장소 루트에서 아래 명령으로 CLOVA용 환경을 만들고, 서비스 계정이 읽을 수 있는 파일 경로로 설정을 검증한 후 실행한다.
 
 ```powershell
 py -3.11 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --only-binary=:all: -r tools/voice_services/requirements-tts.txt
-.\.venv\Scripts\python.exe tools/voice_services/service_tts.py
+$env:VOICE_SERVICE_TOKEN_FILE = '.data/tts/worker-token'
+$env:CLOVA_CLIENT_ID_FILE = '.data/tts/client-id'
+$env:CLOVA_CLIENT_SECRET_FILE = '.data/tts/client-secret'
+.\.venv\Scripts\python.exe tools/voice_services/service_tts.py --check-config
+if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe tools/voice_services/service_tts.py }
 ```
 
 Qwen용으로는 `py -3.12 -m venv .venv-qwen`으로 별도 환경을 만들고 위 GPU 설치 명령의 `python`을 `.\.venv-qwen\Scripts\python.exe`로 바꿔 실행한다. 서비스 계정의 PATH에서 `sox --version`과 `nvidia-smi`를 확인한 후 `$env:TTS_BACKEND = 'qwen'`으로 같은 스크립트를 실행한다.
@@ -71,7 +87,7 @@ Qwen용으로는 `py -3.12 -m venv .venv-qwen`으로 별도 환경을 만들고 
 
 ```bash
 TTS_URL=http://127.0.0.1:8766
-printf 'Authorization: Bearer %s\n' "$VOICE_SERVICE_TOKEN" |
+{ printf 'Authorization: Bearer '; tr -d '\r\n' < "$VOICE_SERVICE_TOKEN_FILE"; printf '\n'; } |
   curl --fail --silent --show-error -H @- "$TTS_URL/health"
 ```
 
@@ -87,7 +103,7 @@ printf 'Authorization: Bearer %s\n' "$VOICE_SERVICE_TOKEN" |
 아래 명령은 실제 합성을 한 건 요청한다. CLOVA로 실행하면 과금될 수 있다. 성공 시 `audio/wav`에 mono signed PCM16이 들어 있으며 CLOVA 샘플레이트는 24 kHz다. 두 백엔드 모두 WAV 파일을 최대 8 MiB, 재생 길이를 최대 120초로 제한한다. 봇에서도 같은 수신·재생 한도를 사용한다. 합성 대기시간(기본 60초)에 네트워크 전송 여유를 더해 클라이언트의 HTTP 타임아웃을 설정하고, 재생에는 반환한 WAV 길이에 맞는 별도 시간을 허용한다.
 
 ```bash
-printf 'Authorization: Bearer %s\n' "$VOICE_SERVICE_TOKEN" |
+{ printf 'Authorization: Bearer '; tr -d '\r\n' < "$VOICE_SERVICE_TOKEN_FILE"; printf '\n'; } |
   curl --fail --silent --show-error "$TTS_URL/synthesize" \
   -H @- \
   -H 'Content-Type: application/json' \

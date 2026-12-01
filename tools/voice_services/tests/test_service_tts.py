@@ -1,4 +1,4 @@
-"""Run with python -m unittest discover -s tools/voice_services/tests -p test_service_tts.py."""
+"""한국어 TTS 워커의 설정, 모의 HTTP 합성 및 WAV 검증을 점검한다."""
 
 import asyncio
 import importlib.util
@@ -7,6 +7,7 @@ import logging
 import os
 import struct
 import sys
+import tempfile
 import threading
 import unittest
 import wave
@@ -38,9 +39,69 @@ def audio(frames=3, width=2):
     return stream.getvalue()
 
 
+def credential_files(directory):
+    settings = {}
+    for name, value in ENV.items():
+        path = Path(directory, name)
+        path.write_bytes(value.encode("ascii"))
+        settings[f"{name}_FILE"] = str(path)
+    return settings
+
+
 class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.files = credential_files(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_secret_files_and_line_endings(self):
+        path = Path(self.files["VOICE_SERVICE_TOKEN_FILE"])
+        for ending in (b"", b"\n", b"\r\n"):
+            with self.subTest(ending=ending), patch.dict(os.environ, self.files, clear=True):
+                path.write_bytes(b"mock-token" + ending)
+                self.assertEqual(tts.Config.from_env().token, "mock-token")
+        for invalid in (
+            b"",
+            b"\r",
+            b"mock token",
+            b"mock\nsecond",
+            b"mock\n\n",
+            b"\xff",
+            b"x" * 4097,
+        ):
+            path.write_bytes(invalid)
+            with self.subTest(size=len(invalid)), patch.dict(os.environ, self.files, clear=True):
+                with self.assertRaisesRegex(ValueError, "VOICE_SERVICE_TOKEN_FILE"):
+                    tts.Config.from_env()
+
+    def test_cli_checks_files_without_loading_backend_or_binding_port(self):
+        config = {
+            "TTS_BACKEND": "qwen",
+            "VOICE_SERVICE_TOKEN_FILE": self.files["VOICE_SERVICE_TOKEN_FILE"],
+        }
+        with patch.dict(os.environ, config, clear=True), patch.object(
+            sys, "argv", ["service_tts.py", "--check-config"]
+        ):
+            with patch.object(tts, "create_app") as create, patch("builtins.print") as output:
+                tts.main()
+                create.assert_not_called()
+                output.assert_called_once_with("TTS 설정을 확인했습니다.")
+
+    def test_read_error_and_raw_setting_never_disclose_a_value_or_path(self):
+        for updates in (
+            {"VOICE_SERVICE_TOKEN_FILE": str(Path(self.files["VOICE_SERVICE_TOKEN_FILE"]).parent)},
+            {"VOICE_SERVICE_TOKEN_FILE": self.files["VOICE_SERVICE_TOKEN_FILE"] + "-missing"},
+            {"VOICE_SERVICE_TOKEN": "legacy-private-marker"},
+            {"VOICE_SERVICE_TOKEN": "legacy-private-marker", "VOICE_SERVICE_TOKEN_FILE": ""},
+        ):
+            with self.subTest(names=list(updates)), patch.dict(
+                os.environ, {**self.files, **updates}, clear=True
+            ):
+                with self.assertRaisesRegex(ValueError, "VOICE_SERVICE_TOKEN_FILE") as error:
+                    tts.Config.from_env()
+                self.assertNotIn("legacy-private-marker", str(error.exception))
+                self.assertNotIn(self.files["VOICE_SERVICE_TOKEN_FILE"], str(error.exception))
+
     def test_defaults_and_secret_representation(self):
-        with patch.dict(os.environ, ENV, clear=True):
+        with patch.dict(os.environ, self.files, clear=True):
             config = tts.Config.from_env()
         self.assertEqual(
             (config.host, config.port, config.backend, config.speaker),
@@ -50,25 +111,33 @@ class ConfigTests(unittest.TestCase):
 
     def test_reject_incomplete_or_incompatible_settings(self):
         for key, value in (
-            ("VOICE_SERVICE_TOKEN", ""),
-            ("CLOVA_CLIENT_SECRET", ""),
+            ("VOICE_SERVICE_TOKEN_FILE", ""),
+            ("CLOVA_CLIENT_SECRET_FILE", ""),
             ("CLOVA_SPEAKER", "nara"),
             ("VOICE_PORT", "65536"),
             ("TTS_MAX_REQUESTS_PER_MINUTE", "0"),
             ("TTS_TIMEOUT_SECONDS", "x"),
         ):
-            with self.subTest(key=key), patch.dict(os.environ, {**ENV, key: value}, clear=True):
+            with self.subTest(key=key), patch.dict(
+                os.environ, {**self.files, key: value}, clear=True
+            ):
                 with self.assertRaises(ValueError):
                     tts.Config.from_env()
         with patch.dict(
-            os.environ, {"VOICE_SERVICE_TOKEN": "test-token", "TTS_BACKEND": "qwen"}, clear=True
+            os.environ,
+            {
+                "VOICE_SERVICE_TOKEN_FILE": self.files["VOICE_SERVICE_TOKEN_FILE"],
+                "TTS_BACKEND": "qwen",
+            },
+            clear=True,
         ):
             self.assertEqual(tts.Config.from_env().backend, "qwen")
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        with patch.dict(os.environ, ENV, clear=True):
+        files = credential_files(self.enterContext(tempfile.TemporaryDirectory()))
+        with patch.dict(os.environ, files, clear=True):
             self.config = tts.Config.from_env()
         self.calls = []
         self.response_status = 200

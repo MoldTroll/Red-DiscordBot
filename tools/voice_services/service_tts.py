@@ -1,5 +1,6 @@
-"""Standalone Korean text-to-speech worker. See README-tts.md for configuration."""
+"""한국어 음성 합성 워커. 설정 절차는 README-tts.md를 참고한다."""
 
+import argparse
 import asyncio
 import hmac
 import io
@@ -7,6 +8,7 @@ import json
 import logging
 import math
 import os
+import stat
 import struct
 import time
 import wave
@@ -41,10 +43,26 @@ def positive_int(name, default):
 
 
 def credential(name):
-    value = os.environ.get(name, "")
-    if not value or not value.isascii() or any(not (33 <= ord(c) <= 126) for c in value):
-        raise ValueError(f"{name} must contain visible ASCII characters without spaces")
-    return value
+    path_setting = f"{name}_FILE"
+    if name in os.environ:
+        raise ValueError(f"원문 환경 변수 {name}을 해제하고 {path_setting}을 설정하세요")
+    path = os.environ.get(path_setting)
+    if not path:
+        raise ValueError(f"{path_setting}에 자격 증명 파일 경로를 설정하세요")
+
+    # FIFO 등 특수 파일에서 시작 절차가 멈추지 않도록 열린 파일의 종류를 확인한다.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        with os.fdopen(os.open(path, flags), "rb") as secret:
+            if not stat.S_ISREG(os.fstat(secret.fileno()).st_mode):
+                raise ValueError
+            data = secret.read(4099)
+    except (OSError, ValueError):
+        raise ValueError(f"{path_setting}에서 일반 파일을 읽을 수 없습니다") from None
+    value = data[:-2] if data.endswith(b"\r\n") else data.removesuffix(b"\n")
+    if not 1 <= len(value) <= 4096 or any(c < 33 or c > 126 for c in value):
+        raise ValueError(f"{path_setting}에는 공백 없는 ASCII 값 한 줄이 필요합니다 (최대 4096바이트)")
+    return value.decode("ascii")
 
 
 @dataclass(frozen=True)
@@ -98,7 +116,7 @@ def pcm16_wav(frames, rate):
 
 
 def clova_wav(data):
-    """Extract complete mono PCM16 frames and discard any provider metadata."""
+    """공급자 메타데이터를 제외하고 온전한 모노 PCM16 프레임을 반환한다."""
     if (
         data[:4] != b"RIFF"
         or data[8:12] != b"WAVE"
@@ -256,7 +274,7 @@ def create_app(config, backend=None):
     def release_slot(task):
         nonlocal active
         if not task.cancelled():
-            task.exception()  # Observe late failures without logging private provider details.
+            task.exception()  # 요청 종료 후 발생한 예외도 공급자 정보를 기록하지 않고 회수한다.
         active = None
 
     async def health(request):
@@ -291,7 +309,7 @@ def create_app(config, backend=None):
         except UnicodeEncodeError:
             return error(400, "Invalid Unicode text")
 
-        # All admission checks and the reservation run without yielding on the event loop.
+        # 동시 요청이 같은 슬롯을 예약하지 않도록 검사와 예약 사이에 제어권을 넘기지 않는다.
         if active is not None:
             return error(429, "Synthesis is busy", {"Retry-After": "1"})
         now = time.monotonic()
@@ -306,7 +324,7 @@ def create_app(config, backend=None):
         else:
             work = backend.synthesize(text, tone)
         active = asyncio.create_task(work)
-        # Keep the slot while GPU work finishes after an HTTP timeout or disconnect.
+        # HTTP 요청이 끝나도 진행 중인 GPU 작업이 완료될 때까지 슬롯을 유지한다.
         active.add_done_callback(release_slot)
         try:
             result = await asyncio.wait_for(asyncio.shield(active), timeout=config.timeout)
@@ -325,11 +343,21 @@ def create_app(config, backend=None):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="설정과 자격 증명 파일을 검증한 뒤 종료합니다",
+    )
+    args = parser.parse_args()
     try:
         config = Config.from_env()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    # aiohttp's low-level HTTP parser can otherwise log the contents of malformed requests.
+    if args.check_config:
+        print("TTS 설정을 확인했습니다.")
+        return
+    # aiohttp 파서가 잘못된 요청 내용을 그대로 기록하는 것을 막는다.
     logging.getLogger("aiohttp.server").disabled = True
     web.run_app(create_app(config), host=config.host, port=config.port, access_log=None)
 
