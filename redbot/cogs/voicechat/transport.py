@@ -41,9 +41,8 @@ def _omit_voice_frames(record: logging.LogRecord) -> bool:
     return True
 
 
-def _decrypt_packet(packet: bytes, key: bytes, session, user_id: int) -> bytes:
-    """RTP 헤더와 페이로드를 인증한 뒤 해당 화자의 DAVE 프레임을 복호화한다."""
-    import davey
+def _authenticate_packet(packet: bytes, key: bytes) -> bytes:
+    """RTP 헤더와 페이로드를 인증하고 지터 버퍼에 넣을 DAVE 프레임을 추출한다."""
     from nacl.secret import Aead
 
     if len(packet) < 12 or packet[0] >> 6 != 2 or packet[1] & 0x7F != 120:
@@ -66,8 +65,15 @@ def _decrypt_packet(packet: bytes, key: bytes, session, user_id: int) -> bytes:
             raise ValueError("Invalid RTP padding")
         payload = payload[:-padding]
     frame = payload[extension_len:]
-    if not session.ready or not frame.endswith(b"\xfa\xfa"):
+    if not frame.endswith(b"\xfa\xfa"):
         raise ValueError("Expected a DAVE audio frame")
+    return frame
+
+
+def _decrypt_frame(frame: bytes, session, user_id: int) -> bytes:
+    """지터 버퍼가 정렬한 프레임을 해당 화자의 키로 복호화한다."""
+    import davey
+
     opus = session.decrypt(user_id, davey.MediaType.audio, frame)
     # 키 전환 중에는 davey가 DAVE 형식이 아닌 프레임을 그대로 반환할 수 있다.
     if not opus or opus == frame:
@@ -92,6 +98,8 @@ class _Stream:
     ssrc: int
     last_received: float
     highest: int
+    session: object
+    epoch_authenticator: bytes
     decoder: discord.opus.Decoder = field(default_factory=lambda: discord.opus.Decoder())
     pending: dict[int, tuple[float, bytes]] = field(default_factory=dict)
     played: int | None = None
@@ -99,23 +107,37 @@ class _Stream:
     last_voice: float = 0
     rate_state: tuple | None = None
 
+    def matches(self, ssrc, session):
+        # 같은 세션 객체를 재초기화해도 새 MLS 그룹의 인증값은 달라진다.
+        return (
+            self.ssrc == ssrc
+            and self.session is session
+            and self.epoch_authenticator == session.get_epoch_authenticator()
+        )
+
 
 class _Receiver:
     """이벤트 루프에서 화자별 코덱, 지터 버퍼와 발화 분할 상태를 관리한다."""
 
-    def __init__(self, channel, on_utterance: UtteranceCallback):
-        self.channel = channel
+    def __init__(self, handle, on_utterance: UtteranceCallback):
+        self.handle = handle
+        self.channel = handle.channel
         self.callback = on_utterance
         self.streams: dict[int, _Stream] = {}
         self.utterances = asyncio.Queue(maxsize=_MAX_UTTERANCES)
+        self.closed = False
         self.worker = asyncio.create_task(self._deliver(), name="VoiceChat utterances")
 
     async def _deliver(self):
-        while True:
+        while not self.closed:
             user_id, pcm = await self.utterances.get()
             try:
-                if _human_in_channel(self.channel, user_id):
+                if self.handle._can_listen() and _human_in_channel(self.channel, user_id):
                     await self.callback(user_id, pcm)
+            except asyncio.CancelledError:
+                # 콜백이 기다리던 하위 작업만 취소됐으면 다음 발화를 계속 처리한다.
+                if self.worker.cancelling():
+                    raise
             except Exception:
                 log.warning("VoiceChat utterance callback failed")
 
@@ -125,34 +147,55 @@ class _Receiver:
                 self.utterances.put_nowait((user_id, bytes(stream.pcm)))
             stream.pcm.clear()
 
-    def feed(self, user_id, ssrc, sequence, opus, now):
-        if not _human_in_channel(self.channel, user_id):
+    def _session_for(self, user_id, ssrc):
+        client = self.handle.client
+        if (
+            self.handle._can_listen()
+            and client.speakers.get(ssrc) == user_id
+            and _human_in_channel(self.channel, user_id)
+        ):
+            return client._connection.dave_session
+        return None
+
+    def feed(self, user_id, ssrc, sequence, frame, now):
+        session = self._session_for(user_id, ssrc)
+        if session is None:
             self.streams.pop(user_id, None)
             return
         stream = self.streams.get(user_id)
-        if stream is None or stream.ssrc != ssrc or now - stream.last_received >= _SILENCE:
+        if stream is not None and not stream.matches(ssrc, session):
+            del self.streams[user_id]
+            stream = None
+        if stream is None or now - stream.last_received >= _SILENCE:
             if stream is None and len(self.streams) >= _MAX_SPEAKERS:
                 return
-            if stream is not None and stream.ssrc == ssrc:
+            if stream is not None:
                 self._drain(user_id, stream, now)
                 self._finish(user_id, stream)
-            stream = self.streams[user_id] = _Stream(ssrc, now, sequence)
+            stream = self.streams[user_id] = _Stream(
+                ssrc, now, sequence, session, session.get_epoch_authenticator()
+            )
         # 화자의 최근 순번을 기준으로 16비트 RTP 순번의 순환을 보정한다.
         pos = stream.highest + ((sequence - stream.highest + 32768) % 65536 - 32768)
         if (stream.played is not None and pos <= stream.played) or pos in stream.pending:
             return
         stream.highest = max(pos, stream.highest)
-        stream.pending[pos] = (now, opus)
+        stream.pending[pos] = (now, frame)
         stream.last_received = now
         self._drain(user_id, stream, now)
 
     def _drain(self, user_id, stream, now):
         while stream.pending:
             pos = min(stream.pending)
-            received, opus = stream.pending[pos]
+            received, frame = stream.pending[pos]
             if now - received < _JITTER and len(stream.pending) < _MAX_PENDING:
                 return
             del stream.pending[pos]
+            try:
+                opus = _decrypt_frame(frame, stream.session, user_id)
+            except Exception:
+                # 해당 화자와 현재 에포크로 복호화할 수 없는 프레임을 버린다.
+                continue
             gap = 0 if stream.played is None else pos - stream.played - 1
             stream.played = pos
             try:
@@ -190,7 +233,8 @@ class _Receiver:
 
     def tick(self, now):
         for user_id, stream in list(self.streams.items()):
-            if not _human_in_channel(self.channel, user_id):
+            session = self._session_for(user_id, stream.ssrc)
+            if session is None or not stream.matches(stream.ssrc, session):
                 del self.streams[user_id]
                 continue
             self._drain(user_id, stream, now)
@@ -205,6 +249,7 @@ class _Receiver:
             self.utterances.get_nowait()
 
     async def close(self):
+        self.closed = True
         self.reset()
         self.worker.cancel()
         await asyncio.gather(self.worker, return_exceptions=True)
@@ -264,17 +309,26 @@ class _VoiceState(VoiceConnectionState):
         super().__init__(client, hook=hook)
         self._leave_lock = asyncio.Lock()
         self._leave_error = None
-        self._wait_for_leave = False
 
     async def disconnect(self, *, force=True, cleanup=True, wait=False):
         async with self._leave_lock:
             if not force and not self.is_connected():
                 return
             self._leave_error = None
-            self._wait_for_leave = wait and not self._inside_runner()
-            # discord.py가 퇴장 오류를 무시하므로 소켓 정리가 끝난 뒤 호출자에게 전달한다.
-            await super().disconnect(force=force, cleanup=cleanup, wait=False)
-            if self._leave_error is not None:
+            try:
+                if cleanup and self._runner is not None and not self._inside_runner():
+                    # 4015를 받은 폴러는 reconnect=False여도 입장을 다시 요청한다.
+                    # 퇴장 요청 전에 진행 중인 재입장까지 종료한다.
+                    self._runner.cancel()
+                    await asyncio.gather(self._runner, return_exceptions=True)
+            finally:
+                # 폴러 대기가 취소돼도 길드에 퇴장을 요청하고 소켓을 닫는다.
+                await super().disconnect(force=force, cleanup=cleanup, wait=False)
+            # 내부 폴러나 핸드셰이크가 종료를 요청하면 기존 작업의 결과를 보존한다.
+            # cleanup은 확인 실패 시 소유권을 유지하므로 핸들이 퇴장을 재시도할 수 있다.
+            if self._leave_error is not None and (
+                wait or isinstance(self._leave_error, asyncio.CancelledError)
+            ):
                 raise self._leave_error
 
     async def _voice_disconnect(self):
@@ -286,11 +340,8 @@ class _VoiceState(VoiceConnectionState):
         self._disconnected.clear()
         try:
             await self.guild.change_voice_state(channel=None)
-            if (
-                self._wait_for_leave
-                and self.guild.me is not None
-                and self.guild.me.voice is not None
-            ):
+            # 확인 응답은 별도 길드 게이트웨이에서 온다. 음성 폴러도 이를 기다릴 수 있다.
+            if self.guild.me is not None and self.guild.me.voice is not None:
                 await asyncio.wait_for(self._disconnected.wait(), self.timeout)
         except (Exception, asyncio.CancelledError) as exc:
             # 여기서 예외가 전파되면 discord.py가 웹소켓 닫기를 건너뛴다.
@@ -390,7 +441,7 @@ class VoiceHandle:
     def __init__(self, channel, client, on_utterance):
         self.channel = channel
         self.client = client
-        self.receiver = _Receiver(channel, on_utterance)
+        self.receiver = _Receiver(self, on_utterance)
         self.packets = queue.Queue(maxsize=128)
         self.closing = None
         self.playback = None
@@ -412,19 +463,30 @@ class VoiceHandle:
             self.channel.guild.voice_client is self.client and self.client.channel == self.channel
         )
 
+    def _can_listen(self):
+        member = self.channel.guild.me
+        voice = member.voice if member else None
+        return (
+            self.closing is None
+            and self._owned()
+            and self.client.is_connected()
+            and voice is not None
+            and voice.channel == self.channel
+            and not (voice.deaf or voice.self_deaf)
+            and self.client._connection.can_encrypt
+        )
+
     async def _receive(self):
         try:
             while self._owned() and self.client.is_connected():
                 now = time.monotonic()
                 state = self.client._connection
-                own_voice = self.channel.guild.me.voice
-                if own_voice is not None and own_voice.channel != self.channel:
+                member = self.channel.guild.me
+                if member is None or (
+                    member.voice is not None and member.voice.channel != self.channel
+                ):
                     break
-                listening = (
-                    own_voice is not None
-                    and not (own_voice.deaf or own_voice.self_deaf)
-                    and state.can_encrypt
-                )
+                listening = self._can_listen()
                 if not listening:
                     self.receiver.reset()
                 for _ in range(128):
@@ -439,13 +501,11 @@ class VoiceHandle:
                     if user_id is None or not _human_in_channel(self.channel, user_id):
                         continue
                     try:
-                        opus = _decrypt_packet(
-                            data, bytes(state.secret_key), state.dave_session, user_id
-                        )
+                        frame = _authenticate_packet(data, bytes(state.secret_key))
                     except Exception:
                         # 인증에 실패했거나 통화 중 키가 바뀐 패킷을 버린다.
                         continue
-                    self.receiver.feed(user_id, ssrc, sequence, opus, received)
+                    self.receiver.feed(user_id, ssrc, sequence, frame, received)
                 self.receiver.tick(now)
                 await asyncio.sleep(0.02)
         except Exception:
@@ -596,7 +656,9 @@ async def connect_voice(
                     await client.handle.close()
                 else:
                     await asyncio.shield(client.disconnect(force=True))
-            except BaseException:
+            except asyncio.CancelledError:
                 client.failed_join = True
                 raise
+            except Exception:
+                client.failed_join = True
         raise

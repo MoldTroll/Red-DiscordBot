@@ -51,7 +51,9 @@ DAVE and voice ownership
 Discord uses DAVE frame encryption in ordinary guild calls. The pinned gateway
 handles MLS negotiation. The receiver authenticates the RTP packet with
 XChaCha20-Poly1305, maps its SSRC to the user reported by the voice gateway,
-then decrypts the DAVE frame with that user's session key before Opus decoding.
+and reorders the authenticated frames in that speaker's jitter window before
+DAVE decryption and Opus decoding. A change of speaker, SSRC, DAVE session or
+MLS epoch discards frames still buffered under the previous mapping.
 A missing key or failed authentication drops the frame. Playback requires a
 ready DAVE session. Stage channels are outside the transport's scope.
 
@@ -74,11 +76,16 @@ the connection is free. A failed disconnect can be retried through the same
 handle while it still owns the connection. On a send error or missing leave
 acknowledgment, capture and the local voice socket are stopped. If the original
 join also failed before returning a handle, a new join can retry that client's
-leave after checking for other owners.
+leave after checking for other owners. The caller receives the original join
+error or cancellation even if cleanup also fails.
 
 The bot joins with its microphone and headphones enabled. A server mute or
 self-mute prevents the muted member's audio from being accepted. Bot accounts
 are ignored. Deafening the bot suspends reception and discards buffered speech.
+Immediately before delivering an utterance, the transport checks that the bot
+still owns the connection, can listen and has a ready DAVE session, and that the
+speaker is still eligible. Cancellation inside one callback allows the next
+utterance to be delivered.
 The bot respects Discord voice-state settings. A physical headset mute that
 sends no speech has no separate Discord event.
 
@@ -114,7 +121,7 @@ Install the test-only signing library in the development environment and run::
 
 An automation can run these checks in a disposable environment without logging
 in to Discord or calling a worker. Record the commit, package versions and
-test counts. Check that both tests in ``test_voicechat_dave.py`` passed, since
+test counts. Check that all cases in ``test_voicechat_dave.py`` passed, since
 pytest skips them when optional dependencies are missing.
 
 An operator with access to a disposable guild and consenting participants can

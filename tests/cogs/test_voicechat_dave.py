@@ -1,7 +1,10 @@
 """두 DAVE 세션과 Discord의 Opus 코덱으로 음성 송수신을 오프라인에서 검증한다."""
 
+import asyncio
+import audioop
 import struct
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
@@ -53,9 +56,10 @@ def participants():
     return speaker_id, speaker, receiver
 
 
-def _opus():
+def _opus(amplitude=2000):
     # 스테레오 구형파 20 ms를 libopus로 인코딩한다.
-    cycle = struct.pack("<hh", 2000, 2000) * 48 + struct.pack("<hh", -2000, -2000) * 48
+    cycle = struct.pack("<hh", amplitude, amplitude) * 48
+    cycle += struct.pack("<hh", -amplitude, -amplitude) * 48
     return discord.opus.Encoder().encode(cycle * 10, 960)
 
 
@@ -75,7 +79,8 @@ def test_native_dave_opus_round_trip(participants):
     client.sequence, client.timestamp, client._incr_nonce = 1, 960, 0
     opus = _opus()
     packet = client._get_voice_packet(opus)
-    received = transport._decrypt_packet(packet, key, receiver, speaker_id)
+    frame = transport._authenticate_packet(packet, key)
+    received = transport._decrypt_frame(frame, receiver, speaker_id)
     assert received == opus
     decoded = discord.opus.Decoder().decode(received, fec=False)
     assert len(decoded) == 3840 and any(decoded)
@@ -107,9 +112,66 @@ def test_native_rtp_authentication_extensions_and_dave_attribution(participants)
     frame = speaker.encrypt_opus(opus)
     packet = wrap(frame, 1)
     with pytest.raises(nacl.exceptions.CryptoError):
-        transport._decrypt_packet(packet, bytes(32), receiver, speaker_id)
+        transport._authenticate_packet(packet, bytes(32))
     with pytest.raises(ValueError):
-        transport._decrypt_packet(wrap(opus, 2), key, receiver, speaker_id)
+        transport._authenticate_packet(wrap(opus, 2), key)
+    assert transport._authenticate_packet(packet, key) == frame
     with pytest.raises(ValueError):
-        transport._decrypt_packet(packet, key, receiver, speaker_id + 1)
-    assert transport._decrypt_packet(packet, key, receiver, speaker_id) == opus
+        transport._decrypt_frame(frame, receiver, speaker_id + 1)
+    assert transport._decrypt_frame(frame, receiver, speaker_id) == opus
+
+
+@pytest.mark.parametrize("first_sequence", [0, 65534])
+async def test_native_initial_dave_frames_reordered_before_decryption(
+    participants, first_sequence
+):
+    from nacl.secret import Aead
+
+    speaker_id, speaker, receiver = participants
+    key = bytes(range(32))
+    state = SimpleNamespace(
+        can_encrypt=True, dave_session=receiver, secret_key=key, remove_socket_listener=Mock()
+    )
+    channel = Mock(spec=discord.VoiceChannel)
+    voice = SimpleNamespace(
+        channel=channel, self_deaf=False, deaf=False, self_mute=False, mute=False, suppress=False
+    )
+    member = SimpleNamespace(voice=voice, bot=False)
+    client = SimpleNamespace(
+        channel=channel,
+        speakers={42: speaker_id},
+        _connection=state,
+        is_connected=lambda: True,
+        stop=Mock(),
+        disconnect=AsyncMock(),
+    )
+    channel.guild = SimpleNamespace(
+        voice_client=client, me=SimpleNamespace(voice=voice), get_member={speaker_id: member}.get
+    )
+    packets = []
+    decoder = discord.opus.Decoder()
+    stereo = bytearray()
+    for index, amplitude in enumerate((2000, 4000, 8000)):
+        opus = _opus(amplitude)
+        stereo.extend(decoder.decode(opus, fec=False))
+        frame = speaker.encrypt_opus(opus)
+        sequence = (first_sequence + index) % 65536
+        header = struct.pack(">BBHII", 0x80, 120, sequence, 960 * index, 42)
+        suffix = struct.pack(">I", index)
+        ciphertext = Aead(key).encrypt(frame, header, suffix + bytes(20)).ciphertext
+        packets.append(header + ciphertext + suffix)
+    mono = audioop.tomono(stereo, 2, 0.5, 0.5)
+    expected, _ = audioop.ratecv(mono, 2, 1, 48_000, 16_000, None)
+    delivered = asyncio.Queue()
+
+    async def on_utterance(user_id, pcm):
+        await delivered.put((user_id, pcm))
+
+    handle = transport.VoiceHandle(channel, client, on_utterance)
+    try:
+        for index in (2, 0, 1):
+            handle._from_socket(packets[index])
+        assert await asyncio.wait_for(delivered.get(), timeout=3) == (speaker_id, expected)
+        assert delivered.empty()
+    finally:
+        await handle.close()

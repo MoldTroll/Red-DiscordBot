@@ -37,12 +37,16 @@ async def receive(channel, monkeypatch):
             return (packet if packet is not None else bytes(2)) * (960 * 2)
 
     monkeypatch.setattr(discord.opus, "Decoder", Decoder)
+    monkeypatch.setattr(transport, "_decrypt_frame", lambda frame, session, user_id: frame)
     delivered = asyncio.Queue()
 
     async def on_utterance(user_id, pcm):
         delivered.put_nowait((user_id, pcm))
 
-    receiver = transport._Receiver(channel, on_utterance)
+    session = SimpleNamespace(get_epoch_authenticator=lambda: b"epoch")
+    client = SimpleNamespace(speakers={}, _connection=SimpleNamespace(dave_session=session))
+    handle = SimpleNamespace(channel=channel, client=client, _can_listen=lambda: True)
+    receiver = transport._Receiver(handle, on_utterance)
     try:
         yield receiver, delivered
     finally:
@@ -50,6 +54,7 @@ async def receive(channel, monkeypatch):
 
 
 def push(receiver, user_id, ssrc, sequence, sample, now):
+    receiver.handle.client.speakers[ssrc] = user_id
     receiver.feed(user_id, ssrc, sequence % 65536, struct.pack("<h", sample), now)
 
 
@@ -93,6 +98,33 @@ async def test_reset_discards_prior_voice_session(receive):
     member_id, pcm = await take(delivered)
     assert member_id == 2
     assert struct.unpack_from("<h", pcm, 100)[0] == -2000
+    assert delivered.empty()
+
+
+@pytest.mark.parametrize("change", ["session", "epoch", "ssrc", "ownership", "speaker"])
+async def test_queued_frames_require_current_session_owner_and_speaker(
+    receive, monkeypatch, change
+):
+    receiver, delivered = receive
+    decrypt = Mock()
+    monkeypatch.setattr(transport, "_decrypt_frame", decrypt)
+    now = asyncio.get_running_loop().time()
+    push(receiver, 1, 100, 0, 1000, now)
+    assert len(receiver.streams[1].pending) == 1
+    client = receiver.handle.client
+    if change == "session":
+        client._connection.dave_session = SimpleNamespace(get_epoch_authenticator=lambda: b"epoch")
+    elif change == "epoch":
+        client._connection.dave_session.get_epoch_authenticator = lambda: b"new epoch"
+    elif change == "ssrc":
+        client.speakers[100] = 2
+    elif change == "ownership":
+        receiver.handle._can_listen = lambda: False
+    else:
+        receiver.channel.guild.get_member(1).voice.self_mute = True
+    flush_utterance(receiver, now)
+    decrypt.assert_not_called()
+    assert not receiver.streams
     assert delivered.empty()
 
 
