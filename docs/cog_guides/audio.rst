@@ -816,7 +816,7 @@ The nano text editor will now open. Now copy and paste the following text into i
     User=< username >
     Group=< username >
     # Omit the next line if you did not create auto_update.sh.
-    ExecStartPre=/bin/bash auto_update.sh
+    ExecStartPre=/bin/bash ./auto_update.sh
     Type=idle
     Restart=always
     RestartSec=15
