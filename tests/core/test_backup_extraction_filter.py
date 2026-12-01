@@ -105,7 +105,9 @@ def test_backup_filter_requires_relative_paths(tmp_path):
 
 @requires_data_filter
 @pytest.mark.skipif(os.name != "nt", reason="Windows path rules")
-@pytest.mark.parametrize("name", ["C:sample", "core/data.", "core/file:stream", "core/NUL"])
+@pytest.mark.parametrize(
+    "name", ["C:sample", "core/data.", "core/file:stream", "core/a:sample", "core/NUL"]
+)
 def test_backup_filter_rejects_windows_aliases(tmp_path, name):
     with pytest.raises(tarfile.FilterError):
         setup._backup_data_filter(tarfile.TarInfo(name), str(tmp_path))

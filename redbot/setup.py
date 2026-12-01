@@ -409,10 +409,13 @@ def open_file_from_tar(tar: tarfile.TarFile, arcname: str) -> Optional[IO[bytes]
 
 
 def _is_reserved_windows_component(name: str) -> bool:
+    # isreserved() accepts full paths and can interpret a component as a drive.
+    if ":" in name:
+        return True
     if hasattr(os.path, "isreserved"):
         return os.path.isreserved(name)
     # Before Python 3.13, pathlib only recognized reserved device names.
-    if any(ord(char) < 32 or char in '<>:"|?*' for char in name):
+    if any(ord(char) < 32 or char in '<>"|?*' for char in name):
         return True
     return name.endswith((" ", ".")) or Path(name).is_reserved()
 
