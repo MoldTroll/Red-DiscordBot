@@ -19,13 +19,13 @@ def save_config(monkeypatch):
     return save
 
 
-def restore_backup(tmp_path, *, version=2):
+def restore_backup(tmp_path, *, version=2, data_filename="core/settings.json"):
     backup = tmp_path / "backup.tar.gz"
     files = {
         "instance.json": {
             "example": {"DATA_PATH": "data", "STORAGE_TYPE": "JSON", "STORAGE_DETAILS": {}}
         },
-        "core/settings.json": {"example": True},
+        data_filename: {"example": True},
     }
     if version == 2:
         files["backup_details.json"] = {"backup_version": 2}
@@ -109,6 +109,18 @@ def test_backup_filter_requires_relative_paths(tmp_path):
 def test_backup_filter_rejects_windows_aliases(tmp_path, name):
     with pytest.raises(tarfile.FilterError):
         setup._backup_data_filter(tarfile.TarInfo(name), str(tmp_path))
+
+
+@requires_data_filter
+@pytest.mark.skipif(os.name != "nt", reason="Windows path rules")
+@pytest.mark.parametrize("name", ["notes?.txt", "notes\t.txt"])
+def test_windows_reserved_character_aborts_restore(tmp_path, save_config, name):
+    result = restore_backup(tmp_path, data_filename=name)
+    assert result.exit_code == 1
+    assert "backup extraction policy rejected an entry" in result.output
+    assert "partially restored files" in result.output
+    assert list((tmp_path / "restored").iterdir()) == [tmp_path / "restored" / "empty"]
+    save_config.assert_not_called()
 
 
 def test_restore_requires_data_filter(tmp_path, save_config, monkeypatch):

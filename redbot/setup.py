@@ -412,7 +412,9 @@ def _is_reserved_windows_component(name: str) -> bool:
     if hasattr(os.path, "isreserved"):
         return os.path.isreserved(name)
     # Before Python 3.13, pathlib only recognized reserved device names.
-    return ":" in name or name.endswith((" ", ".")) or Path(name).is_reserved()
+    if any(ord(char) < 32 or char in '<>:"|?*' for char in name):
+        return True
+    return name.endswith((" ", ".")) or Path(name).is_reserved()
 
 
 def _backup_data_filter(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo:
