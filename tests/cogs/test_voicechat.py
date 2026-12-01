@@ -1,0 +1,316 @@
+import asyncio
+import json
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import discord
+import pytest
+
+from redbot.core import commands
+
+from redbot.cogs import voicechat
+from redbot.cogs.voicechat import settings
+from redbot.cogs.voicechat.voicechat import NOTICE, VoiceChat
+
+
+@pytest.fixture
+async def cog(red):
+    red.owner_ids.add(7)
+    await voicechat.setup(red)
+    try:
+        yield red.get_cog("VoiceChat")
+    finally:
+        loaded = red.get_cog("VoiceChat")
+        await red.remove_cog("VoiceChat")
+        await loaded.config.clear_all_globals()
+
+
+@pytest.fixture
+def vc_ctx(cog):
+    guild = SimpleNamespace(id=123, voice_client=None, me=SimpleNamespace(id=11, voice=None))
+    channel = MagicMock(spec=discord.VoiceChannel)
+    channel.id = 456
+    channel.guild = guild
+    channel.send = AsyncMock()
+    return SimpleNamespace(
+        guild=guild,
+        author=SimpleNamespace(id=7, voice=SimpleNamespace(channel=channel)),
+        bot=cog.bot,
+        cog=cog,
+        bot_permissions=discord.Permissions.all(),
+        send=AsyncMock(),
+    )
+
+
+async def test_owner_check_precedes_override_and_callback(cog, vc_ctx, monkeypatch):
+    ctx = vc_ctx
+    ctx.author.id = 12345
+    monkeypatch.setattr(ctx.bot, "verify_permissions_hooks", AsyncMock(return_value=True))
+    monkeypatch.setattr(ctx.bot, "cog_disabled_in_guild", AsyncMock(return_value=False))
+    for name, arg in (("allow", 123), ("revoke", 123), ("limit", 999)):
+        command = cog.bot.get_command("voicechat " + name)
+        assert not await command.requires.verify(ctx)
+        with pytest.raises(commands.CheckFailure):
+            await command.callback(cog, ctx, arg)
+    ctx.bot.verify_permissions_hooks.assert_not_awaited()
+    assert await cog.config.allowed_guilds() == []
+    assert (await cog.config.budget())["limit"] == 300
+
+
+async def test_empty_allowlist_and_persistent_revoke(cog, vc_ctx, monkeypatch):
+    prep = AsyncMock()
+    monkeypatch.setattr(cog, "_services", prep)
+    await cog.start.callback(cog, vc_ctx)
+    prep.assert_not_awaited()
+    await cog.allow.callback(cog, vc_ctx, 123)
+    await cog.allow.callback(cog, vc_ctx, 123)
+    assert await cog.config.allowed_guilds() == [123]
+    assert settings.read_settings(cog.directory).names == ("레드",)
+    await cog.bot.remove_cog("VoiceChat")
+    await voicechat.setup(cog.bot)
+    cog = cog.bot.get_cog("VoiceChat")
+    assert 123 in cog._allowed
+    await cog.revoke.callback(cog, vc_ctx, 123)
+    assert settings.read_settings(cog.directory).names == ("레드",)
+    await cog.bot.remove_cog("VoiceChat")
+    await voicechat.setup(cog.bot)
+    loaded = cog.bot.get_cog("VoiceChat")
+    assert await loaded.config.allowed_guilds() == []
+    await loaded.start.callback(loaded, vc_ctx)
+    assert loaded._sessions.active_channel(123) is None
+
+
+@pytest.mark.parametrize("action", ["stop", "revoke", "disconnect"])
+async def test_start_invalidated_while_notice_is_pending(cog, vc_ctx, monkeypatch, action):
+    await cog.allow.callback(cog, vc_ctx, 123)
+    services = SimpleNamespace(stt=AsyncMock(), tts=AsyncMock(), engine=AsyncMock())
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=services))
+    connect = AsyncMock()
+    monkeypatch.setattr(cog._sessions, "start", connect)
+    posted = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def post(*args, **kwargs):
+        posted.set()
+        await resume.wait()
+
+    vc_ctx.author.voice.channel.send.side_effect = post
+    start = asyncio.create_task(cog.start.callback(cog, vc_ctx))
+    await asyncio.wait_for(posted.wait(), 3)
+    if action == "revoke":
+        await cog.revoke.callback(cog, vc_ctx, 123)
+        await cog.allow.callback(cog, vc_ctx, 123)
+    elif action == "stop":
+        await cog.stop.callback(cog, vc_ctx)
+    else:
+        await cog.on_disconnect()
+    resume.set()
+    await start
+    connect.assert_not_awaited()
+
+
+async def test_forbidden_notice_blocks_capture(cog, vc_ctx, monkeypatch):
+    await cog.allow.callback(cog, vc_ctx, 123)
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=AsyncMock()))
+    start = AsyncMock()
+    monkeypatch.setattr(cog._sessions, "start", start)
+    vc_ctx.author.voice.channel.send.side_effect = discord.Forbidden(MagicMock(), "denied")
+    await cog.start.callback(cog, vc_ctx)
+    start.assert_not_awaited()
+
+
+async def test_transport_receives_only_in_announced_channel(cog, vc_ctx, monkeypatch):
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    services = SimpleNamespace(stt=AsyncMock(), tts=AsyncMock(), engine=AsyncMock())
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=services))
+    handle = SimpleNamespace(channel=channel, close=AsyncMock(), play_wav=AsyncMock())
+    callbacks = []
+
+    async def connect(target, callback):
+        assert target == channel
+        assert channel.send.await_args.args == (NOTICE,)
+        callbacks.append(callback)
+        return handle
+
+    monkeypatch.setitem(
+        sys.modules, "redbot.cogs.voicechat.transport", SimpleNamespace(connect_voice=connect)
+    )
+    await cog.start.callback(cog, vc_ctx)
+    assert cog._sessions.active_channel(guild.id) == channel
+    await callbacks[0](56, bytes(3200))
+    services.stt.transcribe.assert_not_awaited()
+    before = SimpleNamespace(channel=channel)
+    after = SimpleNamespace(channel=object())
+    guild.me.guild = guild
+    await cog.on_voice_state_update(guild.me, before, after)
+    handle.close.assert_awaited_once()
+    assert cog._sessions.active_channel(guild.id) is None
+    guild.me.voice = before
+    await callbacks[0](56, bytes(3200))
+    services.stt.transcribe.assert_not_awaited()
+
+
+async def test_last_request_reserved_once_across_instances_of_cog(cog, vc_ctx):
+    await cog.limit.callback(cog, vc_ctx, 1)
+    assert sum(await asyncio.gather(*(cog._reserve_request() for _ in range(8)))) == 1
+    reloaded = VoiceChat(cog.bot)
+    assert not await reloaded._reserve_request()
+    async with cog.config.budget() as budget:
+        budget["month"] = "2000-01"
+    assert await reloaded._reserve_request()
+    await cog.limit.callback(cog, vc_ctx, 0)
+    assert not await cog._reserve_request()
+
+
+def test_local_edits_survive_initialization_and_invalid_utf8_fails_closed(tmp_path):
+    settings.initialize(tmp_path)
+    character = tmp_path / "character.md"
+    character.write_text("내 캐릭터", encoding="utf-8")
+    config = tmp_path / "voicechat.json"
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data.update(name="누리", aliases=["누누"])
+    config.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8-sig")
+    settings.initialize(tmp_path)
+    value = settings.read_settings(tmp_path)
+    assert value.character == "내 캐릭터"
+    assert value.names == ("누리", "누누")
+    character.write_bytes(b"\xff")
+    with pytest.raises(settings.SettingsError):
+        settings.read_settings(tmp_path)
+
+
+async def test_revocation_persisted_while_transport_is_closing(cog, vc_ctx, monkeypatch):
+    await cog.allow.callback(cog, vc_ctx, 123)
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stop(guild_id):
+        closing.set()
+        await release.wait()
+
+    monkeypatch.setattr(cog._sessions, "stop", stop)
+    revoke = asyncio.create_task(cog.revoke.callback(cog, vc_ctx, 123))
+    try:
+        await asyncio.wait_for(closing.wait(), 3)
+        async with asyncio.timeout(3):
+            while await cog.config.allowed_guilds():
+                await asyncio.sleep(0.01)
+        assert 123 not in cog._allowed
+    finally:
+        release.set()
+        await revoke
+
+
+async def test_core_disable_stops_session(cog, vc_ctx, monkeypatch):
+    await cog.allow.callback(cog, vc_ctx, 123)
+    channel = vc_ctx.author.voice.channel
+    vc_ctx.guild.me.voice = SimpleNamespace(channel=channel)
+    assert await cog._can_process(channel)
+    stop = AsyncMock()
+    monkeypatch.setattr(cog._sessions, "stop", stop)
+    monkeypatch.setattr(cog, "_occupied_guilds", lambda: {123})
+    cache = cog.bot._disabled_cog_cache
+    await cache.disable_cog_in_guild(cog.qualified_name, 123)
+    try:
+        assert not await cog._can_process(channel)
+        vc_ctx.command = SimpleNamespace(qualified_name="command disablecog")
+        await cog.on_command_completion(vc_ctx)
+        stop.assert_awaited_once_with(123)
+    finally:
+        await cache.enable_cog_in_guild(cog.qualified_name, 123)
+
+
+async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch):
+    from redbot.cogs.voicechat import voicechat as module
+    from redbot.cogs.voicechat.services import Reply
+
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    guild.me.voice = SimpleNamespace(channel=channel)
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    monkeypatch.setattr(
+        cog.bot,
+        "get_shared_api_tokens",
+        AsyncMock(
+            return_value={
+                "stt_token": "local-stt",
+                "tts_token": "local-tts",
+                "openai_key": "local-gpt",
+            }
+        ),
+    )
+    stt, tts, engine = AsyncMock(), AsyncMock(), AsyncMock()
+    stt.transcribe.return_value = "야 레드 말 좀 해봐"
+    engine.respond.return_value = Reply("테스트 캐릭터의 대답", "happy")
+    tts.synthesize.return_value = b"fake-wav"
+    workers = MagicMock(side_effect=[stt, tts])
+    make_engine = MagicMock(return_value=engine)
+    monkeypatch.setattr(module, "WorkerClient", workers)
+    monkeypatch.setattr(module, "CharacterEngine", make_engine)
+    played = asyncio.Event()
+    handle = SimpleNamespace(
+        channel=channel, play_wav=AsyncMock(side_effect=lambda _: played.set()), close=AsyncMock()
+    )
+    transport = AsyncMock(return_value=handle)
+    monkeypatch.setitem(
+        sys.modules, "redbot.cogs.voicechat.transport", SimpleNamespace(connect_voice=transport)
+    )
+
+    await cog.start.callback(cog, vc_ctx)
+    assert [call.args[1:] for call in workers.call_args_list] == [
+        ("http://127.0.0.1:8765", "local-stt"),
+        ("http://127.0.0.1:8766", "local-tts"),
+    ]
+    assert make_engine.call_args.args[1:] == ("local-gpt", "gpt-4.1-mini")
+    stt.health.assert_awaited_once()
+    tts.health.assert_awaited_once()
+    callback = transport.await_args.args[1]
+    await callback(12345, bytes(3200))
+    await asyncio.wait_for(played.wait(), 3)
+    await cog.stop.callback(cog, vc_ctx)
+    engine.respond.assert_awaited_once()
+    assert engine.respond.await_args.args[1][-1].text == stt.transcribe.return_value
+    tts.synthesize.assert_awaited_once_with(engine.respond.return_value)
+    handle.play_wav.assert_awaited_once_with(b"fake-wav")
+    assert (await cog.config.budget())["used"] == 1
+    assert {p.name for p in cog.directory.iterdir()} <= {
+        "character.md",
+        "settings.json",
+        "voicechat.json",
+    }
+    for file in cog.directory.iterdir():
+        content = file.read_text(encoding="utf-8")
+        if file.suffix == ".json":
+            content = json.dumps(json.loads(content), ensure_ascii=False)
+        for secret in (stt.transcribe.return_value, engine.respond.return_value.text, "local-gpt"):
+            assert secret not in content
+
+
+async def test_full_instance_refuses_before_health_or_notice(cog, vc_ctx, monkeypatch):
+    await cog.allow.callback(cog, vc_ctx, 123)
+    prep = AsyncMock()
+    monkeypatch.setattr(cog, "_services", prep)
+    with monkeypatch.context() as patch:
+        patch.setattr(cog._sessions, "sessions", {111: object(), 222: object()})
+        await cog.start.callback(cog, vc_ctx)
+    prep.assert_not_awaited()
+    vc_ctx.author.voice.channel.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("command", ["stop", "revoke"])
+async def test_close_failure_reports_retry(cog, vc_ctx, monkeypatch, command):
+    from redbot.cogs.voicechat.session import SessionError
+
+    await cog.allow.callback(cog, vc_ctx, 123)
+    close = AsyncMock(side_effect=[SessionError("cleanup failed"), True])
+    monkeypatch.setattr(cog._sessions, "stop", close)
+    args = (cog, vc_ctx, 123) if command == "revoke" else (cog, vc_ctx)
+    callback = cog.bot.get_command("voicechat " + command).callback
+    await callback(*args)
+    assert command in vc_ctx.send.await_args.args[0]
+    if command == "revoke":
+        assert 123 not in cog._allowed
+        assert await cog.config.allowed_guilds() == []
+    await callback(*args)
+    assert close.await_count == 2
