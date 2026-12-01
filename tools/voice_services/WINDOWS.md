@@ -36,8 +36,8 @@ ZIP을 풀고 `Install-VoiceTray.ps1`이 있는 디렉터리에서 실행합니�
 | 프로필 | 준비 사항 |
 | --- | --- |
 | STT `CPU` | 한국어를 지원하는 로컬 CTranslate2 Whisper 모델을 준비합니다. `STT_MODEL`에 `model.bin`, `config.json`, `tokenizer.json`이 들어 있는 폴더를 지정합니다. |
-| STT `CUDA` | CUDA를 사용할 PC에 CTranslate2 4.9.1 Windows x64 wheel에는 호환 NVIDIA 드라이버, CUDA 12.8의 cuBLAS 12, x64 Visual C++ 런타임이 필요합니다. cuBLAS DLL을 워커의 `PATH`에서 찾을 수 있어야 합니다. 모델 형식은 CPU와 같습니다. [고정된 wheel의 GPU 요구 사항](README-stt.md) |
-| TTS `CLOVA` | 워커를 시작하는 세션에 `CLOVA_CLIENT_ID`와 `CLOVA_CLIENT_SECRET`을 설정합니다. `CLOVA_SPEAKER`로 화자를 선택할 수 있습니다. 합성 요청에는 제공자의 요금이 적용될 수 있습니다. |
+| STT `CUDA` | CTranslate2 4.9.1 Windows x64 wheel을 GPU에서 실행하려면 호환 NVIDIA 드라이버, CUDA 12.8의 cuBLAS 12, x64 Visual C++ 런타임이 필요합니다. cuBLAS DLL을 워커의 `PATH`에서 찾을 수 있어야 합니다. 모델 형식은 CPU와 같습니다. [고정된 wheel의 GPU 요구 사항](README-stt.md) |
+| TTS `CLOVA` | 워커를 시작하는 세션에서 `CLOVA_CLIENT_ID_FILE`과 `CLOVA_CLIENT_SECRET_FILE`에 각 자격 증명 파일의 경로를 지정합니다. `CLOVA_SPEAKER`로 화자를 선택할 수 있습니다. 합성 요청에는 제공자의 요금이 적용될 수 있습니다. |
 | TTS `Local` | 워커 문서에 맞는 CUDA용 PyTorch·torchaudio wheel과 Qwen3-TTS 의존성을 준비합니다. SoX는 워커의 `PATH`에 있어야 합니다. 최초 기동 시 모델을 받으므로 오프라인 운용에는 준비된 Hugging Face 캐시가 필요합니다. |
 
 `-Python`으로 설치에 사용할 `python.exe`를 선택할 수 있습니다. 오프라인 설치에는 해당 Python 버전과 Windows 아키텍처에 맞는 wheel 및 모든 전이 의존성을 한 폴더에 모아 `-Wheelhouse`로 지정합니다. 설치 도중 실패하면 같은 명령으로 재시도할 수 있습니다. 이미 설치한 역할을 업그레이드하려면 새 폴더에 설치한 후 기존 트레이를 종료하고 새 EXE를 시작합니다.
@@ -62,6 +62,7 @@ STT와 TTS는 각자 다른 Bearer 토큰을 사용합니다. 워커 계정만 �
 
 ```powershell
 # STT 창
+$env:VOICE_SERVICE_TOKEN = $null
 $env:STT_MODEL = (Resolve-Path .\models\faster-whisper-small).Path
 $env:VOICE_SERVICE_TOKEN_FILE = (Resolve-Path .\secrets\stt-token).Path
 Start-Process "$env:LOCALAPPDATA\RedVoice\STT\RedVoiceSTT.exe"
@@ -69,6 +70,9 @@ Start-Process "$env:LOCALAPPDATA\RedVoice\STT\RedVoiceSTT.exe"
 
 ```powershell
 # TTS 창, CLOVA 프로필
+$env:VOICE_SERVICE_TOKEN = $null
+$env:CLOVA_CLIENT_ID = $null
+$env:CLOVA_CLIENT_SECRET = $null
 $env:VOICE_SERVICE_TOKEN_FILE = (Resolve-Path .\secrets\tts-token).Path
 $env:CLOVA_CLIENT_ID_FILE = (Resolve-Path .\secrets\clova-id).Path
 $env:CLOVA_CLIENT_SECRET_FILE = (Resolve-Path .\secrets\clova-secret).Path
@@ -88,7 +92,7 @@ $tray = "$env:LOCALAPPDATA\RedVoice\STT\RedVoiceSTT.exe"
 (Start-Process -FilePath $tray -ArgumentList '--status' -Wait -PassThru).ExitCode
 ```
 
-`--status`는 준비되면 0, 그 외에는 1을 반환합니다. 표준 출력을 캡처하면 트레이 메뉴와 같은 상태 설명을 읽을 수 있습니다. `--start`, `--stop`, `--restart`, `--exit`도 같은 역할의 트레이를 제어합니다. 작업 도중 중지하거나 종료하면 해당 워커가 처리하던 요청도 중단됩니다. 다른 역할의 트레이는 계속 동작합니다.
+`--status`는 준비되면 0, 그 외에는 1을 반환합니다. 표준 출력을 캡처하면 트레이 메뉴와 같은 상태 설명을 읽을 수 있습니다. `--start`, `--stop`, `--restart`, `--exit`도 같은 역할의 트레이를 제어합니다. `--start`와 `--restart`는 프로세스 생성에 성공하면 0, 비밀 파일 누락이나 포트 충돌 등으로 시작에 실패하면 1을 반환합니다. 모델 로딩과 HTTP 준비 완료는 `--status`로 확인합니다. 작업 도중 중지하거나 종료하면 해당 워커가 처리하던 요청도 중단됩니다. 다른 역할의 트레이는 계속 동작합니다.
 
 준비 상태가 되지 않으면 토큰, 설치 경로의 `.venv\Scripts\python.exe` 및 역할별 워커 파일, 포트 충돌, 선택한 모델·백엔드 설정 순서로 확인합니다. 트레이는 워커의 표준 출력과 표준 오류를 저장하지 않습니다. 상태와 오류 분류를 보고 문제를 구분할 수 있습니다.
 

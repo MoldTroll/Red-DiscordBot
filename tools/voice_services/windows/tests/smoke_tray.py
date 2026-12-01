@@ -91,8 +91,13 @@ class Tray:
             reservation.bind(("127.0.0.1", 0))
             self.port = reservation.getsockname()[1]
         self.env = os.environ.copy()
-        for key in (setting, "CLOVA_CLIENT_ID", "CLOVA_CLIENT_SECRET", "CLOVA_CLIENT_ID_FILE",
-                    "CLOVA_CLIENT_SECRET_FILE"):
+        for key in (
+            setting,
+            "CLOVA_CLIENT_ID",
+            "CLOVA_CLIENT_SECRET",
+            "CLOVA_CLIENT_ID_FILE",
+            "CLOVA_CLIENT_SECRET_FILE",
+        ):
             self.env.pop(key, None)
         self.env.update(
             VOICE_HOST="127.0.0.1",
@@ -141,13 +146,17 @@ class Tray:
                 pids = json.loads((self.directory / "pids.json").read_text(encoding="ascii"))
             except (FileNotFoundError, PermissionError):
                 return None
-            return pids if pids != old and (self.directory / f"healthy-{pids[0]}").exists() else None
+            return (
+                pids if pids != old and (self.directory / f"healthy-{pids[0]}").exists() else None
+            )
 
         try:
             return until(ready, f"{self.exe.name} to launch and authenticate to a new worker")
         except RuntimeError:
             if self.owner.poll() is None:
-                status = subprocess.run([str(self.exe), "--status"], capture_output=True, timeout=10)
+                status = subprocess.run(
+                    [str(self.exe), "--status"], capture_output=True, timeout=10
+                )
                 print(f"{self.exe.name} status: {status.stdout.decode(errors='replace').strip()}")
             raise
 
@@ -192,6 +201,16 @@ def exercise(tray, other):
 
     expect(tray.command("--stop"), 0, f"{label} stop before immediate start")
     expect(tray.command("--start"), 0, f"{label} immediate start")
+    pids = tray.generation(pids)
+
+    # 비밀 파일 누락은 CLI에 즉시 실패로 전달되고 파일 복구 뒤에는 다시 시작할 수 있다.
+    secret_file = Path(tray.env["VOICE_SERVICE_TOKEN_FILE"])
+    secret_file.unlink()
+    expect(tray.command("--restart"), 1, f"{label} restart with missing token")
+    expect(tray.command("--start"), 1, f"{label} start with missing token")
+    expect(tray.command("--status"), 1, f"{label} unavailable status")
+    secret_file.write_text(tray.token, encoding="ascii")
+    expect(tray.command("--start"), 0, f"{label} start after token recovery")
     tray.generation(pids)
 
 
@@ -203,9 +222,7 @@ def check_output(tray):
         for name in files:
             content = (Path(directory) / name).read_bytes()
             if any(
-                mark.encode(enc) in content
-                for mark in markers
-                for enc in ("ascii", "utf-16-le")
+                mark.encode(enc) in content for mark in markers for enc in ("ascii", "utf-16-le")
             ):
                 raise RuntimeError(
                     f"{tray.exe.name} exposed a test credential or content in {name}"

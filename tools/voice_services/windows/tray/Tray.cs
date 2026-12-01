@@ -169,14 +169,15 @@ namespace RedVoiceTray
             if (current != null) current.Dispose();
         }
 
-        private void Act(string action)
+        private bool Act(string action)
         {
             switch (action)
             {
-                case "start": Start(); break;
-                case "stop": Stop(); break;
-                case "restart": Stop(); Start(); break;
-                case "exit": ExitThread(); break;
+                case "start": Start(); return worker != null;
+                case "stop": Stop(); return true;
+                case "restart": Stop(); Start(); return worker != null;
+                case "exit": ExitThread(); return true;
+                default: return false;
             }
         }
 
@@ -189,7 +190,7 @@ namespace RedVoiceTray
                 int command = ticket & 7;
                 bool exit = command == Array.IndexOf(Actions, "exit");
                 bool query = command == Actions.Length;
-                if (command < Actions.Length && !exit) Act(Actions[command]);
+                bool success = query ? ready : exit || (command < Actions.Length && Act(Actions[command]));
                 if (query)
                 {
                     byte[] detail = Encoding.UTF8.GetBytes(status.Text);
@@ -197,7 +198,7 @@ namespace RedVoiceTray
                     mailbox.WriteArray(DetailOffset, detail, 0, length);
                     mailbox.Write(12, length);
                 }
-                mailbox.Write(8, command < Actions.Length || (query && ready) ? 0 : 1);
+                mailbox.Write(8, success ? 0 : 1);
                 Thread.MemoryBarrier();
                 mailbox.Write(4, ticket);
                 completed.Set();
