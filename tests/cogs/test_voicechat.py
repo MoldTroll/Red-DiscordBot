@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -12,6 +13,7 @@ from redbot.core import commands
 from redbot.cogs import voicechat
 from redbot.cogs.voicechat import settings
 from redbot.cogs.voicechat.voicechat import NOTICE, VoiceChat
+from redbot.core._drivers import json as json_driver
 
 
 @pytest.fixture
@@ -423,3 +425,141 @@ async def test_budget_read_failure_releases_shared_lock(cog, vc_ctx, monkeypatch
         await cog.limit.callback(cog, vc_ctx, 1)
         assert await cog._reserve_request()
         assert not await cog._reserve_request()
+
+
+@pytest.mark.parametrize("action", ["reserve", "limit"])
+async def test_cancelled_budget_commit_keeps_json_writes_serialized(
+    cog, vc_ctx, monkeypatch, action
+):
+    driver = cog.config._driver
+    if not isinstance(driver, json_driver.JsonDriver):
+        pytest.skip("Red JSON 드라이버의 파일 쓰기를 검증합니다.")
+    loop = asyncio.get_running_loop()
+    saving, following = asyncio.Event(), asyncio.Event()
+    release = threading.Event()
+    snapshots = []
+    save_json = json_driver._save_json
+
+    def slow_save(path, data):
+        snapshot = json.loads(json.dumps(data))
+        snapshots.append(snapshot)
+        if len(snapshots) == 1:
+            loop.call_soon_threadsafe(saving.set)
+            if not release.wait(10):
+                raise TimeoutError
+        save_json(path, snapshot)
+
+    async def allow():
+        following.set()
+        await cog.allow.callback(cog, vc_ctx, vc_ctx.guild.id)
+
+    monkeypatch.setattr(json_driver, "_save_json", slow_save)
+    operation = (
+        cog._reserve_request() if action == "reserve" else cog.limit.callback(cog, vc_ctx, 5)
+    )
+    first = asyncio.create_task(operation)
+    tasks = [first]
+    lock = cog.config.budget.get_lock()
+    try:
+        await asyncio.wait_for(saving.wait(), 3)
+        first.cancel()
+        await asyncio.sleep(0)
+        first.cancel()
+        second = asyncio.create_task(allow())
+        tasks.append(second)
+        await asyncio.wait_for(following.wait(), 3)
+        assert not first.done()
+        assert not second.done()
+        assert lock.locked()
+        assert len(snapshots) == 1
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert first.cancelled()
+    assert second.exception() is None
+    assert not lock.locked()
+    assert len(snapshots) == 2
+    stored = json.loads(driver.data_path.read_text(encoding="utf-8"))
+    values = stored[driver.unique_cog_identifier]["GLOBAL"]
+    assert values["allowed_guilds"] == [vc_ctx.guild.id]
+    expected = (1, 300) if action == "reserve" else (0, 5)
+    assert (values["budget"]["used"], values["budget"]["limit"]) == expected
+
+
+async def test_revoking_another_guild_does_not_wait_for_slow_disconnect(cog, vc_ctx, monkeypatch):
+    first_closing, release, transcribing = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    callbacks = {}
+    clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
+
+    async def transcribe(pcm):
+        transcribing.set()
+        await asyncio.Event().wait()
+
+    async def connect(channel, callback):
+        callbacks[channel.guild.id] = callback
+
+        async def close():
+            if channel.guild.id == 123:
+                first_closing.set()
+                await release.wait()
+
+        return SimpleNamespace(channel=channel, close=close, play_wav=AsyncMock())
+
+    clients.stt.transcribe.side_effect = transcribe
+    monkeypatch.setattr(cog._sessions, "connect_voice", connect)
+    for guild_id in (123, 456):
+        await cog.allow.callback(cog, vc_ctx, guild_id)
+        guild = SimpleNamespace(id=guild_id)
+        channel = SimpleNamespace(id=guild_id + 1, guild=guild)
+        guild.me = SimpleNamespace(voice=SimpleNamespace(channel=channel))
+        await cog._sessions.start(channel, ("레드",), "테스트 캐릭터", clients)
+    await callbacks[456](9, bytes(3200))
+    await asyncio.wait_for(transcribing.wait(), 3)
+    first = asyncio.create_task(cog.revoke.callback(cog, vc_ctx, 123))
+    try:
+        await asyncio.wait_for(first_closing.wait(), 3)
+        await asyncio.wait_for(cog.revoke.callback(cog, vc_ctx, 456), 3)
+        assert not first.done()
+        assert cog._sessions.active_channel(456) is None
+        assert not cog._is_allowed(456)
+        assert await cog.config.allowed_guilds() == []
+        await callbacks[456](9, bytes(3200))
+        clients.stt.transcribe.assert_awaited_once()
+        clients.engine.respond.assert_not_awaited()
+        clients.tts.synthesize.assert_not_awaited()
+    finally:
+        release.set()
+        await first
+
+
+@pytest.mark.parametrize("operation", ["allow", "revoke"])
+async def test_cancelled_permission_command_keeps_saved_and_live_state_in_sync(
+    cog, vc_ctx, monkeypatch, operation
+):
+    guild_id = vc_ctx.guild.id
+    if operation == "revoke":
+        await cog.allow.callback(cog, vc_ctx, guild_id)
+    entered, release = asyncio.Event(), asyncio.Event()
+    driver = cog.config._driver
+    original = driver.set
+
+    async def delayed_write(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        await original(*args, **kwargs)
+
+    monkeypatch.setattr(driver, "set", delayed_write)
+    callback = cog.bot.get_command("voicechat " + operation).callback
+    change = asyncio.create_task(callback(cog, vc_ctx, guild_id))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        change.cancel()
+        await asyncio.sleep(0)
+        assert not change.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(change, 3)
+    assert cog._is_allowed(guild_id) == (operation == "allow")
+    assert await cog.config.allowed_guilds() == ([guild_id] if operation == "allow" else [])

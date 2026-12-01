@@ -25,6 +25,22 @@ NOTICE = (
 )
 
 
+async def _finish_config_write(write):
+    # 호출자가 취소되어도 저장 작업이 끝날 때까지 호출부의 잠금을 유지한다.
+    task = asyncio.create_task(write)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                continue
+        if not task.cancelled() and (error := task.exception()) is not None:
+            log.error("취소된 설정 작업의 저장 실패 (%s)", type(error).__name__)
+        raise
+
+
 async def _connect(channel, on_utterance):
     # 별도로 배포하는 음성 전송 모듈은 수신을 시작할 때 불러온다.
     from .transport import connect_voice
@@ -89,16 +105,20 @@ class VoiceChat(commands.Cog):
     async def _reserve_request(self):
         # 응답 시간 초과나 취소도 사용량에 포함되도록 요청을 보내기 전에 사용 횟수를 올린다.
         group = self.config.budget
-        async with group.get_lock(), group(acquire_lock=False) as budget:
+        async with group.get_lock():
+            budget = await group()
             month = datetime.now(timezone.utc).strftime("%Y-%m")
             if month < budget["month"]:
                 return False
-            if month != budget["month"]:
+            new_month = month != budget["month"]
+            if new_month:
                 budget.update(month=month, used=0)
-            if budget["used"] >= budget["limit"]:
-                return False
-            budget["used"] += 1
-        return True
+            reserved = budget["used"] < budget["limit"]
+            if reserved:
+                budget["used"] += 1
+            if new_month or reserved:
+                await _finish_config_write(group.set(budget))
+            return reserved
 
     async def _can_process(self, channel):
         guild = channel.guild
@@ -139,9 +159,12 @@ class VoiceChat(commands.Cog):
         async with self._permissions_lock:
             if self._closing:
                 raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
-            allowed = self._allowed | {guild_id}
-            await self.config.allowed_guilds.set(sorted(allowed))
-            self._allowed.add(guild_id)
+
+            async def save_allowance():
+                await self.config.allowed_guilds.set(sorted(self._allowed | {guild_id}))
+                self._allowed.add(guild_id)
+
+            await _finish_config_write(save_allowance())
         await ctx.send(f"서버 {guild_id}에서 음성 대화를 시작할 수 있습니다.")
 
     @voicechat.command()
@@ -149,24 +172,30 @@ class VoiceChat(commands.Cog):
     async def revoke(self, ctx, guild_id: int):
         """허용을 회수하고 연결 중이거나 처리 중인 음성 대화를 종료합니다."""
         await self._require_owner(ctx)
-        async with self._permissions_lock:
-            if self._closing:
-                raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
-            self._allowed.discard(guild_id)
-            self._cancel_start(guild_id)
-            stopping = asyncio.create_task(self._sessions.stop(guild_id))
-            saved = False
-            try:
-                await self.config.allowed_guilds.set(sorted(self._allowed))
-                saved = True
-            except Exception as exc:
-                log.error("서버 허용 회수 저장 실패 (%s)", type(exc).__name__)
-            finally:
+        stopping = None
+        saved = disconnected = False
+        try:
+            async with self._permissions_lock:
+                if self._closing:
+                    raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
+                self._allowed.discard(guild_id)
+                self._cancel_start(guild_id)
+                stopping = asyncio.create_task(self._sessions.stop(guild_id))
+                try:
+                    await _finish_config_write(
+                        self.config.allowed_guilds.set(sorted(self._allowed))
+                    )
+                    saved = True
+                except Exception as exc:
+                    log.error("서버 허용 회수 저장 실패 (%s)", type(exc).__name__)
+        finally:
+            # Discord 연결 해제는 느릴 수 있으므로 다른 서버의 허용 목록 변경을 막지 않는다.
+            if stopping is not None:
                 try:
                     await stopping
                     disconnected = True
                 except SessionError:
-                    disconnected = False
+                    pass
         message = f"서버 {guild_id}의 수신 허용을 회수했습니다."
         if not saved:
             message += " 허용 목록 저장에 실패했습니다. 재시작 전에 revoke를 다시 실행하세요."
@@ -182,9 +211,11 @@ class VoiceChat(commands.Cog):
         if requests is not None and not 0 <= requests <= 20_000:
             return await ctx.send("월 요청 한도는 0~20000회로 지정하세요.")
         group = self.config.budget
-        async with group.get_lock(), group(acquire_lock=False) as budget:
-            if requests is not None:
+        async with group.get_lock():
+            budget = await group()
+            if requests is not None and requests != budget["limit"]:
                 budget["limit"] = requests
+                await _finish_config_write(group.set(budget))
             month = datetime.now(timezone.utc).strftime("%Y-%m")
             used = budget["used"] if budget["month"] == month else 0
             count = budget["limit"]
