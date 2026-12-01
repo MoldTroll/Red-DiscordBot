@@ -48,8 +48,8 @@ python tools/voice_services/service_tts.py --check-config && python tools/voice_
 원격 추론용 워커는 지원되는 NVIDIA GPU와 CUDA 드라이버가 있는 호스트에 배치한다. 아래 예시는 Python 3.12와 공식 CUDA 12.8 wheel을 사용한다. 시스템 패키지 관리자로 SoX를 설치하고 `nvidia-smi`로 드라이버와 GPU를 확인한다. 패키지 설치 시 필요한 Python SoX 래퍼는 소스 배포를 사용한다. [Qwen 설치·API](https://github.com/QwenLM/Qwen3-TTS) · [PyTorch CUDA wheel](https://pytorch.org/get-started/previous-versions/)
 
 ```bash
-python3.12 -m venv .venv-qwen
-source .venv-qwen/bin/activate
+python3.12 -m venv tools/voice_services/.venv
+source tools/voice_services/.venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install --only-binary=:all: torch==2.10.0 torchaudio==2.10.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install --only-binary=:all: --no-binary=sox -r tools/voice_services/requirements-tts-local.txt
@@ -79,7 +79,7 @@ $env:CLOVA_CLIENT_SECRET_FILE = '.data/tts/client-secret'
 if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe tools/voice_services/service_tts.py }
 ```
 
-Qwen용으로는 `py -3.12 -m venv .venv-qwen`으로 별도 환경을 만들고 위 GPU 설치 명령의 `python`을 `.\.venv-qwen\Scripts\python.exe`로 바꿔 실행한다. 서비스 계정의 PATH에서 `sox --version`과 `nvidia-smi`를 확인한 후 `$env:TTS_BACKEND = 'qwen'`으로 같은 스크립트를 실행한다.
+Qwen용으로는 `py -3.12 -m venv tools/voice_services/.venv`으로 별도 환경을 만들고 위 GPU 설치 명령의 `python`을 `.\tools\voice_services\.venv\Scripts\python.exe`로 바꿔 실행한다. 서비스 계정의 PATH에서 `sox --version`과 `nvidia-smi`를 확인한 후 `$env:TTS_BACKEND = 'qwen'`으로 같은 스크립트를 실행한다.
 
 ## 봇 연결과 HTTP 확인
 
