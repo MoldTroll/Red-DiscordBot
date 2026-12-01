@@ -1,4 +1,4 @@
-"""Discord voice transport for the VoiceChat cog (discord.py 2.7.1)."""
+"""VoiceChat 코그에서 사용하는 discord.py 2.7.1 음성 전송 계층."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 import discord
 import lavalink
-from discord.voice_state import VoiceConnectionState
+from discord.voice_state import ConnectionFlowState, VoiceConnectionState
 
 log = logging.getLogger("red.voicechat.transport")
 _MODE = "aead_xchacha20_poly1305_rtpsize"
@@ -26,13 +26,13 @@ _MAX_SPEAKERS = 12
 _MAX_SEGMENT = 15 * 16_000 * 2
 _MAX_UTTERANCES = 8
 _MAX_PENDING = 12
-_FRAME = 960 * 2 * 2  # discord.py consumes 20 ms of stereo 48 kHz PCM per read.
+_FRAME = 960 * 2 * 2  # discord.py가 한 번에 읽는 48 kHz 스테레오 PCM 20 ms의 바이트 수
 UtteranceCallback = Callable[[int, bytes], Awaitable[None]]
 
 
 def _omit_voice_frames(record: logging.LogRecord) -> bool:
-    # In discord.py 2.7.1 these DEBUG dumps include IDENTIFY/RESUME tokens
-    # and SESSION_DESCRIPTION's transport key. Keep other gateway diagnostics.
+    # discord.py 2.7.1의 이 DEBUG 메시지에 IDENTIFY·RESUME 토큰과
+    # SESSION_DESCRIPTION의 전송 키가 포함된다.
     if record.msg in ("Sending voice websocket frame: %s.", "Voice websocket frame received: %s"):
         return False
     if record.msg == "For Shard ID %s: WebSocket Event: %s":
@@ -42,7 +42,7 @@ def _omit_voice_frames(record: logging.LogRecord) -> bool:
 
 
 def _decrypt_packet(packet: bytes, key: bytes, session, user_id: int) -> bytes:
-    """Authenticate the RTP header/payload, then decrypt the sender's DAVE frame."""
+    """RTP 헤더와 페이로드를 인증한 뒤 해당 화자의 DAVE 프레임을 복호화한다."""
     import davey
     from nacl.secret import Aead
 
@@ -69,7 +69,7 @@ def _decrypt_packet(packet: bytes, key: bytes, session, user_id: int) -> bytes:
     if not session.ready or not frame.endswith(b"\xfa\xfa"):
         raise ValueError("Expected a DAVE audio frame")
     opus = session.decrypt(user_id, davey.MediaType.audio, frame)
-    # davey can pass non-protocol frames through unchanged during transitions.
+    # 키 전환 중에는 davey가 DAVE 형식이 아닌 프레임을 그대로 반환할 수 있다.
     if not opus or opus == frame:
         raise ValueError("DAVE did not decrypt the frame")
     return opus
@@ -101,7 +101,7 @@ class _Stream:
 
 
 class _Receiver:
-    """All codec, jitter and segmentation state is owned by the event loop."""
+    """이벤트 루프에서 화자별 코덱, 지터 버퍼와 발화 분할 상태를 관리한다."""
 
     def __init__(self, channel, on_utterance: UtteranceCallback):
         self.channel = channel
@@ -137,7 +137,7 @@ class _Receiver:
                 self._drain(user_id, stream, now)
                 self._finish(user_id, stream)
             stream = self.streams[user_id] = _Stream(ssrc, now, sequence)
-        # Unwrap uint16 relative to this speaker's most recent sequence.
+        # 화자의 최근 순번을 기준으로 16비트 RTP 순번의 순환을 보정한다.
         pos = stream.highest + ((sequence - stream.highest + 32768) % 65536 - 32768)
         if (stream.played is not None and pos <= stream.played) or pos in stream.pending:
             return
@@ -171,7 +171,7 @@ class _Receiver:
                         )
                 self._append(user_id, stream, stream.decoder.decode(opus, fec=False), received)
             except (discord.opus.OpusError, ValueError):
-                # A bad packet only affects this speaker.
+                # 손상된 패킷은 이 화자의 디코더에서 건너뛴다.
                 continue
 
     def _append(self, user_id, stream, stereo, now, *, plc=False):
@@ -211,7 +211,7 @@ class _Receiver:
 
 
 class _WavSource(discord.AudioSource):
-    """Convert bounded in-memory PCM16 WAV incrementally on the audio thread."""
+    """오디오 스레드에서 메모리의 PCM16 WAV를 프레임 단위로 변환한다."""
 
     def __init__(self, wav_bytes: bytes):
         if len(wav_bytes) > 24 * 1024 * 1024:
@@ -260,16 +260,41 @@ class _VoiceState(VoiceConnectionState):
             raise RuntimeError("Guild voice connection changed during handshake")
         await super()._voice_connect(**kwargs)
 
+    def __init__(self, client, *, hook=None):
+        super().__init__(client, hook=hook)
+        self._leave_lock = asyncio.Lock()
+        self._leave_error = None
+        self._wait_for_leave = False
+
+    async def disconnect(self, *, force=True, cleanup=True, wait=False):
+        async with self._leave_lock:
+            if not force and not self.is_connected():
+                return
+            self._leave_error = None
+            self._wait_for_leave = wait and not self._inside_runner()
+            # discord.py가 퇴장 오류를 무시하므로 소켓 정리가 끝난 뒤 호출자에게 전달한다.
+            await super().disconnect(force=force, cleanup=cleanup, wait=False)
+            if self._leave_error is not None:
+                raise self._leave_error
+
     async def _voice_disconnect(self):
-        # discord.py also disconnects internally from the gateway poller. A
-        # stale protocol may close its sockets but must not leave another VC.
-        if self.guild.voice_client is self.voice_client:
-            if self.voice_client.channel is None:
-                # discord.py resolved an external move to an uncached channel.
-                self.voice_client.channel = self.voice_client._join_channel
-            await super()._voice_disconnect()
-        else:
-            self._expecting_disconnect = True
+        self._expecting_disconnect = True
+        if self.guild.voice_client is not self.voice_client:
+            return
+        self.state = ConnectionFlowState.disconnected
+        # 퇴장 전부터 확인 이벤트를 받아 빠른 응답도 놓치지 않는다.
+        self._disconnected.clear()
+        try:
+            await self.guild.change_voice_state(channel=None)
+            if (
+                self._wait_for_leave
+                and self.guild.me is not None
+                and self.guild.me.voice is not None
+            ):
+                await asyncio.wait_for(self._disconnected.wait(), self.timeout)
+        except (Exception, asyncio.CancelledError) as exc:
+            # 여기서 예외가 전파되면 discord.py가 웹소켓 닫기를 건너뛴다.
+            self._leave_error = exc
 
 
 class _VoiceClient(discord.VoiceClient):
@@ -280,6 +305,7 @@ class _VoiceClient(discord.VoiceClient):
         self.speakers: dict[int, int] = {}
         self.handle: VoiceHandle | None = None
         self.gateway = None
+        self.failed_join = False
         super().__init__(client, channel)
 
     @property
@@ -306,8 +332,8 @@ class _VoiceClient(discord.VoiceClient):
             if previous is not None:
                 self._forget(previous)
             self._forget(user_id)
-            # Gateway mapping and guild member/voice caches arrive independently.
-            # Check current membership, bot and mute flags when consuming audio.
+            # 게이트웨이 매핑과 길드 멤버·음성 상태 캐시는 별도로 갱신된다.
+            # 오디오를 처리할 때 채널, 봇 및 음소거 상태를 확인한다.
             if len(self.speakers) < 256:
                 self.speakers[ssrc] = user_id
 
@@ -334,8 +360,8 @@ class _VoiceClient(discord.VoiceClient):
     def _get_voice_packet(self, opus):
         if not self._can_speak():
             raise RuntimeError("VoiceChat cannot speak in this channel")
-        # Stock 2.7.1 sends clear Opus inside the outer encryption when DAVE is
-        # unavailable. Require DAVE even if readiness changes during playback.
+        # discord.py 2.7.1은 DAVE가 준비되지 않으면 Opus에 전송 암호화만 적용한다.
+        # 재생 도중에도 매 프레임에서 DAVE 사용 가능 여부를 확인한다.
         state = self._connection
         session = state.dave_session
         if not state.dave_protocol_version or not session or not session.ready:
@@ -351,9 +377,9 @@ class _VoiceClient(discord.VoiceClient):
             await self._connection.disconnect(force=True, wait=False)
 
     def cleanup(self):
-        if self.guild.voice_client is self:
-            # VoiceProtocol.cleanup derives the cache key from .channel, which
-            # may be None after an external move to an uncached channel.
+        if self.guild.voice_client is self and self._connection._leave_error is None:
+            # VoiceProtocol.cleanup은 현재 채널에서 캐시 키를 구한다.
+            # 외부 이동으로 채널이 None이 될 수 있어 입장 당시의 키를 쓴다.
             key, _ = self._join_channel._get_voice_client_key()
             self._state._remove_voice_client(key)
         if self.handle:
@@ -373,8 +399,8 @@ class VoiceHandle:
         self.pump = asyncio.create_task(self._receive(), name="VoiceChat packet receiver")
 
     def _from_socket(self, data):
-        # SocketReader is a thread. Never enqueue an unbounded series of
-        # call_soon_threadsafe callbacks when the event loop is busy.
+        # 소켓 수신 스레드가 바쁜 이벤트 루프에 콜백을 무제한으로 예약하지
+        # 않도록 크기가 제한된 큐에 패킷을 넣는다.
         if 12 <= len(data) <= 2048 and data[0] >> 6 == 2 and data[1] & 0x7F == 120:
             try:
                 self.packets.put_nowait((time.monotonic(), data))
@@ -417,7 +443,7 @@ class VoiceHandle:
                             data, bytes(state.secret_key), state.dave_session, user_id
                         )
                     except Exception:
-                        # Includes unauthenticated packets and keys changing mid-call.
+                        # 인증에 실패했거나 통화 중 키가 바뀐 패킷을 버린다.
                         continue
                     self.receiver.feed(user_id, ssrc, sequence, opus, received)
                 self.receiver.tick(now)
@@ -428,7 +454,7 @@ class VoiceHandle:
             self._start_close()
 
     async def play_wav(self, wav_bytes: bytes) -> None:
-        """Play a PCM16 WAV to completion. Cancelling the wait stops playback."""
+        """PCM16 WAV 재생이 끝날 때까지 기다린다. 호출을 취소하면 재생도 중단한다."""
         if self.playback is not None:
             raise RuntimeError("VoiceChat is already playing")
         if self.closing or not self._owned() or not self.client.is_connected():
@@ -441,6 +467,9 @@ class VoiceHandle:
         source = _WavSource(wav_bytes)
 
         def finished(error):
+            # stop()은 종료를 요청할 뿐이다. 스레드의 마지막 송신 뒤에 재생 슬롯을 비운다.
+            if self.playback is future:
+                self.playback = None
             if not future.done():
                 if error is None:
                     future.set_result(None)
@@ -458,10 +487,9 @@ class VoiceHandle:
         try:
             await future
         except asyncio.CancelledError:
-            self.client.stop()
+            if self.playback is future:
+                self.client.stop()
             raise
-        finally:
-            self.playback = None
 
     def _start_close(self):
         if self.closing is None:
@@ -482,13 +510,13 @@ class VoiceHandle:
             log.warning("VoiceChat disconnect failed")
 
     async def _retry_disconnect(self):
-        # The worker, listener and player have already been stopped. Retry
-        # only the Discord leave, and only while this client owns the guild.
+        # 수신과 재생은 이미 종료됐다. 이 클라이언트가 길드 연결을 소유하고
+        # 있을 때만 Discord 퇴장 요청을 다시 보낸다.
         if self.channel.guild.voice_client is self.client:
             await self.client.disconnect(force=True)
 
     async def close(self) -> None:
-        """Stop capture and playback and release this handle's guild connection."""
+        """수신·재생을 중단하고 이 핸들이 소유한 길드 연결을 해제한다."""
         await asyncio.shield(self._start_close())
 
     async def _close(self):
@@ -511,20 +539,25 @@ class VoiceHandle:
 async def connect_voice(
     channel: discord.VoiceChannel, on_utterance: UtteranceCallback
 ) -> VoiceHandle:
-    """Join a free guild voice connection and deliver per-user mono 16 kHz s16le."""
+    """비어 있는 길드 음성 연결을 획득해 화자별 16 kHz 모노 s16le를 전달한다."""
     if not isinstance(channel, discord.VoiceChannel):
         raise ValueError("VoiceChat requires a regular guild voice channel")
     guild = channel.guild
     if guild.me is None:
         raise RuntimeError("The bot member is unavailable")
-    if guild.voice_client is not None or guild.me.voice is not None:
-        raise RuntimeError("Guild voice connection is in use")
     try:
         lavalink.get_player(guild.id)
     except (lavalink.NodeNotFound, lavalink.PlayerNotFound):
         pass
     else:
         raise RuntimeError("Guild voice connection is in use by Lavalink")
+    previous = guild.voice_client
+    if isinstance(previous, _VoiceClient) and previous.failed_join:
+        # 입장과 뒤이은 퇴장이 모두 실패하면 호출자에게 핸들이 없다.
+        # 다음 입장 시 반환하지 못했던 연결의 퇴장을 먼저 재시도한다.
+        await previous.disconnect(force=True)
+    if guild.voice_client is not None or guild.me.voice is not None:
+        raise RuntimeError("Guild voice connection is in use")
     permissions = channel.permissions_for(guild.me)
     if not (permissions.view_channel and permissions.connect and permissions.speak):
         raise RuntimeError("VoiceChat requires View Channel, Connect and Speak")
@@ -535,8 +568,8 @@ async def connect_voice(
     except (PackageNotFoundError, discord.opus.OpusNotLoaded) as exc:
         raise RuntimeError("Install Red-DiscordBot[voicechat] and libopus") from exc
 
-    # The main gateway may deliver a late VOICE_SERVER_UPDATE after a failed
-    # join. Keep this specific filter for the lifetime of the process.
+    # 입장에 실패한 뒤에도 메인 게이트웨이의 VOICE_SERVER_UPDATE가 도착할 수
+    # 있어 이 로그 필터를 프로세스 수명 동안 유지한다.
     logging.getLogger("discord.gateway").addFilter(_omit_voice_frames)
     client = None
 
@@ -557,8 +590,13 @@ async def connect_voice(
         client._connection.add_socket_listener(handle._from_socket)
         return handle
     except BaseException:
-        if client and client.handle:
-            await client.handle.close()
-        elif client:
-            await asyncio.shield(client.disconnect(force=True))
+        if client:
+            try:
+                if client.handle:
+                    await client.handle.close()
+                else:
+                    await asyncio.shield(client.disconnect(force=True))
+            except BaseException:
+                client.failed_join = True
+                raise
         raise

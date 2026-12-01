@@ -1,4 +1,4 @@
-"""Offline round trip through two native DAVE endpoints and Discord's Opus codec."""
+"""두 DAVE 세션과 Discord의 Opus 코덱으로 음성 송수신을 오프라인에서 검증한다."""
 
 import struct
 from types import SimpleNamespace
@@ -10,7 +10,7 @@ from redbot.cogs.voicechat import transport
 
 
 def _vector(value):
-    """Encode a short MLS opaque vector (RFC 9420 section 2.1.2)."""
+    """짧은 MLS 바이트열을 RFC 9420의 2.1.2절에 따라 길이와 함께 인코딩한다."""
     size = len(value)
     assert size < 16384
     prefix = bytes([size]) if size < 64 else struct.pack(">H", 0x4000 | size)
@@ -19,7 +19,7 @@ def _vector(value):
 
 @pytest.fixture
 def participants():
-    """The local gateway signs one external MLS Add proposal with an ephemeral key."""
+    """로컬 게이트웨이가 임시 키로 외부 MLS Add 제안 하나에 서명한다."""
     davey = pytest.importorskip("davey")
     pytest.importorskip("nacl.secret")
     ec = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ec")
@@ -36,8 +36,8 @@ def participants():
     for participant in (speaker, receiver):
         participant.set_external_sender(external_sender)
 
-    # RFC 9420 sections 6.1 and 12.1.8.1. External sender zero proposes adding
-    # the receiver's fresh key package to the group's initial epoch.
+    # RFC 9420의 6.1절과 12.1.8.1절에 따라 외부 송신자 0번이 첫 에포크에
+    # 수신자의 새 키 패키지를 추가하도록 제안한다.
     group = _vector(struct.pack(">Q", channel_id))
     public_message = struct.pack(">HH", 1, 1)
     sender = struct.pack(">QBI", 0, 2, 0)
@@ -54,7 +54,7 @@ def participants():
 
 
 def _opus():
-    # Twenty milliseconds of a stereo square wave, encoded by real libopus.
+    # 스테레오 구형파 20 ms를 libopus로 인코딩한다.
     cycle = struct.pack("<hh", 2000, 2000) * 48 + struct.pack("<hh", -2000, -2000) * 48
     return discord.opus.Encoder().encode(cycle * 10, 960)
 
@@ -94,8 +94,8 @@ def test_native_rtp_authentication_extensions_and_dave_attribution(participants)
 
     speaker_id, speaker, receiver = participants
     key = bytes(range(32))
-    # Padding, extension preamble and one CSRC. Only the extension contents
-    # and the padding travel inside the transport ciphertext.
+    # 이 RTP 패킷은 패딩, 헤더 확장, CSRC 하나를 포함한다.
+    # 확장 데이터와 패딩은 음성 프레임과 함께 전송 계층에서 암호화된다.
     header = struct.pack(">BBHIIIHH", 0xB1, 120, 1, 960, 42, 12, 0xBEDE, 1)
 
     def wrap(inner, counter):

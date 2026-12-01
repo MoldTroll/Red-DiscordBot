@@ -1,6 +1,6 @@
 -c base.txt
 
-# Match the private gateway hooks and the MLS commit API used by the transport.
+# 전송 계층이 사용하는 게이트웨이 훅과 MLS 커밋 API에 맞는 버전을 고정한다.
 discord.py==2.7.1
 davey==0.1.7
 PyNaCl==1.5.0

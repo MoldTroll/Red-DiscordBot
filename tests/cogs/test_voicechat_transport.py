@@ -1,4 +1,4 @@
-"""Per-speaker segmentation and PCM playback using generated audio."""
+"""합성 음성으로 화자별 발화 분리와 PCM 재생을 검증한다."""
 
 import asyncio
 import io
@@ -31,7 +31,7 @@ def channel():
 async def receive(channel, monkeypatch):
     class Decoder:
         def decode(self, packet, *, fec=False):
-            # One 20 ms stereo frame at 48 kHz with the supplied amplitude.
+            # 주어진 진폭으로 48 kHz 스테레오 프레임 20 ms를 만든다.
             return (packet if packet is not None else bytes(2)) * (960 * 2)
 
     monkeypatch.setattr(discord.opus, "Decoder", Decoder)

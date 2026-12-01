@@ -1,9 +1,10 @@
-"""Offline tests of discord.py connection, socket, and audio-player boundaries."""
+"""discord.py 연결, 소켓과 오디오 플레이어의 상호작용을 오프라인에서 검증한다."""
 
 import asyncio
 import io
 import logging
 import struct
+import threading
 import wave
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -39,6 +40,7 @@ def endpoint(monkeypatch):
     def init_client(voice, bot, target):
         voice._join_channel = voice.channel = target
         voice.handle = None
+        voice.failed_join = False
         voice.gateway = None
         voice.speakers = {}
         voice._connection = SimpleNamespace(
@@ -50,6 +52,14 @@ def endpoint(monkeypatch):
             remove_socket_listener=Mock(),
             disconnect=AsyncMock(),
         )
+
+        async def release(*, force, wait):
+            if guild.voice_client is voice:
+                guild.voice_client = None
+                guild.me.voice = None
+
+        voice._connection._leave_error = None
+        voice._connection.disconnect.side_effect = release
         voice.play = Mock()
         voice.stop = Mock()
 
@@ -64,13 +74,6 @@ def endpoint(monkeypatch):
 
     channel.connect = AsyncMock(side_effect=connect)
 
-    async def disconnect(voice, *, force):
-        assert guild.voice_client is voice
-        guild.voice_client = None
-        guild.me.voice = None
-        voice.cleanup()
-
-    monkeypatch.setattr(discord.VoiceClient, "disconnect", disconnect)
     return channel
 
 
@@ -110,13 +113,64 @@ async def test_cancel_playback_and_propagate_player_error(endpoint):
         with pytest.raises(asyncio.CancelledError):
             await playing
         voice.stop.assert_called_once()
-        after(None)  # the old player can finish after a cancellation
+        after(None)  # 이전 플레이어의 종료 통지는 취소 뒤에 도착할 수 있다.
         playing = asyncio.create_task(handle.play_wav(wav_sample()))
         await asyncio.sleep(0)
         voice.play.call_args.kwargs["after"](ValueError("broken source"))
         with pytest.raises(ValueError, match="broken source"):
             await playing
     finally:
+        await handle.close()
+
+
+async def test_cancelled_audio_thread_finishes_sending_before_next_play(endpoint, monkeypatch):
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    voice = handle.client
+    # 소켓 송신만 기록하고 재생과 중단은 discord.py의 실제 스레드에서 실행한다.
+    del voice.play, voice.stop
+    voice._player = None
+    loop = asyncio.get_running_loop()
+    voice.client = SimpleNamespace(loop=loop)
+    voice._connection.ws = SimpleNamespace(speak=AsyncMock())
+    sent = []
+    voice.send_audio_packet = lambda opus, *, encode: sent.append(opus)
+    reading = asyncio.Event()
+    release = threading.Event()
+
+    class Source(discord.AudioSource):
+        def __init__(self, marker):
+            self.marker = marker
+
+        def is_opus(self):
+            return True
+
+        def read(self):
+            marker, self.marker = self.marker, b""
+            if marker == b"first":
+                loop.call_soon_threadsafe(reading.set)
+                assert release.wait(3)
+            return marker
+
+    monkeypatch.setattr(transport, "_WavSource", Source)
+    try:
+        first = asyncio.create_task(handle.play_wav(b"first"))
+        await asyncio.wait_for(reading.wait(), 2)
+        player = voice._player
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        with pytest.raises(RuntimeError, match="already playing"):
+            await handle.play_wav(b"next")
+
+        release.set()
+        await asyncio.to_thread(player.join, 2)
+        assert not player.is_alive()
+        first_packets = list(sent)
+        await asyncio.wait_for(handle.play_wav(b"next"), 2)
+        assert first_packets == [b"first", *([discord.player.OPUS_SILENCE] * 5)]
+        assert sent[len(first_packets) :] == [b"next", *([discord.player.OPUS_SILENCE] * 5)]
+    finally:
+        release.set()
         await handle.close()
 
 
@@ -174,7 +228,7 @@ async def test_sender_mapping_and_receive_gate(endpoint, monkeypatch):
     handle = await transport.connect_voice(endpoint, AsyncMock())
     voice = handle.client
     ws = SimpleNamespace(CLIENT_DISCONNECT=13, SPEAKING=5)
-    voice.gateway = ws  # Already negotiated before connect_voice returned.
+    voice.gateway = ws  # connect_voice가 반환될 때 게이트웨이 협상은 끝난 상태다.
     try:
         for user in [7, 8, 9, 8]:
             await voice._voice_event(ws, {"op": 5, "d": {"user_id": str(user), "ssrc": 12}})
@@ -190,7 +244,7 @@ async def test_sender_mapping_and_receive_gate(endpoint, monkeypatch):
 
         async def receive():
             handle._from_socket(packet)
-            # Allow two polls of the packet queue.
+            # 수신 작업이 패킷 큐를 두 번 확인할 시간을 준다.
             await asyncio.sleep(0.05)
 
         guild.me.voice.self_deaf = True
@@ -249,7 +303,7 @@ async def test_gateway_and_callback_logs_omit_private_payloads(endpoint, caplog)
             bot=False,
             voice=SimpleNamespace(channel=endpoint, self_mute=False, mute=False, suppress=False),
         )
-        # Exercise the real 2.7.1 voice websocket logging calls using dummy keys.
+        # 테스트용 키로 discord.py 2.7.1 웹소켓의 실제 로깅 경로를 실행한다.
         ws = discord.gateway.DiscordVoiceWebSocket(AsyncMock(), asyncio.get_running_loop())
         for opcode in (ws.IDENTIFY, ws.RESUME):
             await ws.send_as_json({"op": opcode, "d": {"token": secret}})
@@ -276,35 +330,51 @@ async def test_gateway_and_callback_logs_omit_private_payloads(endpoint, caplog)
     assert not any("websocket frame" in record.getMessage() for record in caplog.records)
 
 
+@pytest.mark.parametrize("failure", ["gateway", "timeout"])
 @pytest.mark.parametrize("replaced", [False, True])
-async def test_failed_close_retries_only_owned_disconnect(endpoint, replaced):
+async def test_failed_close_retries_only_owned_disconnect(endpoint, replaced, failure):
     handle = await transport.connect_voice(endpoint, AsyncMock())
     voice = handle.client
-    original_disconnect = voice.disconnect
+    guild = endpoint.guild
+    endpoint._get_voice_client_key.return_value = (guild.id, "guild_id")
+    voice._state = SimpleNamespace(
+        _remove_voice_client=lambda key: setattr(guild, "voice_client", None)
+    )
+    # 실제 discord.py 종료 경로를 실행해 소켓과 캐시 정리 결과를 확인한다.
+    state = voice._connection = transport._VoiceState(voice)
+    state.state = transport.ConnectionFlowState.connected
+    state.timeout = 0.05
+    state.ws = SimpleNamespace(close=AsyncMock())
     attempts = 0
 
-    async def transient_disconnect(*, force):
+    async def leave(*, channel):
         nonlocal attempts
+        assert channel is None
         attempts += 1
         if attempts == 1:
-            raise OSError("temporary gateway failure")
-        await original_disconnect(force=force)
+            if failure == "gateway":
+                raise OSError("temporary gateway failure")
+            return
+        guild.me.voice = None
+        await state.voice_state_update({"channel_id": None})
 
-    voice.disconnect = transient_disconnect
-    with pytest.raises(OSError, match="temporary gateway failure"):
+    guild.change_voice_state = AsyncMock(side_effect=leave)
+    with pytest.raises(OSError if failure == "gateway" else asyncio.TimeoutError):
         await handle.close()
     assert handle.pump.done() and handle.receiver.worker.done()
-    assert endpoint.guild.voice_client is voice
+    state.ws.close.assert_awaited_once()
+    await asyncio.to_thread(state._socket_reader.join, 1)
+    assert not state._socket_reader.is_alive()
+    assert guild.voice_client is voice
     if replaced:
-        endpoint.guild.voice_client = replacement = Mock()
+        guild.voice_client = replacement = Mock()
     await asyncio.gather(handle.close(), handle.close())
     await handle.close()
-    voice._connection.remove_socket_listener.assert_called_once()
     if replaced:
-        assert attempts == 1 and endpoint.guild.voice_client is replacement
+        assert attempts == 1 and guild.voice_client is replacement
         replacement.disconnect.assert_not_called()
     else:
-        assert attempts == 2 and endpoint.guild.voice_client is None
+        assert attempts == 2 and guild.voice_client is None
 
 
 async def test_replaced_client_is_cleaned_even_during_incomplete_join(endpoint):
@@ -337,3 +407,34 @@ async def test_uncached_external_move_keeps_original_guild_ownership(endpoint):
     finally:
         await handle.close()
     assert endpoint.guild.voice_client is None
+
+
+async def test_failed_join_without_handle_can_release_its_own_client_on_next_join(endpoint):
+    connect = endpoint.connect.side_effect
+    first_client = None
+
+    async def join(**options):
+        nonlocal first_client
+        voice = await connect(**options)
+        if first_client is None:
+            first_client = voice
+            release = voice._connection.disconnect.side_effect
+
+            async def fail_once(**kwargs):
+                voice._connection.disconnect.side_effect = release
+                raise OSError("temporary leave failure")
+
+            voice._connection.disconnect.side_effect = fail_once
+            raise ValueError("join failed")
+        return voice
+
+    endpoint.connect.side_effect = join
+    with pytest.raises(OSError, match="temporary leave failure"):
+        await transport.connect_voice(endpoint, AsyncMock())
+    assert endpoint.guild.voice_client is first_client
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    try:
+        assert handle.client is endpoint.guild.voice_client and handle.client is not first_client
+        assert first_client._connection.disconnect.await_count == 2
+    finally:
+        await handle.close()
