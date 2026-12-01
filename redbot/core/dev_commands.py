@@ -341,15 +341,14 @@ class DevOutput:
                         pass
                     else:
                         exc.lineno -= line_offset
-                        if sys.version_info >= (3, 10) and exc.end_lineno is not None:
+                        if exc.end_lineno is not None:
                             exc.end_lineno -= line_offset
                 else:
                     exc.lineno -= line_offset
-                    if sys.version_info >= (3, 10) and exc.end_lineno is not None:
+                    if exc.end_lineno is not None:
                         exc.end_lineno -= line_offset
 
         top_traceback_exc = traceback.TracebackException(exc_type, exc, tb)
-        py311_or_above = sys.version_info >= (3, 11)
         queue = [  # actually a stack but 'stack' is easy to confuse with actual traceback stack
             top_traceback_exc,
         ]
@@ -389,24 +388,18 @@ class DevOutput:
                     continue
                 lineno -= line_offset
                 # support for enhanced error locations in tracebacks
-                if py311_or_above:
-                    end_lineno = frame_summary.end_lineno
-                    if end_lineno is not None:
-                        end_lineno -= line_offset
-                    frame_summary = traceback.FrameSummary(
-                        frame_summary.filename,
-                        lineno,
-                        frame_summary.name,
-                        line=line,
-                        end_lineno=end_lineno,
-                        colno=frame_summary.colno,
-                        end_colno=frame_summary.end_colno,
-                    )
-                else:
-                    frame_summary = traceback.FrameSummary(
-                        frame_summary.filename, lineno, frame_summary.name, line=line
-                    )
-                stack_summary[idx] = frame_summary
+                end_lineno = frame_summary.end_lineno
+                if end_lineno is not None:
+                    end_lineno -= line_offset
+                stack_summary[idx] = traceback.FrameSummary(
+                    frame_summary.filename,
+                    lineno,
+                    frame_summary.name,
+                    line=line,
+                    end_lineno=end_lineno,
+                    colno=frame_summary.colno,
+                    end_colno=frame_summary.end_colno,
+                )
 
         return "".join(top_traceback_exc.format())
 
