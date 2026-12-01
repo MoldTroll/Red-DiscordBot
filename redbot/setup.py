@@ -408,6 +408,31 @@ def open_file_from_tar(tar: tarfile.TarFile, arcname: str) -> Optional[IO[bytes]
     return fp
 
 
+def _is_reserved_windows_component(name: str) -> bool:
+    # isreserved() accepts full paths and can interpret a component as a drive.
+    if ":" in name:
+        return True
+    if hasattr(os.path, "isreserved"):
+        return os.path.isreserved(name)
+    # Before Python 3.13, pathlib only recognized reserved device names.
+    if any(ord(char) < 32 or char in '<>"|?*' for char in name):
+        return True
+    return name.endswith((" ", ".")) or Path(name).is_reserved()
+
+
+def _backup_data_filter(member: tarfile.TarInfo, destination: str) -> tarfile.TarInfo:
+    # Red backs up regular files. Older archives may also contain directory entries.
+    if member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+        raise tarfile.FilterError("Expected a regular file or directory.")
+
+    path = Path(member.name)
+    if path.anchor or ".." in path.parts:
+        raise tarfile.FilterError("Expected a relative path without parent directory components.")
+    if os.name == "nt" and any(_is_reserved_windows_component(part) for part in path.parts):
+        raise tarfile.FilterError("Reserved Windows path.")
+    return tarfile.data_filter(member, destination)
+
+
 class RestoreInfo:
     STORAGE_BACKENDS = {
         BackendType.JSON: "JSON",
@@ -648,11 +673,26 @@ class RestoreInfo:
         self.storage_details = driver_cls.get_config_details()
 
     def extractall(self) -> None:
+        if getattr(tarfile, "data_filter", None) is None:
+            self._error_and_exit(
+                "Backup restore requires Python's tarfile data filter. Update Python and retry."
+            )
+
         to_extract = self.get_tar_members_to_extract()
+        # A filter rejection must abort the restore before the instance is registered.
+        self.tar.errorlevel = max(self.tar.errorlevel, 1)
         with detailed_progress(unit="files") as progress:
             progress_tracker = progress.track(to_extract, description="Extracting data")
-            # tar.errorlevel == 0 so errors are printed to stderr
-            self.tar.extractall(path=self.data_path, members=progress_tracker)
+            try:
+                self.tar.extractall(
+                    path=self.data_path, members=progress_tracker, filter=_backup_data_filter
+                )
+            except tarfile.FilterError:
+                self._error_and_exit(
+                    "The backup extraction policy rejected an entry. Only regular files and "
+                    "directories with safe relative paths can be restored. "
+                    "The data directory may contain partially restored files."
+                )
 
     def get_basic_config(self, use_json: bool = False) -> dict:
         default_dirs = deepcopy(data_manager.basic_config_default)
@@ -756,11 +796,6 @@ async def restore_instance(
     else:
         restore_downloader = not skip_downloader_restore
     with tar:
-        # The filter functionality exists on Python 3.11.4+.
-        # We'll use the value consistent with the 3.11's default
-        # since there's no reason we shouldn't trust the archive
-        # that we generated ourselves.
-        tar.extraction_filter = getattr(tarfile, "fully_trusted_filter", None)
         restore_info = RestoreInfo.from_tar(
             tar,
             restore_downloader=restore_downloader,

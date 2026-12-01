@@ -92,6 +92,16 @@ To make a backup, perform the following steps:
 Restoring backups
 *****************
 
+Restoring a backup requires Python's ``tarfile`` data extraction filter, available
+since Python 3.11.4. Red restores regular files and directories with relative paths.
+It rejects paths with parent directory components (``..``) and, on Windows, reserved
+names. Older backups containing symbolic or hard links among the entries selected
+for restoration will be rejected.
+
+If an entry is rejected, the restore stops before registering the instance. Files
+already extracted remain in the data directory. Review those files and use an
+empty data directory when retrying the restore.
+
 Windows
 -------
 
