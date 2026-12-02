@@ -12,6 +12,7 @@ from redbot.core.data_manager import cog_data_path
 from .services import ServiceError
 from .session import MAX_SESSIONS, SessionError, SessionManager
 from .settings import SettingsError, build_clients, initialize, read_settings
+from .text import TextMentions
 
 
 log = logging.getLogger("red.cogs.voicechat")
@@ -54,7 +55,7 @@ async def _connect(channel, on_utterance):
 
 
 class VoiceChat(commands.Cog):
-    """허용된 서버에서 음성을 전사하고 캐릭터 호출에 답합니다."""
+    """허용된 서버에서 텍스트 멘션과 음성 호출에 캐릭터로 답합니다."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -66,6 +67,7 @@ class VoiceChat(commands.Cog):
         self._permissions_lock = asyncio.Lock()
         self._closing = False
         self._pending = {}
+        self._text = TextMentions(self)
         self._sessions = SessionManager(
             self._is_allowed,
             _connect,
@@ -89,9 +91,11 @@ class VoiceChat(commands.Cog):
 
     async def cog_unload(self):
         self._closing = True
+        text_tasks = self._text.forget()
         for cancelled in self._pending.values():
             cancelled.set()
         try:
+            await asyncio.gather(*text_tasks, return_exceptions=True)
             await self._sessions.close()
         finally:
             async with self._permissions_lock:
@@ -147,12 +151,12 @@ class VoiceChat(commands.Cog):
 
     @commands.group()
     async def voicechat(self, ctx):
-        """음성 대화 수신과 인스턴스별 허용 서버를 관리합니다."""
+        """캐릭터 대화 허용 서버, 요청 한도와 음성 연결을 관리합니다."""
 
     @voicechat.command()
     @commands.is_owner()
     async def allow(self, ctx, guild_id: int):
-        """지정한 서버 ID에 수신 시작을 허용합니다."""
+        """지정한 서버에서 텍스트 멘션과 음성 수신 시작을 허용합니다."""
         await self._require_owner(ctx)
         if not 0 < guild_id < 2**64:
             return await ctx.send("유효한 서버 ID를 입력하세요.")
@@ -165,12 +169,12 @@ class VoiceChat(commands.Cog):
                 self._allowed.add(guild_id)
 
             await _finish_config_write(save_allowance())
-        await ctx.send(f"서버 {guild_id}에서 음성 대화를 시작할 수 있습니다.")
+        await ctx.send(f"서버 {guild_id}에서 텍스트 멘션과 음성 대화를 허용했습니다.")
 
     @voicechat.command()
     @commands.is_owner()
     async def revoke(self, ctx, guild_id: int):
-        """허용을 회수하고 연결 중이거나 처리 중인 음성 대화를 종료합니다."""
+        """지정한 서버의 허용을 회수하고 텍스트 및 음성 대화를 종료합니다."""
         await self._require_owner(ctx)
         stopping = None
         saved = disconnected = False
@@ -179,6 +183,7 @@ class VoiceChat(commands.Cog):
                 if self._closing:
                     raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
                 self._allowed.discard(guild_id)
+                self._text.forget(guild_id)
                 self._cancel_start(guild_id)
                 stopping = asyncio.create_task(self._sessions.stop(guild_id))
                 try:
@@ -299,6 +304,10 @@ class VoiceChat(commands.Cog):
         await ctx.send("이 서버의 음성 대화 수신을 중지했습니다.")
 
     @commands.Cog.listener()
+    async def on_message_without_command(self, message):
+        await self._text.handle(message)
+
+    @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         if member != member.guild.me or before.channel == after.channel:
             return
@@ -307,20 +316,24 @@ class VoiceChat(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_unavailable(self, guild):
+        self._text.forget(guild.id)
         await self._stop(guild.id)
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild):
+        self._text.forget(guild.id)
         await self._stop(guild.id)
 
     @commands.Cog.listener()
     async def on_command_completion(self, ctx):
         if ctx.command.qualified_name not in {"command disablecog", "command defaultdisablecog"}:
             return
-        for guild_id in self._occupied_guilds():
+        for guild_id in self._occupied_guilds() | {guild for guild, _ in self._text.channels}:
             if await self.bot.cog_disabled_in_guild_raw(self.qualified_name, guild_id):
+                self._text.forget(guild_id)
                 await self._stop(guild_id)
 
     @commands.Cog.listener()
     async def on_disconnect(self):
+        self._text.forget()
         await asyncio.gather(*(self._stop(guild_id) for guild_id in self._occupied_guilds()))

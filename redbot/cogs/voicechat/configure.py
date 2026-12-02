@@ -17,6 +17,7 @@ from .settings import (
     MAX_FILE_BYTES,
     SettingsError,
     build_clients,
+    build_engine,
     read_bounded_file,
     read_settings,
 )
@@ -140,7 +141,15 @@ def _replace(path: Path, data: bytes, original: bytes, metadata: os.stat_result)
             temporary_path.unlink()
 
 
-def _apply(directory: Path, patch: Path, expected: str) -> str:
+def _validate(directory: Path, text_only: bool, *, values=None):
+    settings = read_settings(directory, values=values)
+    if text_only:
+        build_engine(settings)
+    else:
+        build_clients(settings)
+
+
+def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> str:
     if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected.lower()):
         raise SettingsError("SHA-256 값이 필요합니다.")
     path = (directory / "voicechat.json").resolve(strict=True)
@@ -150,8 +159,11 @@ def _apply(directory: Path, patch: Path, expected: str) -> str:
         if revision != expected.lower():
             raise _RevisionChanged
         current = _object(original)
-        updated = {**current, **_object(read_bounded_file(patch)[0])}
-        build_clients(read_settings(directory, values=updated))
+        changes = _object(read_bounded_file(patch)[0])
+        if text_only and changes.keys() - {"model", "openai_key_file"}:
+            raise SettingsError("텍스트 전용 변경에는 model과 openai_key_file만 지정할 수 있습니다.")
+        updated = {**current, **changes}
+        _validate(directory, text_only, values=updated)
         if updated == current:
             _confirm(path, original, metadata)
             return revision
@@ -166,11 +178,15 @@ def main(argv=None) -> int:
     parser = _Parser(description="음성 대화 인스턴스의 오프라인 설정 도구", allow_abbrev=False)
     parser.add_argument("--directory", type=Path, required=True, help="음성 대화 Cog 데이터 디렉터리")
     actions = parser.add_subparsers(dest="action", required=True)
-    actions.add_parser("check", help="설정과 인증 파일 검사")
+    check = actions.add_parser("check", help="설정과 인증 파일 검사", allow_abbrev=False)
     actions.add_parser("revision", help="현재 voicechat.json의 SHA-256 출력")
     apply = actions.add_parser("apply", help="지정한 버전에 부분 변경 적용", allow_abbrev=False)
     apply.add_argument("--patch", type=Path, required=True, help="변경할 항목을 담은 JSON 파일")
     apply.add_argument("--expect", required=True, help="변경 전 파일의 SHA-256")
+    check.add_argument("--text-only", action="store_true", help="음성 워커 없이 캐릭터 엔진 설정만 검사")
+    apply.add_argument(
+        "--text-only", action="store_true", help="음성 워커 없이 model과 openai_key_file만 변경"
+    )
     args = parser.parse_args(argv)
     try:
         if args.action == "revision":
@@ -178,10 +194,10 @@ def main(argv=None) -> int:
                 read_bounded_file(args.directory / "voicechat.json")[0]
             ).hexdigest()
         elif args.action == "check":
-            build_clients(read_settings(args.directory))
+            _validate(args.directory, args.text_only)
             result = "OK"
         else:
-            result = _apply(args.directory, args.patch, args.expect)
+            result = _apply(args.directory, args.patch, args.expect, text_only=args.text_only)
     except _RevisionChanged:
         print("설정이 변경되었습니다. 현재 버전을 확인하고 다시 시도하세요.", file=sys.stderr)
         return 1
