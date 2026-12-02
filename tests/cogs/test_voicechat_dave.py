@@ -130,7 +130,11 @@ async def test_native_initial_dave_frames_reordered_before_decryption(
     speaker_id, speaker, receiver = participants
     key = bytes(range(32))
     state = SimpleNamespace(
-        can_encrypt=True, dave_session=receiver, secret_key=key, remove_socket_listener=Mock()
+        can_encrypt=True,
+        dave_session=receiver,
+        secret_key=key,
+        remove_socket_listener=Mock(),
+        stop_connecting=Mock(),
     )
     channel = Mock(spec=discord.VoiceChannel)
     voice = SimpleNamespace(

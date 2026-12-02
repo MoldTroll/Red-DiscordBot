@@ -55,6 +55,7 @@ def endpoint(monkeypatch):
             is_connected=lambda: True,
             add_socket_listener=Mock(),
             remove_socket_listener=Mock(),
+            stop_connecting=Mock(return_value=asyncio.gather()),
             disconnect=AsyncMock(),
         )
 
@@ -423,18 +424,24 @@ async def test_gateway_and_callback_logs_omit_private_payloads(endpoint, caplog)
     assert not any("websocket frame" in record.getMessage() for record in caplog.records)
 
 
+def sdk_state(voice):
+    # 로컬 길드 캐시와 실제 SDK 연결 상태를 묶어 퇴장과 소켓 정리를 검증한다.
+    guild = voice.guild
+    voice.channel._get_voice_client_key.return_value = (guild.id, "guild_id")
+    voice._state = SimpleNamespace(
+        _remove_voice_client=lambda key: setattr(guild, "voice_client", None)
+    )
+    state = voice._connection = transport._VoiceState(voice)
+    return state
+
+
 @pytest.mark.parametrize("failure", ["gateway", "timeout"])
 @pytest.mark.parametrize("replaced", [False, True])
 async def test_failed_close_retries_only_owned_disconnect(endpoint, replaced, failure):
     handle = await transport.connect_voice(endpoint, AsyncMock())
     voice = handle.client
     guild = endpoint.guild
-    endpoint._get_voice_client_key.return_value = (guild.id, "guild_id")
-    voice._state = SimpleNamespace(
-        _remove_voice_client=lambda key: setattr(guild, "voice_client", None)
-    )
-    # 실제 discord.py 종료 경로를 실행해 소켓과 캐시 정리 결과를 확인한다.
-    state = voice._connection = transport._VoiceState(voice)
+    state = sdk_state(voice)
     state.state = transport.ConnectionFlowState.connected
     state.timeout = 0.05
     state.ws = SimpleNamespace(close=AsyncMock())
@@ -494,11 +501,7 @@ async def test_replaced_client_is_cleaned_even_during_incomplete_join(endpoint):
 async def test_poller_close_without_gateway_confirmation_retains_owner(endpoint):
     guild = endpoint.guild
     voice = await endpoint.connect(cls=transport._VoiceClient)
-    endpoint._get_voice_client_key.return_value = (guild.id, "guild_id")
-    voice._state = SimpleNamespace(
-        _remove_voice_client=lambda key: setattr(guild, "voice_client", None)
-    )
-    state = voice._connection = transport._VoiceState(voice)
+    state = sdk_state(voice)
     state.timeout = 0.05
     state.state = transport.ConnectionFlowState.connected
     state.ws = SimpleNamespace(
@@ -530,11 +533,7 @@ async def test_final_disconnect_prevents_poller_resume_during_leave(endpoint):
     guild = endpoint.guild
     handle = await transport.connect_voice(endpoint, AsyncMock())
     voice = handle.client
-    endpoint._get_voice_client_key.return_value = (guild.id, "guild_id")
-    voice._state = SimpleNamespace(
-        _remove_voice_client=lambda key: setattr(guild, "voice_client", None)
-    )
-    state = voice._connection = transport._VoiceState(voice)
+    state = sdk_state(voice)
     state.timeout = 2
     state.state = transport.ConnectionFlowState.connected
     polling = asyncio.Event()
@@ -575,6 +574,137 @@ async def test_final_disconnect_prevents_poller_resume_during_leave(endpoint):
         await asyncio.to_thread(state._socket_reader.join, 1)
     guild.change_voice_state.assert_awaited_once_with(channel=None)
     assert guild.voice_client is None
+
+
+@pytest.mark.parametrize("worker", ["poller", "connector"])
+async def test_public_close_preserves_sdk_leave_already_waiting_for_ack(endpoint, worker):
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    voice = handle.client
+    guild = endpoint.guild
+    state = sdk_state(voice)
+    state.state = transport.ConnectionFlowState.connected
+    state.ws = SimpleNamespace(
+        close=AsyncMock(),
+        poll_event=AsyncMock(side_effect=discord.ConnectionClosed(None, shard_id=None, code=1000)),
+    )
+    waiting = asyncio.Event()
+    guild.change_voice_state = AsyncMock(side_effect=lambda **kwargs: waiting.set())
+    if worker == "poller":
+        expected = None
+        task = state._runner = asyncio.create_task(state._poll_voice_ws(reconnect=False))
+    else:
+        expected = asyncio.TimeoutError("handshake timed out")
+        state._connect = AsyncMock(side_effect=expected)
+        task = state._connector = asyncio.create_task(
+            state._wrap_connect(False, 1, False, False, False)
+        )
+    try:
+        await asyncio.wait_for(waiting.wait(), 1)
+        handle._start_close()
+        assert not task.cancelling()
+    finally:
+        guild.me.voice = None
+        await voice.on_voice_state_update({"channel_id": None})
+        await asyncio.wait_for(handle.close(), 1)
+        await asyncio.to_thread(state._socket_reader.join, 1)
+    assert (await asyncio.gather(task, return_exceptions=True))[0] is expected
+    guild.change_voice_state.assert_awaited_once_with(channel=None)
+    assert guild.voice_client is None
+
+
+@pytest.mark.parametrize("flow", ["server", "connected", "move", "connector"])
+async def test_final_close_stops_gateway_updates_and_connectors(endpoint, flow):
+    guild = endpoint.guild
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    voice = handle.client
+    voice.loop = asyncio.get_running_loop()
+    endpoint.id = 2
+    guild.get_channel = lambda _: endpoint
+    state = sdk_state(voice)
+    # 수신 루프가 먼저 종료하지 않게 해 공개 close와 게이트웨이의 실행 순서를 고정한다.
+    voice.is_connected = lambda: True
+    state.state = (
+        transport.ConnectionFlowState.connected
+        if flow == "connected"
+        else transport.ConnectionFlowState.websocket_connected
+    )
+    state.reconnect = False
+    state.timeout = 3
+    update_started = asyncio.Event()
+    resume = asyncio.Event()
+    leave_sent = asyncio.Event()
+    join_sent = asyncio.Event()
+    sends = []
+
+    async def close_ws(*args):
+        if not update_started.is_set():
+            update_started.set()
+            await resume.wait()
+
+    async def change_voice_state(*, channel, **kwargs):
+        sends.append(channel)
+        if channel is None:
+            leave_sent.set()
+        else:
+            join_sent.set()
+
+    state.ws = SimpleNamespace(close=AsyncMock(side_effect=close_ws))
+    state.socket = Mock()
+    state._create_socket = Mock(wraps=state._create_socket)
+    state._connect_websocket = AsyncMock(side_effect=AssertionError("Unexpected voice handshake"))
+    guild.change_voice_state = AsyncMock(side_effect=change_voice_state)
+    server = {"guild_id": str(guild.id), "endpoint": "voice.invalid", "token": "test"}
+    move = {"channel_id": "3", "session_id": "test"}
+    update = asyncio.create_task(
+        voice.on_voice_state_update(move)
+        if flow == "move"
+        else voice.on_voice_server_update(server)
+    )
+    try:
+        await asyncio.wait_for(update_started.wait(), 1)
+        if flow == "connector":
+            # SDK가 커넥터를 만든 뒤 핸드셰이크에서 다음 게이트웨이 이벤트를 기다린다.
+            resume.set()
+            await asyncio.wait_for(asyncio.shield(update), 1)
+            await asyncio.wait_for(join_sent.wait(), 1)
+            assert sends == [endpoint]
+            sends.clear()
+        closing = asyncio.create_task(handle.close())
+        await asyncio.wait_for(leave_sent.wait(), 1)
+        resume.set()
+        await asyncio.gather(update, return_exceptions=True)
+        # 퇴장 확인 전후에 이전 클라이언트에 늦게 배달되는 메인 게이트웨이 이벤트다.
+        for acknowledged in (False, True):
+            if acknowledged:
+                guild.me.voice = None
+                await voice.on_voice_state_update({"channel_id": None})
+                await asyncio.wait_for(closing, 1)
+            await voice.on_voice_server_update({**server, "endpoint": "late.invalid"})
+            await voice.on_voice_state_update({**move, "session_id": "late"})
+            assert state.state is transport.ConnectionFlowState.disconnected
+            assert state.endpoint != "late.invalid" and state.session_id != "late"
+        assert state._connector is None or state._connector.done()
+        assert state._runner is None or state._runner.done()
+        assert state._create_socket.call_count == (1 if flow == "connector" else 0)
+        if flow == "connector":
+            assert state.socket.fileno() == -1
+        else:
+            state.socket.close.assert_called()
+        state._connect_websocket.assert_not_awaited()
+        assert sends == [None] and guild.voice_client is None
+        assert handle.pump.done() and handle.receiver.worker.done()
+    finally:
+        resume.set()
+        update.cancel()
+        await asyncio.gather(update, return_exceptions=True)
+        guild.me.voice = None
+        await voice.on_voice_state_update({"channel_id": None})
+        if state._connector is not None:
+            state._connector.cancel()
+            await asyncio.gather(state._connector, return_exceptions=True)
+        await handle.close()
+        await asyncio.to_thread(state._socket_reader.join, 1)
+        assert not state._socket_reader.is_alive()
 
 
 @pytest.mark.parametrize("deadline", [False, True])

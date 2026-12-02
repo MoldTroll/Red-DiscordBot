@@ -301,6 +301,8 @@ class _WavSource(discord.AudioSource):
 
 class _VoiceState(VoiceConnectionState):
     async def _voice_connect(self, **kwargs):
+        if self._gateway_closed is not None:
+            raise asyncio.CancelledError
         if self.guild.voice_client is not self.voice_client:
             raise RuntimeError("Guild voice connection changed during handshake")
         await super()._voice_connect(**kwargs)
@@ -309,6 +311,52 @@ class _VoiceState(VoiceConnectionState):
         super().__init__(client, hook=hook)
         self._leave_lock = asyncio.Lock()
         self._leave_error = None
+        self._gateway_updates = set()
+        self._gateway_closed = None
+        self._stopped_connecting = None
+
+    async def _gateway_update(self, handler, data):
+        if self._gateway_closed is not None or self.guild.voice_client is not self.voice_client:
+            return
+        task = asyncio.current_task()
+        self._gateway_updates.add(task)
+        try:
+            await handler(data)
+        finally:
+            self._gateway_updates.discard(task)
+
+    async def voice_server_update(self, data):
+        await self._gateway_update(super().voice_server_update, data)
+
+    async def voice_state_update(self, data):
+        if data["channel_id"] is not None:
+            await self._gateway_update(super().voice_state_update, data)
+        elif self._gateway_closed is not None:
+            # 퇴장 확인은 진행 중인 종료 작업을 깨운다. 중복 이벤트도 재입장시키지 않는다.
+            self._disconnected.set()
+        else:
+            await super().voice_state_update(data)
+
+    def _stop_gateway_updates(self):
+        if self._gateway_closed is None:
+            # 메인 게이트웨이는 서버 변경과 이동 처리를 각각 별도 작업으로 예약한다.
+            for task in self._gateway_updates:
+                task.cancel()
+            self._gateway_closed = asyncio.gather(*self._gateway_updates, return_exceptions=True)
+        return self._gateway_closed
+
+    def stop_connecting(self):
+        if self._stopped_connecting is None:
+            tasks = [self._stop_gateway_updates()]
+            # 외부 종료 요청에서만 커넥터와 폴러를 회수한다. 이미 SDK가 퇴장
+            # 확인을 기다리면 그 결과를 보존하고, 재연결 중이면 즉시 중단한다.
+            for task in (self._connector, self._runner):
+                if task is not None:
+                    if not self._leave_lock.locked():
+                        task.cancel()
+                    tasks.append(task)
+            self._stopped_connecting = asyncio.gather(*tasks, return_exceptions=True)
+        return self._stopped_connecting
 
     async def disconnect(self, *, force=True, cleanup=True, wait=False):
         async with self._leave_lock:
@@ -316,6 +364,8 @@ class _VoiceState(VoiceConnectionState):
                 return
             self._leave_error = None
             try:
+                if cleanup:
+                    await self._stop_gateway_updates()
                 if cleanup and self._runner is not None and not self._inside_runner():
                     # 4015를 받은 폴러는 reconnect=False여도 입장을 다시 요청한다.
                     # 퇴장 요청 전에 진행 중인 재입장까지 종료한다.
@@ -422,10 +472,14 @@ class _VoiceClient(discord.VoiceClient):
         return self._encrypt_aead_xchacha20_poly1305_rtpsize(header, encrypted)
 
     async def disconnect(self, *, force=False):
-        if self.guild.voice_client is self:
-            await super().disconnect(force=force)
-        else:
-            await self._connection.disconnect(force=True, wait=False)
+        try:
+            if force or self.is_connected():
+                await asyncio.shield(self._connection.stop_connecting())
+        finally:
+            if self.guild.voice_client is self:
+                await super().disconnect(force=force)
+            else:
+                await self._connection.disconnect(force=True, wait=False)
 
     def cleanup(self):
         if self.guild.voice_client is self and self._connection._leave_error is None:
@@ -553,6 +607,7 @@ class VoiceHandle:
 
     def _start_close(self):
         if self.closing is None:
+            self.client._connection.stop_connecting()
             operation = self._close()
         elif self.closing.done() and (
             self.closing.cancelled() or self.closing.exception() is not None
