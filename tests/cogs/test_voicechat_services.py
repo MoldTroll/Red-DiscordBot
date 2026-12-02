@@ -1,8 +1,12 @@
+import asyncio
 import io
 import json
+import socket
+import sqlite3
+import threading
 import wave
-from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from contextlib import asynccontextmanager, contextmanager
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 from aiohttp import web
@@ -71,6 +75,17 @@ def model_response(reply, *, status="completed", part_type="output_text"):
     }
 
 
+def reported_usage(input_tokens=87, output_tokens=15, cached_tokens=32):
+    return {
+        "model": "test-model-2026-01-01",
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "input_tokens_details": {"cached_tokens": cached_tokens},
+        },
+    }
+
+
 async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
     turns = [Turn("화자 1", f"12:00:{i:02}", f"전사 {i}") for i in range(25)]
     called = []
@@ -90,13 +105,23 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
         spec = body["text"]["format"]
         assert spec["type"] == "json_schema" and spec["strict"] is True
         assert set(spec["schema"]["properties"]["tone"]["enum"]) == set(services.TONES)
-        return web.json_response(model_response({"text": "정말?", "tone": "neutral"}))
+        return web.json_response(
+            {**model_response({"text": "정말?", "tone": "neutral"}), **reported_usage()}
+        )
 
     async with local_service(handler) as (url, session):
         monkeypatch.setattr(services, "_RESPONSES_URL", url / "v1" / "responses")
-        engine = CharacterEngine(session, "cloud-secret", "test-model")
+        budget = Mock()
+        engine = CharacterEngine(session, "cloud-secret", "test-model", budget=budget)
         assert await engine.respond("캐릭터 설정 예시", turns) == Reply("정말?", "neutral")
     assert called == [("POST", "/v1/responses")]
+    budget.reserve.assert_called_once()
+    model, max_input, max_output = budget.reserve.call_args.args
+    assert model == "test-model" and max_input >= 87 and max_output == services.MAX_OUTPUT_TOKENS
+    budget.finish.assert_called_once_with(
+        budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32
+    )
+    budget.release.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -115,14 +140,212 @@ async def test_invalid_model_output_fails_without_retry(monkeypatch, result):
 
     async def handler(request):
         called.append(request.path)
-        return web.json_response(result)
+        return web.json_response({**result, **reported_usage()})
 
     async with local_service(handler) as (url, session):
         monkeypatch.setattr(services, "_RESPONSES_URL", url / "v1" / "responses")
-        engine = CharacterEngine(session, "key", "model")
+        budget = Mock()
+        engine = CharacterEngine(session, "key", "test-model", budget=budget)
         with pytest.raises(ServiceError):
             await engine.respond("테스트 설정", [Turn("A", "12:00", "안녕")])
     assert called == ["/v1/responses"]
+    budget.finish.assert_called_once_with(
+        budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, (None, None, None, None)),
+        ({"model": "model", "usage": None}, ("model", None, None, None)),
+        (reported_usage(-1), ("test-model-2026-01-01", None, None, None)),
+        (reported_usage(output_tokens=True), ("test-model-2026-01-01", None, None, None)),
+        (reported_usage(cached_tokens=88), ("test-model-2026-01-01", 87, 15, None)),
+        (reported_usage(cached_tokens=None), ("test-model-2026-01-01", 87, 15, None)),
+        ({"model": "invalid model"}, (None, None, None, None)),
+        ({"model": "sk-private-example"}, (None, None, None, None)),
+    ],
+)
+async def test_unknown_usage_preserves_reply_and_finishes_once(monkeypatch, fields, expected):
+    budget = Mock()
+    result = {**model_response({"text": "대답", "tone": "happy"}), **fields}
+    request = AsyncMock(return_value=json.dumps(result).encode())
+    monkeypatch.setattr(services, "_request", request)
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    assert await engine.respond("캐릭터", [Turn("가", "12:00", "호출")]) == Reply("대답", "happy")
+    request.assert_awaited_once()
+    budget.finish.assert_called_once_with(budget.reserve.return_value, *expected)
+
+
+async def test_denial_or_invalid_input_never_sends(monkeypatch):
+    request = AsyncMock()
+    monkeypatch.setattr(services, "_request", request)
+    turns = [Turn("가", "12:00", "호출")]
+    budget = Mock()
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    with pytest.raises(ServiceError):
+        await engine.respond("", turns)
+    budget.reserve.assert_not_called()
+    with pytest.raises(ServiceError):
+        await CharacterEngine(None, "key", "model").respond("캐릭터", turns)
+    budget.reserve.side_effect = services.BudgetError("월 한도 초과")
+    with pytest.raises(ServiceError, match="월 한도"):
+        await engine.respond("캐릭터", turns)
+    budget.reserve.side_effect = None
+    with pytest.raises(ServiceError):
+        await engine.respond("캐릭터", turns, can_send=AsyncMock(return_value=False))
+    budget.release.assert_called_once_with(budget.reserve.return_value)
+    budget.finish.assert_not_called()
+    request.assert_not_awaited()
+
+
+async def test_cancel_during_reservation_releases_unsent_call(monkeypatch):
+    request = AsyncMock()
+    monkeypatch.setattr(services, "_request", request)
+    entered, resume = threading.Event(), threading.Event()
+
+    def reserve(*args):
+        entered.set()
+        assert resume.wait(5)
+        return "ticket"
+
+    budget = Mock()
+    budget.reserve.side_effect = reserve
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    task = asyncio.create_task(engine.respond("캐릭터", [Turn("가", "12:00", "호출")]))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    budget.release.assert_called_once_with("ticket")
+    budget.finish.assert_not_called()
+    request.assert_not_awaited()
+
+
+async def test_refused_connection_releases_request_and_dollar_reservation(tmp_path, monkeypatch):
+    from redbot.cogs.voicechat.budget import BudgetLedger
+
+    ledger = BudgetLedger(tmp_path / "budget")
+    ledger.start("example", {"limit": 1, "month": "", "used": 0})
+    try:
+        ledger.set_price("model", "1", "1", "1")
+        ledger.set_dollar_limit("1")
+        with socket.socket() as bound:
+            # 포트를 바인딩하고 listen하지 않아 다른 서버가 포트를 차지할 수 없다.
+            bound.bind(("127.0.0.1", 0))
+            endpoint = services.URL.build(
+                scheme="http", host="127.0.0.1", port=bound.getsockname()[1]
+            )
+            monkeypatch.setattr(services, "_RESPONSES_URL", endpoint)
+            async with aiohttp.ClientSession() as http:
+                engine = CharacterEngine(http, "example-key", "model", budget=ledger)
+                with pytest.raises(ServiceError):
+                    await engine.respond("캐릭터", [Turn("가", "12:00", "호출")])
+        totals = ledger.report()["totals"]
+        assert (totals["requests"], totals["held_usd"], totals["unknown_usage"]) == (0, "0", 0)
+        assert ledger.reserve("model", 100, 5)
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("sent", [True, False])
+async def test_known_settlement_retries_after_sqlite_writer_releases(tmp_path, monkeypatch, sent):
+    from redbot.cogs.voicechat.budget import BudgetLedger
+
+    ledger = BudgetLedger(tmp_path / "budget")
+    ledger.start("example", {"limit": 1, "month": "", "used": 0})
+    connect = sqlite3.connect
+    writer = connect(ledger.path)
+    original_write = ledger._write
+    blocked = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    @contextmanager
+    def observe_contention(**options):
+        try:
+            with original_write(**options) as db:
+                yield db
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                loop.call_soon_threadsafe(blocked.set)
+            raise
+
+    def quick_timeout(*args, **kwargs):
+        return connect(*args, **{**kwargs, "timeout": 0.02})
+
+    async def can_send():
+        writer.execute("BEGIN IMMEDIATE")
+        return sent
+
+    response = {**model_response({"text": "안녕하세요", "tone": "happy"}), **reported_usage()}
+    request = AsyncMock(return_value=json.dumps(response).encode())
+    monkeypatch.setattr(services, "_request", request)
+    monkeypatch.setattr(ledger, "_write", observe_contention)
+    monkeypatch.setattr(sqlite3, "connect", quick_timeout)
+    engine = CharacterEngine(None, "example-key", "test-model", budget=ledger)
+    task = asyncio.create_task(engine.respond("예시", [Turn("가", "00:00", "호출")], can_send=can_send))
+    try:
+        try:
+            await asyncio.wait_for(blocked.wait(), 3)
+            assert not task.done()
+        finally:
+            writer.close()
+        if sent:
+            assert (await task).text == "안녕하세요"
+        else:
+            with pytest.raises(ServiceError):
+                await task
+        totals = ledger.report()["totals"]
+        assert request.await_count == totals["requests"] == int(sent)
+        assert (totals["input_tokens"], totals["pending"]) == (87 if sent else 0, 0)
+    finally:
+        await asyncio.gather(task, return_exceptions=True)
+        ledger.close()
+
+
+async def test_unavailable_ledger_does_not_send_or_reveal_storage_error(monkeypatch):
+    request, budget = AsyncMock(), Mock()
+    monkeypatch.setattr(services, "_request", request)
+    budget.reserve.side_effect = OSError("private storage path")
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    with pytest.raises(ServiceError, match="공유 예산 저장소") as failure:
+        await engine.respond("캐릭터", [Turn("가", "12:00", "호출")])
+    assert "private storage path" not in str(failure.value)
+    request.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["cancel", "timeout", "malformed"])
+async def test_lost_response_keeps_unknown_usage_without_retry(monkeypatch, failure):
+    entered = asyncio.Event()
+
+    async def lost_response(*args, **kwargs):
+        entered.set()
+        if failure == "cancel":
+            await asyncio.Future()
+        if failure == "timeout":
+            raise ServiceError("Service connection failed or timed out.")
+        return b"{"
+
+    request = AsyncMock(side_effect=lost_response)
+    monkeypatch.setattr(services, "_request", request)
+    budget = Mock()
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    task = asyncio.create_task(engine.respond("캐릭터", [Turn("가", "12:00", "호출")]))
+    await entered.wait()
+    if failure == "cancel":
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if failure == "cancel" else ServiceError):
+        await task
+    budget.reserve.assert_called_once()
+    budget.finish.assert_called_once_with(budget.reserve.return_value, None, None, None, None)
+    budget.release.assert_not_called()
+    request.assert_awaited_once()
 
 
 async def test_worker_redirect_and_error_do_not_forward_tokens_or_reveal_bodies():

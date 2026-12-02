@@ -6,6 +6,7 @@ from pathlib import Path
 
 import aiohttp
 
+from .budget import BudgetError, validate_group
 from .services import MAX_CHARACTER_CHARS, CharacterEngine, WorkerClient
 
 
@@ -21,6 +22,7 @@ DEFAULT_SETTINGS = {
     "stt_url": "http://127.0.0.1:8765",
     "tts_url": "http://127.0.0.1:8766",
     "model": "gpt-4.1-mini",
+    "budget_group": "default",
     **CREDENTIAL_FILES,
 }
 
@@ -39,6 +41,7 @@ class Settings:
     stt_token_file: Path
     tts_token_file: Path
     openai_key_file: Path
+    budget_group: str = "default"
 
 
 @dataclass(frozen=True)
@@ -81,19 +84,36 @@ def _read(path: Path, label: str) -> str:
         raise SettingsError(f"{label}에는 읽을 수 있는 16 KiB 이하 UTF-8 일반 파일을 지정하세요.") from None
 
 
-def read_settings(directory: Path, *, values=None) -> Settings:
-    if values is None:
-        content = _read(directory / "voicechat.json", "voicechat.json")
-        try:
-            values = json.loads(content)
-        except (ValueError, RecursionError):
-            raise SettingsError("voicechat.json 문법을 확인하세요.") from None
-    raw = values
-    character = _read(directory / "character.md", "character.md").strip()
+def _read_values(directory: Path) -> dict:
+    content = _read(directory / "voicechat.json", "voicechat.json")
+    try:
+        raw = json.loads(content)
+    except (ValueError, RecursionError):
+        raise SettingsError("voicechat.json 문법을 확인하세요.") from None
     if not isinstance(raw, dict):
         raise SettingsError("voicechat.json에는 JSON 객체가 필요합니다.")
-    # 이전 인스턴스의 JSON은 그대로 두고 새 경로의 기본값만 채웁니다.
-    raw = {**CREDENTIAL_FILES, **raw}
+    return raw
+
+
+def _budget_group(raw: dict) -> str:
+    try:
+        return validate_group(raw.get("budget_group", "default"))
+    except BudgetError as exc:
+        raise SettingsError(str(exc)) from None
+
+
+def read_budget_group(directory: Path) -> str:
+    """Cog 로드와 예산 CLI에서는 워커 인증 파일 없이도 그룹을 확인한다."""
+    return _budget_group(_read_values(directory))
+
+
+def read_settings(directory: Path, *, values=None) -> Settings:
+    raw = _read_values(directory) if values is None else values
+    if not isinstance(raw, dict):
+        raise SettingsError("voicechat.json에는 JSON 객체가 필요합니다.")
+    character = _read(directory / "character.md", "character.md").strip()
+    # 기존 JSON은 유지하고 추가된 경로와 그룹의 기본값만 채운다.
+    raw = {**CREDENTIAL_FILES, "budget_group": "default", **raw}
     if raw.keys() != DEFAULT_SETTINGS.keys():
         raise SettingsError("voicechat.json 항목을 운영 가이드의 예시와 맞춰 주세요.")
     if not character or len(character) > MAX_CHARACTER_CHARS:
@@ -120,6 +140,7 @@ def read_settings(directory: Path, *, values=None) -> Settings:
         raw["stt_url"],
         raw["tts_url"],
         raw["model"],
+        budget_group=_budget_group(raw),
         **paths,
     )
 
@@ -135,8 +156,12 @@ def _read_worker_token(path: Path, label: str, max_bytes: int) -> str:
         raise SettingsError(f"{label}에는 공백 없는 ASCII 토큰 한 줄(최대 {max_bytes}바이트)이 필요합니다.") from None
 
 
-def build_clients(settings: Settings, session: aiohttp.ClientSession | None = None) -> Services:
+def build_clients(
+    settings: Settings, session: aiohttp.ClientSession | None = None, *, budget=None
+) -> Services:
     """Cog와 오프라인 검사에서 동일한 경로로 인증 파일과 서비스 설정을 검증합니다."""
+    if budget is not None and settings.budget_group != budget.group:
+        raise SettingsError("변경한 예산 그룹을 적용하려면 VoiceChat을 다시 로드하세요.")
     return Services(
         WorkerClient(
             session,
@@ -152,5 +177,6 @@ def build_clients(settings: Settings, session: aiohttp.ClientSession | None = No
             session,
             _read(settings.openai_key_file, "openai_key_file").rstrip("\r\n"),
             settings.model,
+            budget=budget,
         ),
     )
