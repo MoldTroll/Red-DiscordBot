@@ -51,7 +51,7 @@ if ($UseExistingVenv -and -not (Test-Path -LiteralPath $venvPython -PathType Lea
     throw 'Prepare the venv at <Destination>/.venv before using -UseExistingVenv.'
 }
 if (-not $UseExistingVenv) {
-    $pythonExe = (Get-Command -Name $Python -CommandType Application -ErrorAction Stop).Source
+    $pythonExe = (Get-Command -Name $Python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 }
 
 [void][IO.Directory]::CreateDirectory($dest)

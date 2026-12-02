@@ -85,43 +85,35 @@ namespace RedVoiceTray
 
         private static string ServiceToken(string directory)
         {
-            const string name = "VOICE_SERVICE_TOKEN";
-            string value = Environment.GetEnvironmentVariable(name);
-            string path = Environment.GetEnvironmentVariable(name + "_FILE");
 #if STT
             const int limit = 8183;
 #else
             const int limit = 4096;
-            if (path == null) throw new SetupError("Set VOICE_SERVICE_TOKEN_FILE and relaunch");
 #endif
-            if (path != null)
+            string path = Environment.GetEnvironmentVariable("VOICE_SERVICE_TOKEN_FILE");
+            if (Environment.GetEnvironmentVariable("VOICE_SERVICE_TOKEN") != null)
+                throw new SetupError("Clear VOICE_SERVICE_TOKEN and use VOICE_SERVICE_TOKEN_FILE");
+            if (string.IsNullOrEmpty(path)) throw new SetupError("Set VOICE_SERVICE_TOKEN_FILE and relaunch");
+            try
             {
-                if (value != null) throw new SetupError("Choose only one service token setting");
-                try
+                if (!Path.IsPathRooted(path)) path = Path.Combine(directory, path);
+                if (!File.Exists(path)) throw new IOException();
+                using (var reader = new BinaryReader(File.OpenRead(path)))
                 {
-                    if (!Path.IsPathRooted(path)) path = Path.Combine(directory, path);
-                    if (!File.Exists(path)) throw new IOException();
-                    using (var reader = new BinaryReader(File.OpenRead(path)))
+                    byte[] raw = reader.ReadBytes(limit + 3);
+                    int length = raw.Length;
+                    if (length != 0 && raw[length - 1] == '\n')
                     {
-                        byte[] raw = reader.ReadBytes(limit + 3);
-                        int length = raw.Length;
-                        if (length != 0 && raw[length - 1] == '\n')
-                        {
-                            length--;
-                            if (length != 0 && raw[length - 1] == '\r') length--;
-                        }
-                        if (length == 0 || length > limit) throw new IOException();
-                        for (int i = 0; i < length; i++)
-                            if (raw[i] < 33 || raw[i] > 126) throw new IOException();
-                        value = Encoding.ASCII.GetString(raw, 0, length);
+                        length--;
+                        if (length != 0 && raw[length - 1] == '\r') length--;
                     }
+                    if (length == 0 || length > limit) throw new IOException();
+                    for (int i = 0; i < length; i++)
+                        if (raw[i] < 33 || raw[i] > 126) throw new IOException();
+                    return Encoding.ASCII.GetString(raw, 0, length);
                 }
-                catch (Exception) { throw new SetupError("Check VOICE_SERVICE_TOKEN_FILE"); }
             }
-            if (string.IsNullOrEmpty(value) || value.Length > limit) throw new SetupError("Invalid service token");
-            foreach (char c in value)
-                if (c <= 32 || c >= 127) throw new SetupError("Invalid service token");
-            return value;
+            catch (Exception) { throw new SetupError("Check VOICE_SERVICE_TOKEN_FILE"); }
         }
 
         private static IPAddress BindAddress(string host)

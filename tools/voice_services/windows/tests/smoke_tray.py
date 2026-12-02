@@ -60,10 +60,21 @@ class Tray:
         (source / f"requirements-{kind}.txt").touch()
         if role == "TTS":
             (source / "requirements-tts-local.txt").touch()
-        powershell = shutil.which("pwsh") or shutil.which("powershell")
+        powershell = shutil.which("powershell") or shutil.which("pwsh")
         profile, setting, expected = (
             ("CUDA", "STT_DEVICE", "cuda") if role == "STT" else ("Local", "TTS_BACKEND", "qwen")
         )
+        install_env = os.environ.copy()
+        python_option = ["-Python", sys.executable]
+        if role == "STT":
+            # 기본 설치에서 PATH의 첫 번째 Python을 사용하고 뒤의 동명 후보는 건너뛴다.
+            other_python = temporary / "other Python"
+            other_python.mkdir()
+            (other_python / "python.exe").touch()
+            install_env["PATH"] = os.pathsep.join(
+                [str(Path(sys.executable).parent), str(other_python), install_env.get("PATH", "")]
+            )
+            python_option = []
         subprocess.run(
             [
                 powershell,
@@ -80,10 +91,10 @@ class Tray:
                 str(source),
                 "-Wheelhouse",
                 str(temporary / "wheelhouse"),
-                "-Python",
-                sys.executable,
+                *python_option,
             ],
             cwd=temporary,
+            env=install_env,
             check=True,
             timeout=120,
         )
@@ -209,9 +220,43 @@ def exercise(tray, other):
     expect(tray.command("--restart"), 1, f"{label} restart with missing token")
     expect(tray.command("--start"), 1, f"{label} start with missing token")
     expect(tray.command("--status"), 1, f"{label} unavailable status")
+    # 워커가 허용하는 최대 길이의 토큰 파일과 초과 파일을 구별한다.
+    limit = 8183 if label == "RedVoiceSTT.exe" else 4096
+    secret_file.write_bytes(b"x" * (limit + 1))
+    expect(tray.command("--start"), 1, f"{label} oversized token")
+    secret_file.write_bytes(b"x" * limit + b"\r\n")
+    expect(tray.command("--start"), 0, f"{label} maximum token")
+    pids = tray.generation(pids)
     secret_file.write_text(tray.token, encoding="ascii")
-    expect(tray.command("--start"), 0, f"{label} start after token recovery")
+    expect(tray.command("--restart"), 0, f"{label} restart after token recovery")
     tray.generation(pids)
+
+
+def check_rejected_credentials(tray):
+    # 원문만 전달한 경우와 원문·파일을 함께 전달한 경우 모두 워커를 시작하면 안 된다.
+    for keep_file in (False, True):
+        env = dict(tray.env, VOICE_SERVICE_TOKEN=tray.token)
+        if not keep_file:
+            del env["VOICE_SERVICE_TOKEN_FILE"]
+        owner = subprocess.Popen([str(tray.exe)], cwd=tray.directory, env=env)
+        try:
+
+            def rejected():
+                if owner.poll() is not None:
+                    raise RuntimeError(f"{tray.exe.name} could not acquire its own instance")
+                reply = subprocess.run(
+                    [str(tray.exe), "--status"], capture_output=True, timeout=10
+                )
+                return reply.returncode == 1 and b"Clear VOICE_SERVICE_TOKEN" in reply.stdout
+
+            until(rejected, f"{tray.exe.name} to reject raw credentials")
+            expect(
+                subprocess.run([str(tray.exe), "--start"], timeout=10).returncode, 1, "raw token"
+            )
+            expect(subprocess.run([str(tray.exe), "--exit"], timeout=10).returncode, 0, "exit")
+            expect(owner.wait(timeout=TIMEOUT), 0, "invalid-configuration tray exit")
+        finally:
+            stop_if_running(owner)
 
 
 def check_output(tray):
@@ -254,6 +299,7 @@ def main():
                 tts.owner.wait(timeout=TIMEOUT)
                 until(exited, "TTS worker and child to exit with tray")
         for tray in (stt, tts):
+            check_rejected_credentials(tray)
             check_output(tray)
     print("Windows STT and TTS tray smoke test passed.")
 
