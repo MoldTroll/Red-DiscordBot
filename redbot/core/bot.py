@@ -290,6 +290,7 @@ class Red(
 
         self._main_dir = bot_dir
         self._cog_mgr = CogManager()
+        self._extension_load_locks = weakref.WeakValueDictionary()
         self._use_team_features = cli_flags.use_team_features
         super().__init__(
             rpc_enabled=cli_flags.rpc,
@@ -1802,12 +1803,19 @@ class Red(
             while pkg_name in curr_pkgs:
                 curr_pkgs.remove(pkg_name)
 
-    async def load_extension(self, spec: ModuleSpec):
-        # NB: this completely bypasses `discord.ext.commands.Bot._load_from_module_spec`
+    async def load_extension(self, spec: ModuleSpec, *, refresh: bool = False):
         name = spec.name.split(".")[-1]
-        if name in self.extensions:
-            raise errors.PackageAlreadyLoaded(spec)
+        # 같은 패키지의 초기화와 실패 정리는 직렬화하고, 다른 패키지는 독립적으로 로드한다.
+        lock = self._extension_load_locks.setdefault(name, asyncio.Lock())
+        async with lock:
+            if name in self.extensions:
+                raise errors.PackageAlreadyLoaded(spec)
+            if refresh:
+                Core._cleanup_and_refresh_modules(spec.name)
+            await self._load_red_extension(spec, name)
 
+    async def _load_red_extension(self, spec, name):
+        # discord.ext.commands.Bot의 일반 로더를 거치지 않고 Red 확장을 등록한다.
         # Core cog discovery may already have imported the package.
         previous = sys.modules.get(spec.name)
         lib = previous if previous is not None else module_from_spec(spec)

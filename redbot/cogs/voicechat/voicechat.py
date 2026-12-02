@@ -84,7 +84,8 @@ class VoiceChat(commands.Cog):
         await asyncio.to_thread(initialize, self.directory)
         self._allowed.update(await self.config.allowed_guilds())
         try:
-            await _finish_before_cancel(self._start_budget())
+            async with self.config.budget_identity.get_lock():
+                await _finish_before_cancel(self._start_budget())
             self._http = aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(limit=8),
                 cookie_jar=aiohttp.DummyCookieJar(),
