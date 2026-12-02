@@ -7,7 +7,9 @@ import hmac
 import logging
 import os
 import struct
+import sys
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -62,6 +64,9 @@ class Config:
     cpu_threads: int = 2
     max_concurrency: int = 1
     max_seconds: int = 30
+    backend: str = "faster-whisper"
+    whisper_cpp_dir: Path | None = None
+    whisper_cpp_bridge: Path | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -81,13 +86,34 @@ class Config:
         device = os.environ.get("STT_DEVICE", "cpu")
         if device not in ("cpu", "cuda"):
             raise ValueError("STT_DEVICE must be cpu or cuda")
+        backend = os.environ.get("STT_BACKEND", "faster-whisper")
+        if backend not in ("faster-whisper", "whisper.cpp"):
+            raise ValueError("STT_BACKEND must be faster-whisper or whisper.cpp")
         path = os.environ.get("STT_MODEL")
         if not path:
-            raise ValueError("Set STT_MODEL to a local CTranslate2 model directory")
+            raise ValueError("Set STT_MODEL to a local model")
         model_path = Path(path).expanduser().resolve()
-        for name in ("model.bin", "config.json", "tokenizer.json"):
-            if not (model_path / name).is_file():
-                raise ValueError(f"STT_MODEL must be a local directory containing {name}")
+        max_concurrency = positive_int("STT_MAX_CONCURRENCY", 1)
+        cpu_threads = positive_int("STT_CPU_THREADS", 2)
+        runtime = bridge = None
+        if backend == "whisper.cpp":
+            if not model_path.is_file():
+                raise ValueError("STT_MODEL must be a local multilingual GGML file")
+            runtime_value = os.environ.get("STT_WHISPER_CPP_DIR", "")
+            runtime = Path(runtime_value).expanduser().resolve()
+            if not runtime_value or not (runtime / "whisper.dll").is_file():
+                raise ValueError("STT_WHISPER_CPP_DIR must contain the pinned whisper.dll")
+            bridge = Path(os.environ.get("STT_WHISPER_CPP_BRIDGE", "")).expanduser()
+            if not bridge.is_absolute() or not bridge.is_file():
+                raise ValueError(
+                    "STT_WHISPER_CPP_BRIDGE must be an absolute path to the bridge DLL"
+                )
+            if cpu_threads > 2**31 - 1:
+                raise ValueError("STT_CPU_THREADS exceeds the whisper.cpp integer range")
+        else:
+            for name in ("model.bin", "config.json", "tokenizer.json"):
+                if not (model_path / name).is_file():
+                    raise ValueError(f"STT_MODEL must be a local directory containing {name}")
         return cls(
             token=token,
             host=host,
@@ -97,13 +123,30 @@ class Config:
             compute_type=os.environ.get(
                 "STT_COMPUTE_TYPE", "int8" if device == "cpu" else "float16"
             ),
-            cpu_threads=positive_int("STT_CPU_THREADS", 2),
-            max_concurrency=positive_int("STT_MAX_CONCURRENCY", 1),
+            cpu_threads=cpu_threads,
+            max_concurrency=max_concurrency,
             max_seconds=positive_int("STT_MAX_SECONDS", 30),
+            backend=backend,
+            whisper_cpp_dir=runtime,
+            whisper_cpp_bridge=bridge,
         )
 
 
 def load_transcriber(config: Config) -> Callable[[bytes], str]:
+    if config.backend == "whisper.cpp":
+        if __package__:
+            from .whisper_cpp_backend import WhisperCppTranscriber
+        else:
+            from whisper_cpp_backend import WhisperCppTranscriber
+
+        return WhisperCppTranscriber(
+            config.whisper_cpp_bridge,
+            config.whisper_cpp_dir,
+            config.model_path,
+            config.device,
+            config.cpu_threads,
+        )
+
     # 모델 파일은 모두 로컬에 있어야 한다. Hub 클라이언트의 네트워크 접근도 끈다.
     os.environ["HF_HUB_OFFLINE"] = "1"
     logging.getLogger("faster_whisper").disabled = True
@@ -195,6 +238,8 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
     max_bytes = config.max_seconds * BYTES_PER_SECOND
     body_limit = max_bytes + 65536  # RIFF 헤더와 메타데이터 공간을 포함한다.
     slots = asyncio.BoundedSemaphore(config.max_concurrency)
+    # HTTP 슬롯 수만큼 업로드와 대기를 허용하고 whisper.cpp 컨텍스트는 한 번에 하나만 실행한다.
+    executor = ThreadPoolExecutor(max_workers=1) if config.backend == "whisper.cpp" else None
 
     @web.middleware
     async def authenticate(request, handler):
@@ -240,7 +285,7 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
             pcm = extract_pcm(wav, max_bytes)
             if pcm.count(0) == len(pcm):
                 return web.json_response({"text": ""})
-            future = asyncio.get_running_loop().run_in_executor(None, run_inference, pcm)
+            future = asyncio.get_running_loop().run_in_executor(executor, run_inference, pcm)
             # 연결이 끊겨도 네이티브 추론은 계속된다. 추론이 끝나야 슬롯을 반환한다.
             future.add_done_callback(lambda _: slots.release())
             result = await asyncio.shield(future)
@@ -261,18 +306,33 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
     )
     app.router.add_get("/health", health)
     app.router.add_post("/transcribe", transcribe_request)
+    if executor is not None:
+
+        async def drain_inferences(app):
+            # 연결이 취소된 요청도 대기열에 남을 수 있어 모델을 닫기 전에 모두 마친다.
+            await asyncio.to_thread(executor.shutdown)
+
+        app.on_cleanup.append(drain_inferences)
     return app
 
 
 def main() -> None:
     try:
         config = Config.from_env()
+        if config.backend == "whisper.cpp":
+            # 읽기 전용 설치 디렉터리에서도 시작 시 어댑터 바이트코드를 쓰지 않는다.
+            sys.dont_write_bytecode = True
         transcribe = load_transcriber(config)
     except ValueError as exc:
         raise SystemExit(f"STT startup failed: {exc}") from None
     except (ImportError, OSError, RuntimeError) as exc:
         raise SystemExit(f"STT startup failed ({type(exc).__name__}): {exc}") from None
-    web.run_app(create_app(config, transcribe), host=config.host, port=config.port)
+    try:
+        web.run_app(create_app(config, transcribe), host=config.host, port=config.port)
+    finally:
+        close = getattr(transcribe, "close", None)
+        if close is not None:
+            close()
 
 
 if __name__ == "__main__":

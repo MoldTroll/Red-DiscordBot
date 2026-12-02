@@ -27,6 +27,49 @@ py -3.11 -m venv .venv-stt
 
 한국어를 지원하는 다국어 CTranslate2 Whisper 모델의 배포 디렉터리 전체를 준비합니다. 워커는 `model.bin`, `config.json`, `tokenizer.json`을 확인하고 로컬 파일만 읽습니다. 어휘 파일과 `preprocessor_config.json` 등 모델이 제공하는 부속 파일도 보존하세요. 영어 전용 모델이면 시작 단계에서 중단합니다. [faster-whisper 모델 로딩](https://github.com/SYSTRAN/faster-whisper/blob/v1.2.1/faster_whisper/transcribe.py#L637-L699)
 
+### Windows ARM64와 x64의 whisper.cpp
+
+Windows ARM64에서는 ARM64 CPython 3.11과 `requirements-stt-whispercpp.txt`를 사용합니다. 이 프로필의 Python 패키지는 HTTP 처리에 쓰이며 모델은 같은 프로세스의 네이티브 DLL에서 실행합니다. 워커가 시작할 때 모델을 한 번 열고, 메모리에서 한국어 PCM을 처리합니다. 설치기와 트레이를 사용할 때는 [Windows 설치 절차](WINDOWS.md)를 따릅니다.
+
+아래 파일에서 **대상에 맞는 ZIP 하나와 다국어 모델 하나**를 받습니다. 어댑터의 C API 기준은 whisper.cpp `b5454`의 커밋 `d1be6fde11ac6e0407606b4e42fe72d34add8037`입니다. `b5907`은 ARM64 CUDA 13.5 배포이므로 교체할 때 어댑터 ABI와 드라이버를 다시 검증해야 합니다. [b5454 공식 자산 및 해시](https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/b5454) · [b5907 공식 릴리스](https://github.com/ggml-org/whisper.cpp/releases/tag/b5907)
+
+| 대상 | 공식 다운로드 | SHA-256 |
+| --- | --- | --- |
+| SparkCUDA · ARM64 | [whisper-bin-win-cuda-13.4-arm64.zip](https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-win-cuda-13.4-arm64.zip) | `6184ae8887d38ea9add68e883b9c846e7bf562ba1bf619ffc7ee9f8ec7e1699c` |
+| WhisperCppCPU · ARM64 | [whisper-bin-win-cpu-arm64.zip](https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-win-cpu-arm64.zip) | `28c37e7b598c3d9bbfef94f3bd67f2ee6f12b7c86f3da5edcf5e4308d615ff6d` |
+| WhisperCppCPU · x64 | [whisper-bin-x64.zip](https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip) | `6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb` |
+| 공통 · 다국어 tiny | [ggml-tiny.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin) | `be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21` |
+
+설치 전에 두 파일 모두 `Get-FileHash -Algorithm SHA256` 결과를 위 표와 대조합니다. 일치하는 ZIP을 **빈 전용 디렉터리**에 풀고 `Release` 폴더를 그대로 유지하세요. 모델 파일과 DLL 폴더는 배포 담당자만 수정할 수 있도록 권한을 설정합니다. x64 CPU는 명령어 집합별 `ggml-cpu-*.dll`, ARM64는 `ggml-cpu.dll`와 `libomp140.aarch64.dll`을 사용합니다. CUDA 13.4 ZIP에는 `ggml-cuda.dll`, cuBLAS 13, cuBLASLt 13, CUDA Runtime 13이 함께 들어 있습니다. 워커는 별도의 whisper-server를 기동하지 않습니다.
+
+Spark용 다운로드를 확인하고 푸는 PowerShell 예제입니다. 어댑터는 고정 커밋의 구조체를 값으로 전달하므로, DLL의 버전 문자열이 같아도 릴리스 ZIP의 해시를 확인해야 합니다.
+
+```powershell
+$zip = '.\whisper-bin-win-cuda-13.4-arm64.zip'
+$model = '.\ggml-tiny.bin'
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '6184ae8887d38ea9add68e883b9c846e7bf562ba1bf619ffc7ee9f8ec7e1699c') { throw 'Runtime ZIP hash mismatch' }
+if ((Get-FileHash -LiteralPath $model -Algorithm SHA256).Hash -ne 'be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21') { throw 'Model hash mismatch' }
+if (Test-Path -LiteralPath '../example-runtime') { throw 'Choose a new runtime directory' }
+Expand-Archive -LiteralPath $zip -DestinationPath '../example-runtime'
+```
+
+워커 아키텍처와 일치하는 Microsoft Visual C++ v14 재배포 가능 패키지를 설치합니다. RTX Spark의 Windows ARM64 CUDA 13.4 드라이버는 **616.41 이상**이 필요합니다. 대상에서 `nvidia-smi`로 버전을 확인하세요. [Microsoft 재배포 가능 패키지](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) · [NVIDIA CUDA 13.4 릴리스 노트](https://docs.nvidia.com/cuda/archive/13.4.3/pdf/CUDA_Toolkit_Release_Notes.pdf#page=9)
+
+독립 CLI 예제입니다. `python`은 대상 아키텍처의 CPython을 가리켜야 합니다. Spark에서는 확장 STT ZIP의 ARM64 어댑터를, x64 CPU에서는 x64 어댑터와 CPU ZIP을 사용하고 `STT_DEVICE=cpu`로 설정합니다.
+
+```powershell
+python -m venv .venv-stt
+.\.venv-stt\Scripts\python.exe -m pip install --only-binary=:all: -r tools/voice_services/requirements-stt-whispercpp.txt
+.\.venv-stt\Scripts\python.exe -m pip check
+$env:VOICE_SERVICE_TOKEN_FILE = (Resolve-Path ../example-secrets/stt-token).Path
+$env:STT_BACKEND = 'whisper.cpp'
+$env:STT_DEVICE = 'cuda'
+$env:STT_MODEL = (Resolve-Path ../example-models/ggml-tiny.bin).Path
+$env:STT_WHISPER_CPP_DIR = (Resolve-Path ../example-runtime/Release).Path
+$env:STT_WHISPER_CPP_BRIDGE = (Resolve-Path ../RedVoiceSTT/RedVoiceWhisper-arm64.dll).Path
+.\.venv-stt\Scripts\python.exe -B tools/voice_services/service_stt.py
+```
+
 ## 인증과 실행
 
 배포 담당자가 STT 전용 토큰 파일을 준비하고 워커와 호출자에게 각 환경에서 읽을 수 있는 **파일 경로**를 전달합니다. 파일 접근 권한은 배포 담당자와 해당 서비스 계정으로 한정하세요. 아래는 저장소 루트를 기준으로 한 가상의 모델·비밀 파일 경로입니다. 비밀 파일은 작업 트리 밖에 둡니다.
@@ -37,11 +80,14 @@ py -3.11 -m venv .venv-stt
 | `VOICE_SERVICE_TOKEN` | 기존 배포 호환 | 이전에 직접 주입하던 토큰을 단독 설정한 경우에만 사용합니다. 두 변수가 모두 있으면 빈 값이라도 시작에 실패합니다. |
 | `VOICE_HOST` | `127.0.0.1` | 워커가 수신할 주소 |
 | `VOICE_PORT` | `8765` | STT 전용 TCP 포트 |
-| `STT_MODEL` | 필수 | 로컬 CTranslate2 모델 디렉터리 |
+| `STT_BACKEND` | `faster-whisper` | `faster-whisper` 또는 Windows용 `whisper.cpp` |
+| `STT_MODEL` | 필수 | faster-whisper는 로컬 CTranslate2 모델 디렉터리, whisper.cpp는 로컬 다국어 GGML 모델 파일 |
+| `STT_WHISPER_CPP_DIR` | whisper.cpp 필수 | 고정한 공식 ZIP에서 `whisper.dll`이 들어 있는 `Release` 디렉터리 |
+| `STT_WHISPER_CPP_BRIDGE` | whisper.cpp 필수 | 같은 아키텍처의 RedVoiceWhisper 어댑터 DLL 절대 경로. 새 트레이 프로필은 자동 지정 |
 | `STT_DEVICE` | `cpu` | `cpu` 또는 `cuda` |
-| `STT_COMPUTE_TYPE` | CPU `int8`, CUDA `float16` | 선택한 장치에서 지원하는 연산 형식 |
-| `STT_CPU_THREADS` | `2` | CTranslate2 작업당 CPU 스레드 수 |
-| `STT_MAX_CONCURRENCY` | `1` | 업로드와 추론을 포함한 동시 요청 수 |
+| `STT_COMPUTE_TYPE` | CPU `int8`, CUDA `float16` | faster-whisper에서 사용할 CTranslate2 연산 형식 |
+| `STT_CPU_THREADS` | `2` | 추론 작업당 CPU 스레드 수 |
+| `STT_MAX_CONCURRENCY` | `1` | 업로드·대기·추론을 포함해 워커가 한 번에 수락할 요청 수 |
 | `STT_MAX_SECONDS` | `30` | 한 요청의 최대 오디오 길이(초) |
 
 ```bash
@@ -62,11 +108,11 @@ $env:STT_MODEL = '../example-models/multilingual-whisper'
 
 워커는 시작할 때 파일을 읽고 설정 원본에 쓰지 않습니다. 토큰을 교체할 때는 읽기 권한을 유지한 새 파일을 준비해 같은 파일시스템에서 원자적으로 교체하고 워커와 호출자를 함께 갱신·재시작하세요. 배포 설정의 동시 편집은 관리 도구에서 최신 버전을 다시 읽고 자신이 담당한 키만 바꿉니다. 버전 충돌이 발생하면 다른 사람의 변경을 보존한 뒤 다시 적용합니다.
 
-모델, 음성 활동 감지(VAD), 디코더가 시작 점검을 통과하면 워커가 포트를 엽니다. 원격 연결에는 사설 VPN 또는 loopback 워커 앞단의 HTTPS 리버스 프록시를 사용합니다. 방화벽은 호출자의 접근만 허용하고 프록시에서도 인증 헤더와 요청·응답 본문 기록을 끕니다.
+워커는 모델과 디코더의 시작 점검이 끝난 뒤 포트를 엽니다. faster-whisper는 VAD를 점검하고 whisper.cpp는 한국어 지원 여부와 요청한 장치에서의 추론을 점검합니다. 원격 연결에는 사설 VPN 또는 loopback 워커 앞단의 HTTPS 리버스 프록시를 사용합니다. 방화벽은 호출자의 접근만 허용하고 프록시에서도 인증 헤더와 요청·응답 본문 기록을 끕니다.
 
 ## 동시 전사와 GPU
 
-두 봇의 전사 요청이 겹치면 기본값 `STT_MAX_CONCURRENCY=1`에서는 뒤의 요청이 `503`을 받습니다. 두 인스턴스의 `WorkerClient`를 연결한 점검에서는 호출 대상 봇이 이 발화를 놓쳐 응답하지 못할 수 있었습니다. 워커 한 개를 공유할 때는 모델을 두 번 동시에 실행할 RAM·VRAM이 충분한지 확인한 뒤 `STT_MAX_CONCURRENCY=2`로 점검하세요. 봇별로 분리하면 각 워커에 서로 다른 포트와 전용 토큰 파일을 지정합니다. 자원이 적은 CPU 환경에서는 작은 다국어 모델과 `int8`, 동시성 1부터 요청 지연과 메모리 사용량을 측정합니다.
+두 봇의 전사 요청이 겹치면 기본값 `STT_MAX_CONCURRENCY=1`에서는 뒤의 요청이 `503`을 받습니다. 두 봇의 요청을 함께 받으려면 `STT_MAX_CONCURRENCY=2`로 설정하세요. whisper.cpp는 수락한 두 발화의 PCM을 메모리에 보관하고 모델 컨텍스트 하나에서 한 번에 한 발화씩 처리합니다. 이 값을 올려도 GPU 디코더 수는 하나이며, 두 슬롯이 사용 중일 때 추가 요청은 `503`과 `Retry-After`를 받습니다. 느린 장치에서는 대기 시간까지 포함해 호출자의 제한 시간을 확인하세요. faster-whisper는 설정한 수만큼 모델 작업을 동시에 실행할 수 있어 RAM·VRAM 여유가 필요합니다. 봇별로 워커를 분리할 때는 각각 다른 포트와 전용 토큰 파일을 지정합니다.
 
 CUDA compute capability 12.0(`sm_120`)인 Blackwell GPU에서는 CTranslate2 4.9.1의 Windows/Linux x86-64 wheel을 사용할 수 있습니다. CUDA 12.8로 빌드된 두 wheel에는 `sm_120` 네이티브 코드가 들어 있으며 별도 cuDNN 설치가 필요하지 않습니다. [GPU별 연산 능력](https://developer.nvidia.com/cuda/gpus) · [CTranslate2의 Blackwell 빌드 변경](https://github.com/OpenNMT/CTranslate2/pull/2156) · [Windows wheel 설정](https://github.com/OpenNMT/CTranslate2/blob/v4.9.1/python/tools/prepare_build_environment_windows.sh) · [Linux wheel 설정](https://github.com/OpenNMT/CTranslate2/blob/v4.9.1/python/tools/prepare_build_environment_linux.sh)
 
@@ -100,11 +146,13 @@ try:
     health = conn.getresponse()
     health.read()
     assert health.status == 200
-    conn.request("POST", "/transcribe", body=Path("sample-ko.wav").read_bytes(),
-                 headers={**headers, "Content-Type": "audio/wav"})
-    result = conn.getresponse()
-    assert result.status == 200
-    print("예상 단어 인식", "오늘" in json.load(result)["text"])
+    wav = Path("sample-ko.wav").read_bytes()
+    for _ in range(2):
+        conn.request("POST", "/transcribe", body=wav,
+                     headers={**headers, "Content-Type": "audio/wav"})
+        result = conn.getresponse()
+        assert result.status == 200 and "오늘" in json.load(result)["text"]
+    print("연속 두 요청에서 예상 단어 인식")
 finally:
     conn.close()
 ```

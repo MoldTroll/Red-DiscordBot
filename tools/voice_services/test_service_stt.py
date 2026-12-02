@@ -8,6 +8,7 @@ import threading
 import traceback
 import unittest
 import wave
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from importlib.util import find_spec
 from pathlib import Path
@@ -19,6 +20,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from service_stt import MAX_TOKEN_BYTES, Config, create_app, load_transcriber
+from whisper_cpp_backend import DLL_SEARCH_FLAGS
 
 
 TOKEN = "stt-test-secret"
@@ -323,6 +325,202 @@ class TestSTTBackend(unittest.TestCase):
             self.assertEqual(kwargs["language"], "ko")
             self.assertEqual(kwargs["task"], "transcribe")
             self.assertFalse(kwargs["condition_on_previous_text"])
+
+
+class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(TemporaryDirectory()))
+        self.model = directory / "다국어 모델.bin"
+        self.model.touch()
+        self.bridge = directory / "RedVoiceWhisper.dll"
+        self.bridge.touch()
+        self.runtime = directory / "official runtime"
+        self.runtime.mkdir()
+        (self.runtime / "whisper.dll").touch()
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "VOICE_SERVICE_TOKEN": TOKEN,
+                    "STT_MODEL": str(self.model),
+                    "STT_BACKEND": "whisper.cpp",
+                    "STT_WHISPER_CPP_DIR": str(self.runtime),
+                    "STT_WHISPER_CPP_BRIDGE": str(self.bridge),
+                },
+                clear=True,
+            )
+        )
+        self.dll = Mock()
+        self.dll.stt_open.return_value = 123
+        self.windows = SimpleNamespace(name="nt", environ=os.environ, add_dll_directory=Mock())
+        self.enterContext(patch("whisper_cpp_backend.os", self.windows))
+        self.load_dll = self.enterContext(patch("whisper_cpp_backend.ctypes.CDLL"))
+        self.load_dll.side_effect = [Mock(), self.dll]
+
+    def test_config_requires_pinned_runtime_model_bridge_and_positive_slot_count(self):
+        for key, invalid in (
+            ("STT_BACKEND", "typo"),
+            ("STT_DEVICE", "auto"),
+            ("STT_MODEL", str(self.runtime)),
+            ("STT_WHISPER_CPP_DIR", str(self.model.parent)),
+            ("STT_WHISPER_CPP_BRIDGE", self.bridge.name),
+            ("STT_WHISPER_CPP_BRIDGE", str(self.model.parent / "missing.dll")),
+            ("STT_MAX_CONCURRENCY", "0"),
+            ("STT_CPU_THREADS", str(2**31)),
+        ):
+            with self.subTest(key=key, value=invalid), patch.dict(os.environ, {key: invalid}):
+                with self.assertRaisesRegex(ValueError, key):
+                    Config.from_env()
+        self.load_dll.assert_not_called()
+
+    async def test_two_slots_share_one_model_and_drain_before_shutdown(self):
+        os.environ["STT_MAX_CONCURRENCY"] = "2"
+        config = Config.from_env()
+        transcribe = load_transcriber(config)
+        self.addCleanup(transcribe.close)
+        loop = asyncio.get_running_loop()
+        submit = loop.run_in_executor
+        second_pcm = b"\x00\x10\x00\xf0" * 1600
+        first_started = asyncio.Event()
+        second_queued = asyncio.Event()
+        release = threading.Event()
+
+        def observe_submission(executor, function, *args):
+            future = submit(executor, function, *args)
+            if args == (second_pcm,):
+                second_queued.set()
+            return future
+
+        def decode(handle, samples, count):
+            self.assertEqual(handle, 123)
+            if samples[0] == 8192:
+                loop.call_soon_threadsafe(first_started.set)
+                self.assertTrue(release.wait(5))
+                return "첫 번째".encode()
+            self.assertEqual(samples[0], 4096)
+            return "두 번째".encode()
+
+        self.dll.stt_transcribe.side_effect = decode
+        self.enterContext(patch.object(loop, "run_in_executor", observe_submission))
+        for disconnect in (False, True):
+            with self.subTest(disconnect=disconnect):
+                first_started.clear()
+                second_queued.clear()
+                release.clear()
+                self.dll.stt_transcribe.reset_mock()
+                cleanup_started = asyncio.Event()
+
+                async def observe_cleanup(app):
+                    cleanup_started.set()
+
+                app = create_app(config, transcribe)
+                app.on_cleanup.insert(0, observe_cleanup)
+                async with TestClient(TestServer(app)) as client:
+
+                    async def post(pcm):
+                        async with client.post(
+                            "/transcribe", headers=WAV_HEADERS, data=wav(pcm)
+                        ) as r:
+                            return r.status, await r.json()
+
+                    first = asyncio.create_task(post(PCM))
+                    try:
+                        await asyncio.wait_for(first_started.wait(), 3)
+                        second = asyncio.create_task(post(second_pcm))
+                        await asyncio.wait_for(second_queued.wait(), 3)
+                        self.assertEqual(self.dll.stt_transcribe.call_count, 1)
+                        async with client.post(
+                            "/transcribe", headers=WAV_HEADERS, data=wav()
+                        ) as r:
+                            self.assertEqual((r.status, r.headers["Retry-After"]), (503, "1"))
+                        if disconnect:
+                            for task in (first, second):
+                                task.cancel()
+                            await asyncio.gather(first, second, return_exceptions=True)
+                            closing = asyncio.create_task(client.close())
+                            await asyncio.wait_for(cleanup_started.wait(), 3)
+                            self.assertFalse(closing.done())
+                    finally:
+                        release.set()
+                    if disconnect:
+                        await asyncio.wait_for(closing, 5)
+                        self.assertEqual(self.dll.stt_transcribe.call_count, 2)
+                    else:
+                        self.assertEqual(await first, (200, {"text": "첫 번째"}))
+                        self.assertEqual(await second, (200, {"text": "두 번째"}))
+                        self.assertEqual(await post(PCM), (200, {"text": "첫 번째"}))
+        transcribe.close()
+        self.dll.stt_open.assert_called_once_with(str(self.model), 0, 2)
+        self.dll.stt_close.assert_called_once_with(123)
+
+    def test_reuses_probed_model_and_copies_pcm_and_utf8_in_memory(self):
+        transcribe = load_transcriber(Config.from_env())
+        self.addCleanup(transcribe.close)
+        self.windows.add_dll_directory.assert_called_once_with(self.runtime)
+        self.assertEqual(
+            [(call.args[0], call.kwargs["winmode"]) for call in self.load_dll.call_args_list],
+            [
+                (str(self.runtime / "whisper.dll"), DLL_SEARCH_FLAGS),
+                (str(self.bridge), DLL_SEARCH_FLAGS),
+            ],
+        )
+        self.dll.stt_open.assert_called_once_with(str(self.model), 0, 2)
+        self.dll.stt_transcribe.side_effect = [" 안녕하세요 ".encode(), b"", None]
+        pcm = b"\x00\x80\xff\x7f"
+        self.assertEqual(transcribe(pcm), "안녕하세요")
+        self.assertEqual(transcribe(pcm), "")
+        handle, samples, count = self.dll.stt_transcribe.call_args.args
+        self.assertEqual((handle, list(samples), count), (123, [-32768, 32767], 2))
+        with self.assertRaisesRegex(RuntimeError, "inference failed"):
+            transcribe(pcm)
+        transcribe.close()
+        transcribe.close()
+        self.dll.stt_close.assert_called_once_with(123)
+        self.windows.add_dll_directory.return_value.close.assert_called_once_with()
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            transcribe(pcm)
+
+    def test_cuda_probe_failure_aborts_without_retrying_on_cpu(self):
+        os.environ.update(STT_DEVICE="cuda", CUBLASLT_LOG_FILE="unused", GGML_SCHED_DEBUG="1")
+        self.dll.stt_open.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "cuda warm-up failed"):
+            load_transcriber(Config.from_env())
+        self.dll.stt_open.assert_called_once_with(str(self.model), 1, 2)
+        self.assertEqual(os.environ["CUDA_CACHE_DISABLE"], "1")
+        self.assertNotIn("CUBLASLT_LOG_FILE", os.environ)
+        self.assertNotIn("GGML_SCHED_DEBUG", os.environ)
+        self.dll.stt_transcribe.assert_not_called()
+        self.windows.add_dll_directory.return_value.close.assert_called_once_with()
+
+    def test_close_waits_for_inference_even_if_the_http_client_has_gone_away(self):
+        transcribe = load_transcriber(Config.from_env())
+        self.addCleanup(transcribe.close)
+        started = threading.Event()
+        release = threading.Event()
+        closing = threading.Event()
+
+        def decode(*args):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return b""
+
+        def close():
+            closing.set()
+            transcribe.close()
+
+        self.dll.stt_transcribe.side_effect = decode
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            inference = executor.submit(transcribe, PCM)
+            try:
+                self.assertTrue(started.wait(5))
+                cleanup = executor.submit(close)
+                self.assertTrue(closing.wait(5))
+                self.dll.stt_close.assert_not_called()
+            finally:
+                release.set()
+            inference.result(timeout=5)
+            cleanup.result(timeout=5)
+        self.dll.stt_close.assert_called_once_with(123)
 
 
 if __name__ == "__main__":
