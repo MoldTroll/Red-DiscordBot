@@ -17,7 +17,7 @@ from .settings import SettingsError, build_clients, initialize, read_settings
 log = logging.getLogger("red.cogs.voicechat")
 
 NOTICE = (
-    "음성 대화 수신을 시작합니다. 이 채널의 발화는 STT 서버로 전송됩니다. "
+    "음성 대화 수신을 시작하려고 합니다. 연결되면 이 채널의 발화는 STT 서버로 전송됩니다. "
     "최근 2분 안의 전사 최대 20개를 임시 화자 표시·시각과 함께 메모리에 보관합니다. "
     "호출문이 감지되면 이 대화와 캐릭터 설정을 OpenAI에 보내고, "
     "답변과 감정은 TTS 서버에 보내며, CLOVA 백엔드 사용 시 NAVER Cloud CLOVA Dubbing에도 전송됩니다. "
@@ -232,11 +232,9 @@ class VoiceChat(commands.Cog):
         channel = getattr(ctx.author.voice, "channel", None)
         if not isinstance(channel, discord.VoiceChannel):
             return await ctx.send("먼저 일반 음성 채널에 입장하세요.")
-        if (
-            guild_id in self._pending
-            or self._sessions.active_channel(guild_id)
-            or ctx.guild.voice_client
-        ):
+        # 입장과 퇴장이 모두 실패하면 핸들 없이 길드 클라이언트만 남을 수 있다.
+        # 전송 모듈이 자기 클라이언트를 정리하고 다른 음성 연결의 소유권을 확인한다.
+        if guild_id in self._pending or self._sessions.active_channel(guild_id):
             return await ctx.send("이 서버에 진행 중인 음성 연결이 있습니다.")
         if len(self._occupied_guilds()) >= MAX_SESSIONS:
             return await ctx.send("이 인스턴스의 음성 연결 슬롯을 모두 사용 중입니다.")

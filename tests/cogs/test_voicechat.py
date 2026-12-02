@@ -122,6 +122,55 @@ async def test_forbidden_notice_blocks_capture(cog, vc_ctx, monkeypatch):
     start.assert_not_awaited()
 
 
+@pytest.mark.parametrize("other_cog_took_over", [False, True])
+async def test_start_after_failed_join_and_leave(cog, vc_ctx, monkeypatch, other_cog_took_over):
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    services = SimpleNamespace(stt=AsyncMock(), tts=AsyncMock(), engine=AsyncMock())
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=services))
+    stale = SimpleNamespace(disconnect=AsyncMock(side_effect=[TimeoutError(), None]))
+    other = SimpleNamespace(disconnect=AsyncMock())
+    handle = SimpleNamespace(channel=channel, close=AsyncMock())
+    calls = []
+
+    async def connect(target, callback):
+        calls.append(target)
+        assert channel.send.await_count == len(calls)
+        assert channel.send.await_args.args == (NOTICE,)
+        if len(calls) == 1:
+            # 입장 중 오류가 발생하고 퇴장 확인도 실패하면 핸들 없이 클라이언트만 남는다.
+            guild.voice_client = stale
+            await stale.disconnect(force=True)
+        if guild.voice_client is not stale:
+            raise RuntimeError("Guild voice connection is in use")
+        await stale.disconnect(force=True)
+        guild.voice_client = handle
+        return handle
+
+    monkeypatch.setitem(
+        sys.modules, "redbot.cogs.voicechat.transport", SimpleNamespace(connect_voice=connect)
+    )
+    await cog.start.callback(cog, vc_ctx)
+    assert cog._sessions.active_channel(guild.id) is None
+    assert guild.voice_client is stale
+    await cog.stop.callback(cog, vc_ctx)
+    if other_cog_took_over:
+        guild.voice_client = other
+    await cog.start.callback(cog, vc_ctx)
+    assert calls == [channel, channel]
+    if other_cog_took_over:
+        assert cog._sessions.active_channel(guild.id) is None
+        assert guild.voice_client is other
+        other.disconnect.assert_not_awaited()
+        stale.disconnect.assert_awaited_once_with(force=True)
+    else:
+        assert cog._sessions.active_channel(guild.id) == channel
+        assert guild.voice_client is handle
+        assert stale.disconnect.await_count == 2
+        await cog.stop.callback(cog, vc_ctx)
+        handle.close.assert_awaited_once()
+
+
 async def test_transport_receives_only_in_announced_channel(cog, vc_ctx, monkeypatch):
     guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
     await cog.allow.callback(cog, vc_ctx, guild.id)
