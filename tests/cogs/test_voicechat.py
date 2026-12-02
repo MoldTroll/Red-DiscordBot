@@ -204,6 +204,71 @@ async def test_transport_receives_only_in_announced_channel(cog, vc_ctx, monkeyp
     services.stt.transcribe.assert_not_awaited()
 
 
+@pytest.mark.parametrize("timing", ["during_health", "during_join", "after_join"])
+@pytest.mark.parametrize("external_change", ["move", "leave"])
+async def test_delayed_previous_leave_and_current_voice_change(
+    cog, vc_ctx, monkeypatch, timing, external_change
+):
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    other = SimpleNamespace(id=999)
+    guild.me.guild = guild
+    guild._voice_states = {}
+    guild.get_channel = {channel.id: channel, other.id: other}.get
+    guild.get_member = lambda _: guild.me
+
+    def update(channel_id):
+        data = {"user_id": str(guild.me.id), "session_id": "gateway-session"}
+        event = discord.Guild._update_voice_state(guild, data, channel_id)
+        guild.me.voice = guild._voice_states.get(guild.me.id)
+        return event
+
+    guild.voice_client = object()
+    update(channel.id)
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    services = SimpleNamespace(stt=AsyncMock(), tts=AsyncMock(), engine=AsyncMock())
+    previous_leave = None
+
+    def leave_previous():
+        nonlocal previous_leave
+        previous_leave = update(None)
+
+    if timing == "during_health":
+        services.stt.health.side_effect = leave_previous
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=services))
+    connecting, release = asyncio.Event(), asyncio.Event()
+    handle = SimpleNamespace(channel=channel, close=AsyncMock())
+
+    async def connect(target, callback):
+        connecting.set()
+        await release.wait()
+        return handle
+
+    monkeypatch.setattr(cog._sessions, "connect_voice", connect)
+    start = asyncio.create_task(cog.start.callback(cog, vc_ctx))
+    try:
+        await asyncio.wait_for(connecting.wait(), 3)
+        if previous_leave is None:
+            leave_previous()
+        guild.voice_client = object()
+        await cog.on_voice_state_update(*update(channel.id))
+        if timing == "after_join":
+            release.set()
+            await asyncio.wait_for(start, 3)
+
+        await cog.on_voice_state_update(*previous_leave)
+        assert cog._sessions.active_channel(guild.id) == channel
+        handle.close.assert_not_awaited()
+
+        await cog.on_voice_state_update(*update(other.id if external_change == "move" else None))
+        assert cog._sessions.active_channel(guild.id) is None
+        if timing == "after_join":
+            handle.close.assert_awaited_once()
+        services.stt.transcribe.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.wait_for(start, 3)
+
+
 async def test_last_request_reserved_once_across_instances_of_cog(cog, vc_ctx):
     await cog.limit.callback(cog, vc_ctx, 1)
     assert sum(await asyncio.gather(*(cog._reserve_request() for _ in range(8)))) == 1

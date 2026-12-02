@@ -239,6 +239,9 @@ class VoiceChat(commands.Cog):
         if len(self._occupied_guilds()) >= MAX_SESSIONS:
             return await ctx.send("이 인스턴스의 음성 연결 슬롯을 모두 사용 중입니다.")
 
+        previous_voice_state = (
+            ctx.guild.me.voice if ctx.guild.voice_client is not None and ctx.guild.me else None
+        )
         cancelled = self._pending[guild_id] = asyncio.Event()
         try:
             settings = await asyncio.to_thread(read_settings, self.directory)
@@ -259,7 +262,13 @@ class VoiceChat(commands.Cog):
                 or getattr(ctx.author.voice, "channel", None) != channel
             ):
                 return
-            await self._sessions.start(channel, settings.names, settings.character, services)
+            await self._sessions.start(
+                channel,
+                settings.names,
+                settings.character,
+                services,
+                previous_voice_state=previous_voice_state,
+            )
         except SettingsError as exc:
             return await ctx.send(str(exc))
         except (ServiceError, ValueError):
@@ -293,8 +302,7 @@ class VoiceChat(commands.Cog):
     async def on_voice_state_update(self, member, before, after):
         if member != member.guild.me or before.channel == after.channel:
             return
-        expected = self._sessions.active_channel(member.guild.id)
-        if expected is not None and after.channel != expected:
+        if self._sessions.should_stop_for_voice_state(member.guild.id, after):
             await self._stop(member.guild.id)
 
     @commands.Cog.listener()

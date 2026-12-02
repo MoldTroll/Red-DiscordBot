@@ -61,7 +61,15 @@ class _Utterance:
 
 class _Session:
     def __init__(
-        self, channel, names, character, services, is_allowed, reserve_request, can_process
+        self,
+        channel,
+        names,
+        character,
+        services,
+        is_allowed,
+        reserve_request,
+        can_process,
+        previous_voice_state,
     ):
         self.channel = channel
         self.pattern = _call_pattern(names)
@@ -77,6 +85,7 @@ class _Session:
         self.expiry = None
         self.ready = asyncio.Event()
         self.handle = None
+        self.previous_voice_state = previous_voice_state
         self.runner = None
         self.cleanup = None
         self.stopping = False
@@ -241,7 +250,18 @@ class SessionManager:
         session = self.sessions.get(guild_id)
         return session.channel if session is not None else None
 
-    async def start(self, channel, names, character, services):
+    def should_stop_for_voice_state(self, guild_id, after):
+        session = self.sessions.get(guild_id)
+        if session is None or after.channel == session.channel:
+            return False
+        # discord.py는 퇴장 시 기존 VoiceState를 캐시에서 꺼내 after로 전달한다.
+        # 새 클라이언트가 핸들을 받은 뒤 도착해도 이전 연결의 퇴장 확인만 건너뛴다.
+        if after.channel is None and after is session.previous_voice_state:
+            session.previous_voice_state = None
+            return False
+        return True
+
+    async def start(self, channel, names, character, services, *, previous_voice_state=None):
         guild_id = channel.guild.id
         if self.closed or not self.is_allowed(guild_id):
             raise SessionError("Voice sessions are disabled for this server.")
@@ -257,6 +277,7 @@ class SessionManager:
             self.is_allowed,
             self.reserve_request,
             self.can_process,
+            previous_voice_state,
         )
         self.sessions[guild_id] = session
         session.runner = asyncio.create_task(session.run(self.connect_voice))
