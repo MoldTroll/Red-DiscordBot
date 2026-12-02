@@ -93,8 +93,9 @@ self-mute prevents the muted member's audio from being accepted. Bot accounts
 are ignored. Deafening the bot suspends reception and discards buffered speech.
 Immediately before delivering an utterance, the transport checks that the bot
 still owns the connection, can listen and has a ready DAVE session, and that the
-speaker is still eligible. Cancellation inside one callback allows the next
-utterance to be delivered.
+speaker, SSRC, session and MLS epoch still match the captured audio. A speaker
+leaving discards that speaker's queued audio. Cancellation inside one callback
+allows the next utterance to be delivered.
 The bot reads Discord's voice state. Muting a hardware microphone can stop
 speech at the source without changing Discord's mute flags. Turning down
 headphone output affects only the wearer.

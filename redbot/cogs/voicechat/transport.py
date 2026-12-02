@@ -93,27 +93,32 @@ def _human_in_channel(channel, user_id):
     )
 
 
-@dataclass
-class _Stream:
+@dataclass(frozen=True)
+class _Source:
+    user_id: int
     ssrc: int
-    last_received: float
-    highest: int
     session: object
     epoch_authenticator: bytes
+
+    def matches_session(self, session):
+        # 같은 세션 객체를 재초기화해도 새 MLS 그룹의 인증값은 달라진다.
+        return (
+            self.session is session
+            and self.epoch_authenticator == session.get_epoch_authenticator()
+        )
+
+
+@dataclass
+class _Stream:
+    source: _Source
+    last_received: float
+    highest: int
     decoder: discord.opus.Decoder = field(default_factory=lambda: discord.opus.Decoder())
     pending: dict[int, tuple[float, bytes]] = field(default_factory=dict)
     played: int | None = None
     pcm: bytearray = field(default_factory=bytearray)
     last_voice: float = 0
     rate_state: tuple | None = None
-
-    def matches(self, ssrc, session):
-        # 같은 세션 객체를 재초기화해도 새 MLS 그룹의 인증값은 달라진다.
-        return (
-            self.ssrc == ssrc
-            and self.session is session
-            and self.epoch_authenticator == session.get_epoch_authenticator()
-        )
 
 
 class _Receiver:
@@ -130,21 +135,24 @@ class _Receiver:
 
     async def _deliver(self):
         while not self.closed:
-            user_id, pcm = await self.utterances.get()
+            source, pcm = await self.utterances.get()
             try:
-                if self.handle._can_listen() and _human_in_channel(self.channel, user_id):
-                    await self.callback(user_id, pcm)
+                session = self._session_for(source.user_id, source.ssrc)
+                if source.matches_session(session):
+                    await self.callback(source.user_id, pcm)
             except asyncio.CancelledError:
                 # 콜백이 기다리던 하위 작업만 취소됐으면 다음 발화를 계속 처리한다.
                 if self.worker.cancelling():
                     raise
             except Exception:
                 log.warning("VoiceChat utterance callback failed")
+            finally:
+                self.utterances.task_done()
 
-    def _finish(self, user_id, stream):
+    def _finish(self, stream):
         if stream.pcm:
             if not self.utterances.full():
-                self.utterances.put_nowait((user_id, bytes(stream.pcm)))
+                self.utterances.put_nowait((stream.source, bytes(stream.pcm)))
             stream.pcm.clear()
 
     def _session_for(self, user_id, ssrc):
@@ -163,18 +171,19 @@ class _Receiver:
             self.streams.pop(user_id, None)
             return
         stream = self.streams.get(user_id)
-        if stream is not None and not stream.matches(ssrc, session):
+        if stream is not None and (
+            stream.source.ssrc != ssrc or not stream.source.matches_session(session)
+        ):
             del self.streams[user_id]
             stream = None
         if stream is None or now - stream.last_received >= _SILENCE:
             if stream is None and len(self.streams) >= _MAX_SPEAKERS:
                 return
             if stream is not None:
-                self._drain(user_id, stream, now)
-                self._finish(user_id, stream)
-            stream = self.streams[user_id] = _Stream(
-                ssrc, now, sequence, session, session.get_epoch_authenticator()
-            )
+                self._drain(stream, now)
+                self._finish(stream)
+            source = _Source(user_id, ssrc, session, session.get_epoch_authenticator())
+            stream = self.streams[user_id] = _Stream(source, now, sequence)
         # 화자의 최근 순번을 기준으로 16비트 RTP 순번의 순환을 보정한다.
         pos = stream.highest + ((sequence - stream.highest + 32768) % 65536 - 32768)
         if (stream.played is not None and pos <= stream.played) or pos in stream.pending:
@@ -182,9 +191,9 @@ class _Receiver:
         stream.highest = max(pos, stream.highest)
         stream.pending[pos] = (now, frame)
         stream.last_received = now
-        self._drain(user_id, stream, now)
+        self._drain(stream, now)
 
-    def _drain(self, user_id, stream, now):
+    def _drain(self, stream, now):
         while stream.pending:
             pos = min(stream.pending)
             received, frame = stream.pending[pos]
@@ -192,7 +201,7 @@ class _Receiver:
                 return
             del stream.pending[pos]
             try:
-                opus = _decrypt_frame(frame, stream.session, user_id)
+                opus = _decrypt_frame(frame, stream.source.session, stream.source.user_id)
             except Exception:
                 # 해당 화자와 현재 에포크로 복호화할 수 없는 프레임을 버린다.
                 continue
@@ -200,53 +209,63 @@ class _Receiver:
             stream.played = pos
             try:
                 if gap > 5:
-                    self._finish(user_id, stream)
+                    self._finish(stream)
                     stream.decoder = discord.opus.Decoder()
                     stream.rate_state = None
                 elif gap and stream.pcm:
                     for _ in range(gap):
                         self._append(
-                            user_id,
                             stream,
                             stream.decoder.decode(None, fec=False),
                             received,
                             plc=True,
                         )
-                self._append(user_id, stream, stream.decoder.decode(opus, fec=False), received)
+                self._append(stream, stream.decoder.decode(opus, fec=False), received)
             except (discord.opus.OpusError, ValueError):
                 # 손상된 패킷은 이 화자의 디코더에서 건너뛴다.
                 continue
 
-    def _append(self, user_id, stream, stereo, now, *, plc=False):
+    def _append(self, stream, stereo, now, *, plc=False):
         mono = audioop.tomono(stereo, 2, 0.5, 0.5)
         pcm, stream.rate_state = audioop.ratecv(mono, 2, 1, 48_000, 16_000, stream.rate_state)
         if not plc and audioop.rms(pcm, 2) >= 64:
             stream.last_voice = now
         elif not stream.pcm or now - stream.last_voice >= _SILENCE:
-            self._finish(user_id, stream)
+            self._finish(stream)
             return
         available = _MAX_SEGMENT - len(stream.pcm)
         stream.pcm.extend(pcm[:available])
         if len(stream.pcm) == _MAX_SEGMENT:
-            self._finish(user_id, stream)
+            self._finish(stream)
             stream.pcm.extend(pcm[available:])
 
     def tick(self, now):
         for user_id, stream in list(self.streams.items()):
-            session = self._session_for(user_id, stream.ssrc)
-            if session is None or not stream.matches(stream.ssrc, session):
+            source = stream.source
+            session = self._session_for(user_id, source.ssrc)
+            if not source.matches_session(session):
                 del self.streams[user_id]
                 continue
-            self._drain(user_id, stream, now)
+            self._drain(stream, now)
             if now - stream.last_voice >= _SILENCE:
-                self._finish(user_id, stream)
+                self._finish(stream)
             if now - stream.last_received >= _SILENCE:
                 del self.streams[user_id]
+
+    def forget(self, user_id):
+        self.streams.pop(user_id, None)
+        # 화자가 같은 SSRC로 재입장해도 퇴장 전의 발화를 전달하지 않는다.
+        for _ in range(self.utterances.qsize()):
+            source, pcm = self.utterances.get_nowait()
+            if source.user_id != user_id:
+                self.utterances.put_nowait((source, pcm))
+            self.utterances.task_done()
 
     def reset(self):
         self.streams.clear()
         while not self.utterances.empty():
             self.utterances.get_nowait()
+            self.utterances.task_done()
 
     async def close(self):
         self.closed = True
@@ -443,7 +462,7 @@ class _VoiceClient(discord.VoiceClient):
             if mapped == user_id:
                 del self.speakers[ssrc]
         if self.handle:
-            self.handle.receiver.streams.pop(user_id, None)
+            self.handle.receiver.forget(user_id)
 
     def _can_speak(self):
         member = self.guild.me

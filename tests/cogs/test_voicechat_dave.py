@@ -1,4 +1,4 @@
-"""두 DAVE 세션과 Discord의 Opus 코덱으로 음성 송수신을 오프라인에서 검증한다."""
+"""로컬 DAVE 그룹과 Discord의 Opus 코덱으로 음성 송수신을 검증한다."""
 
 import asyncio
 import audioop
@@ -21,39 +21,55 @@ def _vector(value):
 
 
 @pytest.fixture
-def participants():
-    """로컬 게이트웨이가 임시 키로 외부 MLS Add 제안 하나에 서명한다."""
+def add_participant():
+    """로컬 게이트웨이가 멤버를 추가할 때마다 임시 키로 MLS Add 제안에 서명한다."""
     davey = pytest.importorskip("davey")
     pytest.importorskip("nacl.secret")
     ec = pytest.importorskip("cryptography.hazmat.primitives.asymmetric.ec")
     from cryptography.hazmat.primitives import hashes, serialization
 
-    channel_id, speaker_id, receiver_id = 123, 456, 789
-    speaker = davey.DaveSession(1, speaker_id, channel_id)
-    receiver = davey.DaveSession(1, receiver_id, channel_id)
+    channel_id = 123
+    members = []
     gateway_key = ec.generate_private_key(ec.SECP256R1())
     public = gateway_key.public_key().public_bytes(
         serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
     )
     external_sender = _vector(public) + b"\x00\x01" + _vector(b"gateway")
-    for participant in (speaker, receiver):
-        participant.set_external_sender(external_sender)
 
-    # RFC 9420의 6.1절과 12.1.8.1절에 따라 외부 송신자 0번이 첫 에포크에
-    # 수신자의 새 키 패키지를 추가하도록 제안한다.
-    group = _vector(struct.pack(">Q", channel_id))
-    public_message = struct.pack(">HH", 1, 1)
-    sender = struct.pack(">QBI", 0, 2, 0)
-    proposal = struct.pack(">BH", 2, 1) + receiver.get_serialized_key_package()
-    content = public_message + group + sender + _vector(b"") + proposal
-    signed = _vector(b"MLS 1.0 FramedContentTBS") + _vector(content)
-    signature = gateway_key.sign(signed, ec.ECDSA(hashes.SHA256()))
-    add = _vector(content + _vector(signature))
-    result = speaker.process_proposals(davey.ProposalsOperationType.append, add)
-    speaker.process_commit(result.commit)
-    receiver.process_welcome(result.welcome)
+    def add(user_id):
+        newcomer = davey.DaveSession(1, user_id, channel_id)
+        newcomer.set_external_sender(external_sender)
+        if members:
+            # RFC 9420의 6.1절과 12.1.8.1절에 따라 외부 송신자 0번이
+            # 현재 에포크에서 새 멤버의 키 패키지를 제안한다.
+            group = _vector(struct.pack(">Q", channel_id))
+            public_message = struct.pack(">HH", 1, 1)
+            sender = struct.pack(">QBI", members[0].epoch, 2, 0)
+            proposal = struct.pack(">BH", 2, 1) + newcomer.get_serialized_key_package()
+            content = public_message + group + sender + _vector(b"") + proposal
+            signed = _vector(b"MLS 1.0 FramedContentTBS") + _vector(content)
+            signature = gateway_key.sign(signed, ec.ECDSA(hashes.SHA256()))
+            payload = _vector(content + _vector(signature))
+            # 모든 기존 멤버가 제안을 받고 게이트웨이가 선택한 첫 커밋을 적용한다.
+            commits = [
+                member.process_proposals(davey.ProposalsOperationType.append, payload)
+                for member in members
+            ]
+            for member in members:
+                member.process_commit(commits[0].commit)
+            newcomer.process_welcome(commits[0].welcome)
+        members.append(newcomer)
+        return newcomer
+
+    return add
+
+
+@pytest.fixture
+def participants(add_participant):
+    speaker = add_participant(456)
+    receiver = add_participant(789)
     assert speaker.ready and receiver.ready
-    return speaker_id, speaker, receiver
+    return speaker.user_id, speaker, receiver
 
 
 def _opus(amplitude=2000):
@@ -63,9 +79,7 @@ def _opus(amplitude=2000):
     return discord.opus.Encoder().encode(cycle * 10, 960)
 
 
-def test_native_dave_opus_round_trip(participants):
-    speaker_id, speaker, receiver = participants
-    key = bytes(range(32))
+def _voice_client(session, key):
     client = object.__new__(transport._VoiceClient)
     guild = SimpleNamespace(voice_client=client)
     client.channel = client._join_channel = SimpleNamespace(guild=guild)
@@ -74,9 +88,16 @@ def test_native_dave_opus_round_trip(participants):
     )
     client.handle = SimpleNamespace(closing=None)
     client._connection = SimpleNamespace(
-        ssrc=42, dave_session=speaker, dave_protocol_version=1, secret_key=key
+        ssrc=42, dave_session=session, dave_protocol_version=1, secret_key=key
     )
     client.sequence, client.timestamp, client._incr_nonce = 1, 960, 0
+    return client
+
+
+def test_native_dave_opus_round_trip(participants):
+    speaker_id, speaker, receiver = participants
+    key = bytes(range(32))
+    client = _voice_client(speaker, key)
     opus = _opus()
     packet = client._get_voice_packet(opus)
     frame = transport._authenticate_packet(packet, key)
@@ -84,13 +105,61 @@ def test_native_dave_opus_round_trip(participants):
     assert received == opus
     decoded = discord.opus.Decoder().decode(received, fec=False)
     assert len(decoded) == 3840 and any(decoded)
-    guild.me.voice.mute = True
+    client.guild.me.voice.mute = True
     with pytest.raises(RuntimeError, match="cannot speak"):
         client._get_voice_packet(opus)
-    guild.me.voice.mute = False
+    client.guild.me.voice.mute = False
     client._connection.dave_protocol_version = 0
     with pytest.raises(RuntimeError, match="DAVE"):
         client._get_voice_packet(opus)
+
+
+async def test_member_add_discards_finished_audio_and_preserves_two_way_opus(
+    participants, add_participant
+):
+    speaker_id, speaker, listener = participants
+    key = bytes(range(32))
+    client = _voice_client(listener, key)
+    client.speakers = {42: speaker_id}
+    voice = SimpleNamespace(channel=client.channel, self_mute=False, mute=False, suppress=False)
+    member = SimpleNamespace(bot=False, voice=voice)
+    client.guild.get_member = {speaker_id: member}.get
+    handle = SimpleNamespace(channel=client.channel, client=client, _can_listen=lambda: True)
+    callback = AsyncMock()
+    receiver = transport._Receiver(handle, callback)
+    try:
+        now = asyncio.get_running_loop().time()
+        previous_epoch = listener.epoch
+        previous_auth = listener.get_epoch_authenticator()
+        receiver.feed(speaker_id, 42, 1, speaker.encrypt_opus(_opus(2000)), now)
+        receiver.tick(now + 1)
+        assert receiver.utterances.qsize() == 1
+
+        newcomer = add_participant(987)
+        auth = listener.get_epoch_authenticator()
+        # 실패 시에도 인증값 자체가 테스트 출력에 표시되지 않게 비교 결과만 확인한다.
+        changed = auth is not None and previous_auth is not None and auth != previous_auth
+        assert changed
+        assert all(
+            session.epoch == previous_epoch + 1 and session.get_epoch_authenticator() == auth
+            for session in (speaker, listener, newcomer)
+        )
+
+        fresh_opus = _opus(8000)
+        receiver.feed(speaker_id, 42, 2, speaker.encrypt_opus(fresh_opus), now + 2)
+        receiver.tick(now + 3)
+        await asyncio.wait_for(receiver.utterances.join(), 1)
+        stereo = discord.opus.Decoder().decode(fresh_opus, fec=False)
+        mono = audioop.tomono(stereo, 2, 0.5, 0.5)
+        expected, _ = audioop.ratecv(mono, 2, 1, 48_000, 16_000, None)
+        callback.assert_awaited_once_with(speaker_id, expected)
+
+        reply = _opus(4000)
+        packet = client._get_voice_packet(reply)
+        frame = transport._authenticate_packet(packet, key)
+        assert transport._decrypt_frame(frame, speaker, listener.user_id) == reply
+    finally:
+        await receiver.close()
 
 
 def test_native_rtp_authentication_extensions_and_dave_attribution(participants):

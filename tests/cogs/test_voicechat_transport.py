@@ -128,6 +128,44 @@ async def test_queued_frames_require_current_session_owner_and_speaker(
     assert delivered.empty()
 
 
+@pytest.mark.parametrize("change", ["session", "epoch", "ssrc"])
+async def test_finished_utterance_requires_its_original_session_epoch_and_ssrc(receive, change):
+    receiver, delivered = receive
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def callback(user_id, pcm):
+        if user_id == 2:
+            started.set()
+            await release.wait()
+        else:
+            delivered.put_nowait((user_id, pcm))
+
+    receiver.callback = callback
+    now = asyncio.get_running_loop().time()
+    push(receiver, 2, 200, 0, 2000, now)
+    flush_utterance(receiver, now)
+    await asyncio.wait_for(started.wait(), 1)
+    push(receiver, 1, 100, 0, 1000, now + 3)
+    flush_utterance(receiver, now + 3)
+    assert receiver.utterances.qsize() == 1 and not receiver.streams
+
+    client = receiver.handle.client
+    ssrc = 100
+    if change == "session":
+        client._connection.dave_session = SimpleNamespace(get_epoch_authenticator=lambda: b"epoch")
+    elif change == "epoch":
+        client._connection.dave_session.get_epoch_authenticator = lambda: b"next epoch"
+    else:
+        client.speakers[100] = 2
+        ssrc = 101
+    push(receiver, 1, ssrc, 1, 3000, now + 6)
+    flush_utterance(receiver, now + 6)
+    release.set()
+    assert await take(delivered) == (1, struct.pack("<h", 3000) * 320)
+    assert delivered.empty()
+
+
 async def test_receiver_ignores_bots_unknown_muted_and_departed_members(channel, receive):
     receiver, delivered = receive
     channel.guild.get_member(4).voice.self_mute = True

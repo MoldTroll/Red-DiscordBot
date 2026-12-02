@@ -51,6 +51,7 @@ def endpoint(monkeypatch):
         voice._connection = SimpleNamespace(
             mode=transport._MODE,
             dave_protocol_version=1,
+            dave_session=SimpleNamespace(get_epoch_authenticator=lambda: b"epoch"),
             can_encrypt=True,
             is_connected=lambda: True,
             add_socket_listener=Mock(),
@@ -285,6 +286,15 @@ async def test_socket_registration_error_releases_connection(endpoint):
     assert all(not task.get_name().startswith("VoiceChat ") for task in asyncio.all_tasks())
 
 
+def queue_utterance(handle, user_id, pcm):
+    # 연결 테스트에서 지터·Opus 단계를 건너뛰고 실제 발화 완료 경로를 사용한다.
+    handle.client.speakers[user_id] = user_id
+    session = handle.client._connection.dave_session
+    source = transport._Source(user_id, user_id, session, session.get_epoch_authenticator())
+    stream = transport._Stream(source, 0, 0, decoder=Mock(), pcm=bytearray(pcm))
+    handle.receiver._finish(stream)
+
+
 async def test_cancelled_callback_child_keeps_delivering(endpoint):
     delivered = []
     done = asyncio.Event()
@@ -300,8 +310,8 @@ async def test_cancelled_callback_child_keeps_delivering(endpoint):
 
     handle = await transport.connect_voice(endpoint, callback)
     try:
-        for utterance in [(7, b"first"), (8, b"second")]:
-            handle.receiver.utterances.put_nowait(utterance)
+        for user_id, pcm in [(7, b"first"), (8, b"second")]:
+            queue_utterance(handle, user_id, pcm)
         await asyncio.wait_for(done.wait(), 1)
         assert delivered == [(7, b"first"), (8, b"second")]
         assert not handle.receiver.worker.done()
@@ -322,7 +332,7 @@ async def test_close_completes_when_callback_handles_cancellation(endpoint):
 
     handle = await transport.connect_voice(endpoint, callback)
     try:
-        handle.receiver.utterances.put_nowait((7, b"first"))
+        queue_utterance(handle, 7, b"first")
         await asyncio.wait_for(started.wait(), 1)
         await asyncio.wait_for(handle.close(), 1)
         assert cancelled.is_set() and handle.receiver.worker.done()
@@ -365,13 +375,47 @@ async def test_queued_utterance_rechecks_listening_state(
     handle = await transport.connect_voice(endpoint, callback)
     try:
         with monkeypatch.context() as state:
-            handle.receiver.utterances.put_nowait((7, b"first"))
+            queue_utterance(handle, 7, b"first")
             await asyncio.wait_for(first_started.wait(), 1)
-            handle.receiver.utterances.put_nowait((8, b"second"))
+            queue_utterance(handle, 8, b"second")
             release.set()
             await asyncio.wait_for(changed.wait(), 1)
             assert handle.receiver.utterances.empty()
             assert delivered == [(7, b"first")]
+    finally:
+        await handle.close()
+
+
+async def test_same_ssrc_rejoin_discards_only_departed_speakers_queued_audio(endpoint):
+    delivered = []
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def callback(user_id, pcm):
+        delivered.append((user_id, pcm))
+        if pcm == b"first":
+            started.set()
+            await release.wait()
+        elif pcm == b"new":
+            finished.set()
+
+    handle = await transport.connect_voice(endpoint, callback)
+    voice = handle.client
+    ws = voice.gateway = SimpleNamespace(CLIENT_DISCONNECT=13, SPEAKING=5)
+    try:
+        queue_utterance(handle, 7, b"first")
+        await asyncio.wait_for(started.wait(), 1)
+        queue_utterance(handle, 8, b"old")
+        queue_utterance(handle, 7, b"second")
+        queue_utterance(handle, 9, b"third")
+        await voice._voice_event(ws, {"op": ws.CLIENT_DISCONNECT, "d": {"user_id": "8"}})
+        await voice._voice_event(ws, {"op": ws.SPEAKING, "d": {"user_id": "8", "ssrc": 8}})
+        assert voice.speakers[8] == 8
+        queue_utterance(handle, 8, b"new")
+        release.set()
+        await asyncio.wait_for(finished.wait(), 1)
+        assert delivered == [(7, b"first"), (7, b"second"), (9, b"third"), (8, b"new")]
     finally:
         await handle.close()
 
@@ -409,7 +453,7 @@ async def test_gateway_and_callback_logs_omit_private_payloads(endpoint, caplog)
                 "d": {"mode": transport._MODE, "secret_key": secret, "dave_protocol_version": 0},
             }
         )
-        handle.receiver.utterances.put_nowait((7, b"pcm"))
+        queue_utterance(handle, 7, b"pcm")
         await asyncio.wait_for(callback_done.wait(), 1)
     finally:
         await handle.close()
