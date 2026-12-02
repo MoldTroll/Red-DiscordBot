@@ -237,3 +237,22 @@ def test_worker_base_urls_cannot_carry_secrets(url):
 def test_model_with_whitespace_is_rejected_before_network_io(model):
     with pytest.raises(ServiceError):
         CharacterEngine(None, "local-key", model)
+
+
+@pytest.mark.parametrize(("field", "limit"), [("stt_token_file", 8183), ("tts_token_file", 4096)])
+def test_worker_token_file_contract_is_checked_offline(tmp_path, field, limit):
+    from redbot.cogs.voicechat import configure, settings
+
+    settings.initialize(tmp_path)
+    for relative in settings.CREDENTIAL_FILES.values():
+        path = tmp_path / relative
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"example-value")
+    token_file = tmp_path / settings.CREDENTIAL_FILES[field]
+    check = ["--directory", str(tmp_path), "check"]
+    for ending in (b"", b"\n", b"\r\n"):
+        token_file.write_bytes(b"x" * limit + ending)
+        assert configure.main(check) == 0
+    for invalid in (b"x" * (limit + 1), b"x\n\n", b"x\r", b"\xef\xbb\xbfx", b"x y"):
+        token_file.write_bytes(invalid)
+        assert configure.main(check) == 1

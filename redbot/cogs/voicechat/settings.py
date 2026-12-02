@@ -124,18 +124,29 @@ def read_settings(directory: Path, *, values=None) -> Settings:
     )
 
 
+def _read_worker_token(path: Path, label: str, max_bytes: int) -> str:
+    try:
+        data, _ = read_bounded_file(path)
+        token = data.removesuffix(b"\r\n" if data.endswith(b"\r\n") else b"\n")
+        if not 1 <= len(token) <= max_bytes or any(c < 33 or c > 126 for c in token):
+            raise ValueError
+        return token.decode("ascii")
+    except (OSError, ValueError):
+        raise SettingsError(f"{label}에는 공백 없는 ASCII 토큰 한 줄(최대 {max_bytes}바이트)이 필요합니다.") from None
+
+
 def build_clients(settings: Settings, session: aiohttp.ClientSession | None = None) -> Services:
     """Cog와 오프라인 검사에서 동일한 경로로 인증 파일과 서비스 설정을 검증합니다."""
     return Services(
         WorkerClient(
             session,
             settings.stt_url,
-            _read(settings.stt_token_file, "stt_token_file").rstrip("\r\n"),
+            _read_worker_token(settings.stt_token_file, "stt_token_file", 8183),
         ),
         WorkerClient(
             session,
             settings.tts_url,
-            _read(settings.tts_token_file, "tts_token_file").rstrip("\r\n"),
+            _read_worker_token(settings.tts_token_file, "tts_token_file", 4096),
         ),
         CharacterEngine(
             session,

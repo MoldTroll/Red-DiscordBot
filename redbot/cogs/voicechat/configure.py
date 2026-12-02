@@ -1,6 +1,7 @@
 """음성 대화 인스턴스 설정을 검사하고 지정한 버전에 부분 변경을 적용한다."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -48,23 +49,89 @@ def _confirm(path: Path, original: bytes, metadata: os.stat_result):
         raise _RevisionChanged
 
 
+_LINUX_ACL = "system.posix_acl_access"
+
+
+def _access_acl(path: Path) -> bytes | None:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        get_security = ctypes.WinDLL("advapi32", use_last_error=True).GetFileSecurityW
+        get_security.argtypes = (
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            wintypes.LPDWORD,
+        )
+        get_security.restype = wintypes.BOOL
+        # 소유자, 그룹, DACL(상속 및 보호 플래그 포함)을 담은 보안 설명자를 비교한다.
+        fields = 0x1 | 0x2 | 0x4
+        needed = wintypes.DWORD()
+        get_security(str(path), fields, None, 0, ctypes.byref(needed))
+        if ctypes.get_last_error() != 122 or not needed.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        buffer = ctypes.create_string_buffer(needed.value)
+        if not get_security(str(path), fields, buffer, len(buffer), ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return buffer.raw[: needed.value]
+    if sys.platform != "linux":
+        raise SettingsError("이 플랫폼에서 원본 파일의 접근 권한을 검증할 수 없습니다.")
+    try:
+        return os.getxattr(path, _LINUX_ACL)
+    except OSError as exc:
+        if exc.errno != errno.ENODATA:
+            raise
+        return None
+
+
+def _prepare_acl(temporary: Path, acl: bytes | None):
+    if _access_acl(temporary) == acl:
+        return
+    if sys.platform == "linux":
+        if acl is None:
+            # 원본에 없는 이름별 접근 권한을 상위 디렉터리에서 물려받았을 수 있다.
+            os.removexattr(temporary, _LINUX_ACL)
+        else:
+            os.setxattr(temporary, _LINUX_ACL, acl)
+        if _access_acl(temporary) == acl:
+            return
+    raise SettingsError("원본 파일의 접근 제어 목록을 보존할 수 없습니다.")
+
+
 def _replace(path: Path, data: bytes, original: bytes, metadata: os.stat_result):
+    acl = _access_acl(path)
     temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     temporary_path = Path(temporary.name)
     try:
         with temporary:
-            temporary.write(data)
-            temporary.flush()
             fd = temporary.fileno()
             if hasattr(os, "fchown"):
                 uid, gid, _ = _metadata(metadata)
                 if _metadata(os.fstat(fd))[:2] != (uid, gid):
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(fd, 0)
                     os.fchown(fd, uid, gid)
+            # 모드가 상속된 ACL의 마스크를 넓히기 전에 원본 ACL을 적용한다.
+            _prepare_acl(temporary_path, acl)
             os.chmod(temporary_path, stat.S_IMODE(metadata.st_mode))
-            if _metadata(os.fstat(fd)) != _metadata(metadata):
-                raise SettingsError("원본 파일의 권한 또는 소유권을 보존할 수 없습니다.")
+            if (
+                _metadata(os.fstat(fd)) != _metadata(metadata)
+                or _access_acl(temporary_path) != acl
+            ):
+                raise SettingsError("원본 파일의 접근 권한 또는 소유권을 보존할 수 없습니다.")
+            temporary.write(data)
+            temporary.flush()
             os.fsync(fd)
         _confirm(path, original, metadata)
+        if _access_acl(path) != acl:
+            raise _RevisionChanged
+        if (
+            _metadata(temporary_path.stat()) != _metadata(metadata)
+            or _access_acl(temporary_path) != acl
+        ):
+            raise SettingsError("임시 파일의 접근 권한 또는 소유권이 변경되었습니다.")
         os.replace(temporary_path, path)
     finally:
         if temporary_path.exists():
