@@ -5,7 +5,7 @@ param(
     [string] $WorkerSource,
     [string] $Python = 'python.exe',
     [Alias('Profile')]
-    [ValidateSet('CPU', 'CUDA', 'CLOVA', 'Local')]
+    [ValidateSet('CPU', 'CUDA', 'WhisperCppCPU', 'SparkCUDA', 'CLOVA', 'Local')]
     [string] $WorkerProfile,
     [string] $Wheelhouse,
     [switch] $UseExistingVenv
@@ -21,14 +21,26 @@ if ($roles.Count -ne 1) {
 
 $role = $roles[0]
 $slug = $role.ToLowerInvariant()
-$profiles = if ($role -eq 'STT') { 'CPU', 'CUDA' } else { 'CLOVA', 'Local' }
+$profiles = if ($role -eq 'STT') { 'CPU', 'CUDA', 'WhisperCppCPU', 'SparkCUDA' } else { 'CLOVA', 'Local' }
 if (-not $WorkerProfile) { $WorkerProfile = $profiles[0] }
 if ($profiles -notcontains $WorkerProfile) {
     throw "Valid $role profiles are $($profiles -join ', ')."
 }
 
-$files = @("service_${slug}.py", "requirements-${slug}.txt")
-if ($WorkerProfile -eq 'Local') { $files += 'requirements-tts-local.txt' }
+$nativeStt = $WorkerProfile -in @('WhisperCppCPU', 'SparkCUDA')
+$manifest = "requirements-${slug}.txt"
+$files = @("service_${slug}.py")
+if ($nativeStt) {
+    $manifest = 'requirements-stt-whispercpp.txt'
+    $files += 'whisper_cpp_backend.py'
+    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'whisper-LICENSE.txt') -PathType Leaf)) {
+        throw 'Use the STT ZIP built with -WithWhisperCpp for this profile.'
+    }
+} elseif ($WorkerProfile -eq 'Local') {
+    $files += $manifest
+    $manifest = 'requirements-tts-local.txt'
+}
+$files += $manifest
 if (-not $WorkerSource) { $WorkerSource = $PSScriptRoot }
 $source = (Get-Item -LiteralPath $WorkerSource).FullName
 foreach ($file in $files) {
@@ -84,11 +96,28 @@ try {
     & $venvPython -c 'import sys; sys.exit(int(sys.prefix == sys.base_prefix))'
     if ($LASTEXITCODE -ne 0) { throw 'The selected Python interpreter is not a virtual environment.' }
 
+    if ($nativeStt) {
+        # 실행 셸의 아키텍처와 가상환경의 Python 아키텍처가 다를 수 있다.
+        $platform = & $venvPython -I -c 'import sysconfig; print(sysconfig.get_platform())'
+        if ($LASTEXITCODE -ne 0) { throw 'Could not determine the architecture of the STT virtual environment.' }
+        if ($WorkerProfile -eq 'SparkCUDA' -and $platform -ne 'win-arm64') {
+            throw 'SparkCUDA requires native Windows ARM64 Python.'
+        }
+        $architecture = switch ($platform) {
+            'win-arm64' { 'arm64' }
+            'win-amd64' { 'x64' }
+            default { throw 'whisper.cpp requires Windows x64 or ARM64 Python.' }
+        }
+        $adapter = Join-Path $PSScriptRoot "RedVoiceWhisper-$architecture.dll"
+        if (-not (Test-Path -LiteralPath $adapter -PathType Leaf)) {
+            throw 'The matching whisper.cpp adapter is missing. Use an STT ZIP built with -WithWhisperCpp.'
+        }
+    }
+
     $pipArgs = @('-m', 'pip', '--isolated', '--disable-pip-version-check', '--no-input',
         'install', '--only-binary=:all:')
     if ($Wheelhouse -or $UseExistingVenv) { $pipArgs += '--no-index' }
     if ($Wheelhouse) { $pipArgs += @('--find-links', $Wheelhouse) }
-    $manifest = if ($WorkerProfile -eq 'Local') { 'requirements-tts-local.txt' } else { "requirements-${slug}.txt" }
     $pipArgs += @('-r', (Join-Path $source $manifest))
     & $venvPython @pipArgs
     if ($LASTEXITCODE -ne 0) {
@@ -99,6 +128,11 @@ try {
 
     foreach ($file in $files) {
         Copy-Item -LiteralPath (Join-Path $source $file) -Destination $dest -Force
+    }
+    if ($nativeStt) {
+        $installedName = if ($WorkerProfile -eq 'SparkCUDA') { 'RedVoiceWhisper-arm64.dll' } else { 'RedVoiceWhisper.dll' }
+        Copy-Item -LiteralPath $adapter -Destination (Join-Path $dest $installedName) -Force
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'whisper-LICENSE.txt') -Destination $dest -Force
     }
     $runbook = "README-${slug}.md"
     if (Test-Path -LiteralPath (Join-Path $source $runbook) -PathType Leaf) {

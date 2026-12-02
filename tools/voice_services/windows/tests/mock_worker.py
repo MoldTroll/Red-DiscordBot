@@ -35,6 +35,14 @@ def main():
         sys.exit(8)
     if "VOICE_SERVICE_TOKEN" in os.environ:
         sys.exit(9)
+    if "SMOKE_BRIDGE" in os.environ:
+        bridge = Path(os.environ["SMOKE_BRIDGE"])
+        if (
+            os.environ.get("STT_BACKEND") != "whisper.cpp"
+            or os.environ.get("STT_WHISPER_CPP_BRIDGE") != str(bridge)
+            or not bridge.is_file()
+        ):
+            sys.exit(10)
     token = Path(os.environ["VOICE_SERVICE_TOKEN_FILE"]).read_text(encoding="ascii").strip()
     for stream, value in [(sys.stderr, token), (sys.stdout, os.environ["MOCK_CONTENT"])]:
         if stream:

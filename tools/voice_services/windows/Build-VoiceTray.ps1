@@ -4,7 +4,8 @@ param(
     [ValidateSet('All', 'STT', 'TTS')]
     [string] $Role = 'All',
     [string] $OutputDirectory,
-    [string] $WorkerSource
+    [string] $WorkerSource,
+    [switch] $WithWhisperCpp
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,6 +31,7 @@ $sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'tray') -Filter
 if (-not $sources.Count) { throw 'No tray C# source files found.' }
 
 $roles = if ($Role -eq 'All') { 'STT', 'TTS' } else { $Role.ToUpperInvariant() }
+if ($WithWhisperCpp -and $Role -eq 'TTS') { throw '-WithWhisperCpp requires the STT role.' }
 foreach ($name in $roles) {
     $slug = $name.ToLowerInvariant()
     $worker = Join-Path $workerRoot "service_${slug}.py"
@@ -67,6 +69,23 @@ foreach ($name in $roles) {
         Write-Host "$bundle is a launcher-only package. Supply -WorkerSource during installation."
     }
 
+    if ($WithWhisperCpp -and $name -eq 'STT') {
+        $files += Join-Path $PSScriptRoot 'native/whisper-LICENSE.txt'
+        foreach ($file in @('whisper_cpp_backend.py', 'requirements-stt-whispercpp.txt')) {
+            $extra = Join-Path $workerRoot $file
+            if (-not (Test-Path -LiteralPath $extra -PathType Leaf) -or -not $includeWorker) {
+                throw "The extended STT ZIP requires a complete whisper.cpp worker source, including $file."
+            }
+            $files += $extra
+        }
+        foreach ($architecture in @('x64', 'arm64')) {
+            $nativeOut = Join-Path $out "native-$architecture"
+            & (Join-Path $PSScriptRoot 'native/Build-WhisperBridge.ps1') -Architecture $architecture -OutputDirectory $nativeOut
+            $adapter = Join-Path $out "RedVoiceWhisper-$architecture.dll"
+            Copy-Item -LiteralPath (Join-Path $nativeOut 'RedVoiceWhisper.dll') -Destination $adapter -Force
+            $files += $adapter
+        }
+    }
     $zip = Join-Path (Split-Path -Parent $out) "$bundle.zip"
     Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
     Write-Output $exe

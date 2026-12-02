@@ -9,10 +9,13 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
+import zipfile
 
 
 TIMEOUT = 20
@@ -49,24 +52,32 @@ def stop_if_running(process):
 
 
 class Tray:
-    def __init__(self, role, build, temporary, stack):
+    def __init__(self, role, build, temporary, stack, profile=None):
         package = build / f"RedVoice{role}"
-        self.directory = temporary / f"{role} install"
+        profile = profile or ("CUDA" if role == "STT" else "Local")
+        self.directory = temporary / f"{role} {profile} install"
         self.exe = self.directory / f"RedVoice{role}.exe"
-        source = temporary / f"{role} fixture"
+        source = temporary / f"{role} {profile} fixture"
         source.mkdir()
         kind = role.lower()
         shutil.copyfile(Path(__file__).with_name("mock_worker.py"), source / f"service_{kind}.py")
         (source / f"requirements-{kind}.txt").touch()
         if role == "TTS":
             (source / "requirements-tts-local.txt").touch()
+        native = profile in ("WhisperCppCPU", "SparkCUDA")
+        if native:
+            (source / "requirements-stt-whispercpp.txt").touch()
+            (source / "whisper_cpp_backend.py").touch()
+            # 고정 wheelhouse에 없는 의존성을 써 두면 기존 manifest를 잘못 선택한 설치는 실패한다.
+            (source / "requirements-stt.txt").write_text("red-voice-unused-test-package==1")
         powershell = shutil.which("powershell") or shutil.which("pwsh")
-        profile, setting, expected = (
-            ("CUDA", "STT_DEVICE", "cuda") if role == "STT" else ("Local", "TTS_BACKEND", "qwen")
-        )
+        setting = "STT_DEVICE" if role == "STT" else "TTS_BACKEND"
+        expected = {"CUDA": "cuda", "Local": "qwen", "WhisperCppCPU": "cpu", "SparkCUDA": "cuda"}[
+            profile
+        ]
         install_env = os.environ.copy()
         python_option = ["-Python", sys.executable]
-        if role == "STT":
+        if profile == "CUDA":
             # 기본 설치에서 PATH의 첫 번째 Python을 사용하고 뒤의 동명 후보는 건너뛴다.
             other_python = temporary / "other Python"
             other_python.mkdir()
@@ -104,6 +115,7 @@ class Tray:
         self.env = os.environ.copy()
         for key in (
             setting,
+            "STT_BACKEND",
             "CLOVA_CLIENT_ID",
             "CLOVA_CLIENT_SECRET",
             "CLOVA_CLIENT_ID_FILE",
@@ -118,6 +130,16 @@ class Tray:
             SMOKE_SETTING=setting,
             SMOKE_EXPECTED=expected,
         )
+        if native:
+            self.env["STT_WHISPER_CPP_BRIDGE"] = "ignored-by-installed-profile.dll"
+            self.env["SMOKE_BRIDGE"] = str(
+                self.directory
+                / (
+                    "RedVoiceWhisper-arm64.dll"
+                    if profile == "SparkCUDA"
+                    else "RedVoiceWhisper.dll"
+                )
+            )
         secret_file = temporary / f"{role}.token"
         secret_file.write_text(self.env["VOICE_SERVICE_TOKEN"], encoding="ascii")
         self.env["VOICE_SERVICE_TOKEN_FILE"] = str(secret_file)
@@ -237,31 +259,88 @@ def exercise(tray, other):
     tray.generation(pids)
 
 
+def check_rejected_setup(tray, env, detail):
+    owner = subprocess.Popen([str(tray.exe)], cwd=tray.directory, env=env)
+    try:
+
+        def rejected():
+            if owner.poll() is not None:
+                raise RuntimeError(f"{tray.exe.name} could not acquire its own instance")
+            reply = subprocess.run([str(tray.exe), "--status"], capture_output=True, timeout=10)
+            return reply.returncode == 1 and detail in reply.stdout
+
+        until(rejected, f"{tray.exe.name} to reject invalid configuration")
+        expect(
+            subprocess.run([str(tray.exe), "--start"], timeout=10).returncode, 1, "invalid setup"
+        )
+        expect(subprocess.run([str(tray.exe), "--exit"], timeout=10).returncode, 0, "exit")
+        expect(owner.wait(timeout=TIMEOUT), 0, "invalid-configuration tray exit")
+    finally:
+        stop_if_running(owner)
+
+
 def check_rejected_credentials(tray):
     # 원문만 전달한 경우와 원문·파일을 함께 전달한 경우 모두 워커를 시작하면 안 된다.
     for keep_file in (False, True):
         env = dict(tray.env, VOICE_SERVICE_TOKEN=tray.token)
         if not keep_file:
             del env["VOICE_SERVICE_TOKEN_FILE"]
-        owner = subprocess.Popen([str(tray.exe)], cwd=tray.directory, env=env)
-        try:
+        check_rejected_setup(tray, env, b"Clear VOICE_SERVICE_TOKEN")
 
-            def rejected():
-                if owner.poll() is not None:
-                    raise RuntimeError(f"{tray.exe.name} could not acquire its own instance")
-                reply = subprocess.run(
-                    [str(tray.exe), "--status"], capture_output=True, timeout=10
-                )
-                return reply.returncode == 1 and b"Clear VOICE_SERVICE_TOKEN" in reply.stdout
 
-            until(rejected, f"{tray.exe.name} to reject raw credentials")
-            expect(
-                subprocess.run([str(tray.exe), "--start"], timeout=10).returncode, 1, "raw token"
-            )
-            expect(subprocess.run([str(tray.exe), "--exit"], timeout=10).returncode, 0, "exit")
-            expect(owner.wait(timeout=TIMEOUT), 0, "invalid-configuration tray exit")
-        finally:
-            stop_if_running(owner)
+def check_whisper_profiles(packages, temporary):
+    stt = packages / "RedVoiceSTT"
+    tts = packages / "RedVoiceTTS"
+    for architecture, machine in (("x64", 0x8664), ("arm64", 0xAA64)):
+        name = f"RedVoiceWhisper-{architecture}.dll"
+        image = (stt / name).read_bytes()
+        offset = struct.unpack_from("<I", image, 0x3C)[0]
+        expect(struct.unpack_from("<4sH", image, offset), (b"PE\0\0", machine), name)
+        expect((tts / name).exists(), False, "TTS package role isolation")
+    for name in (
+        "whisper_cpp_backend.py",
+        "requirements-stt-whispercpp.txt",
+        "whisper-LICENSE.txt",
+    ):
+        expect((stt / name).is_file(), True, "STT package " + name)
+        expect((tts / name).exists(), False, "TTS package " + name)
+    arm = sysconfig.get_platform() == "win-arm64"
+    for profile in ["WhisperCppCPU", "SparkCUDA"] if arm else ["WhisperCppCPU"]:
+        with ExitStack() as stack:
+            tray = Tray("STT", packages, temporary, stack, profile)
+            until(lambda: tray.command("--status") == 0, f"{profile} healthy status")
+            expect(tray.command("--exit"), 0, f"{profile} exit")
+            tray.owner.wait(timeout=TIMEOUT)
+        wrong_device = "cpu" if profile == "SparkCUDA" else "cuda"
+        check_rejected_setup(
+            tray, dict(tray.env, STT_DEVICE=wrong_device), b"STT_DEVICE conflicts"
+        )
+        check_rejected_setup(
+            tray, dict(tray.env, STT_BACKEND="faster-whisper"), b"STT_BACKEND conflicts"
+        )
+        check_output(tray)
+    if not arm:
+        script = packages / "RedVoiceSTT" / "Install-VoiceTray.ps1"
+        result = subprocess.run(
+            [
+                shutil.which("powershell") or shutil.which("pwsh"),
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+                "-Profile",
+                "SparkCUDA",
+                "-Destination",
+                str(temporary / "Spark rejected"),
+                "-Python",
+                sys.executable,
+            ],
+            capture_output=True,
+            timeout=120,
+        )
+        if result.returncode == 0 or b"requires native Windows ARM64 Python" not in result.stderr:
+            raise RuntimeError("SparkCUDA installer did not reject emulated or x64 Python")
 
 
 def check_output(tray):
@@ -282,6 +361,7 @@ def check_output(tray):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, required=True)
+    parser.add_argument("--with-whisper-cpp", action="store_true")
     options = parser.parse_args()
     if sys.platform != "win32":
         parser.error("This test runs native Windows tray executables")
@@ -289,9 +369,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="Red voice tray ", dir=build) as name:
         temporary = Path(name)
         (temporary / "wheelhouse").mkdir()
+        packages = temporary / "packages"
+        for role in ("STT", "TTS"):
+            with zipfile.ZipFile(build / f"RedVoice{role}.zip") as archive:
+                archive.extractall(packages / f"RedVoice{role}")
         with ExitStack() as stack:
-            stt = Tray("STT", build, temporary, stack)
-            tts = Tray("TTS", build, temporary, stack)
+            stt = Tray("STT", packages, temporary, stack)
+            tts = Tray("TTS", packages, temporary, stack)
             for tray, other in ((stt, tts), (tts, stt)):
                 exercise(tray, other)
             with watch_processes(stt.generation()) as exited:
@@ -306,6 +390,8 @@ def main():
         for tray in (stt, tts):
             check_rejected_credentials(tray)
             check_output(tray)
+        if options.with_whisper_cpp:
+            check_whisper_profiles(packages, temporary)
     print("Windows STT and TTS tray smoke test passed.")
 
 
