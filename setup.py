@@ -41,7 +41,8 @@ for file in REQUIREMENTS_FOLDER.glob("extra-*.txt"):
     with file.open(encoding="utf-8") as fp:
         extras_require[file.stem[len("extra-") :]] = get_requirements(fp)
 
-extras_require["dev"] = extras_combined()
+# 음성 패키지는 일부 지원 환경에서 네이티브 휠을 제공하지 않아 명시적으로 설치한다.
+extras_require["dev"] = extras_combined(*(extras_require.keys() - {"voicechat"}))
 extras_require["all"] = extras_combined("postgres", "rpc")
 
 

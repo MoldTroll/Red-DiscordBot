@@ -38,6 +38,7 @@ Welcome to Red - Discord Bot's documentation!
     cog_guides/admin
     cog_guides/alias
     cog_guides/audio
+    cog_guides/voicechat_transport
     cog_guides/cleanup
     cog_guides/cog_manager_ui
     cog_guides/core
