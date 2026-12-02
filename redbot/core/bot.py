@@ -1741,6 +1741,21 @@ class Red(
     async def get_context(self, message, /, *, cls=commands.Context):
         return await super().get_context(message, cls=cls)
 
+    async def _get_command_context(self, message: discord.Message, /) -> commands.Context:
+        """현재 접두사와 멘션으로 항상 호출할 수 있는 명령을 모두 판별한다."""
+        ctx = await self.get_context(message)
+        if not ctx.valid:
+            for mention in (f"<@{self.user.id}> ", f"<@!{self.user.id}> "):
+                if message.content.startswith(mention):
+                    ctx.view.undo()
+                    ctx.view.skip_string(mention)
+                    command = self.all_commands.get(ctx.view.get_word())
+                    if isinstance(command, commands.commands._AlwaysAvailableMixin):
+                        ctx.command = command
+                        ctx.prefix = mention
+                    break
+        return ctx
+
     async def process_commands(self, message: discord.Message, /):
         """
         Same as base method, but dispatches an additional event for cogs
@@ -1749,22 +1764,7 @@ class Red(
         per cog.
         """
         if not message.author.bot:
-            ctx = await self.get_context(message)
-
-            # The licenseinfo command must always be available, even in a slash only bot.
-            # To get around not having the message content intent, a mention prefix
-            # will always work for it.
-            if not ctx.valid:
-                for m in (f"<@{self.user.id}> ", f"<@!{self.user.id}> "):
-                    if message.content.startswith(m):
-                        ctx.view.undo()
-                        ctx.view.skip_string(m)
-                        invoker = ctx.view.get_word()
-                        command = self.all_commands.get(invoker, None)
-                        if isinstance(command, commands.commands._AlwaysAvailableMixin):
-                            ctx.command = command
-                            ctx.prefix = m
-                        break
+            ctx = await self._get_command_context(message)
 
             if (
                 ctx.invoked_with

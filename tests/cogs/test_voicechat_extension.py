@@ -57,6 +57,7 @@ async def ask(red, cog):
     )
     msg.author = MagicMock(spec=discord.Member)
     msg.author.id, msg.author.guild, msg.author.bot = 7, guild, False
+    guild.get_member.return_value = msg.author
     msg.mentions = [guild.me]
     sent = asyncio.Event()
     channel.send = AsyncMock(side_effect=lambda *args, **kwargs: sent.set())
@@ -64,7 +65,7 @@ async def ask(red, cog):
     with patch(
         "redbot.cogs.voicechat.settings.CharacterEngine.respond", return_value=reply
     ) as respond:
-        await red.process_commands(msg)
+        red.dispatch("message", msg)
         await asyncio.wait_for(sent.wait(), 5)
         character, turns = respond.await_args.args
         assert character == "다정한 사서" and [turn.text for turn in turns] == ["안녕?"]
@@ -89,7 +90,7 @@ async def boot(directory, stage):
         if stage in ("new", "unloaded"):
             assert await red._config.packages() == []
             assert red.get_cog("VoiceChat") is None and red.get_command("voicechat") is None
-            assert not red.extra_events.get("on_message_without_command")
+            assert not red.extra_events.get("on_message")
             assert "redbot.cogs.voicechat" not in sys.modules
         if stage == "new":
             assert not cog_dir.exists()

@@ -103,8 +103,9 @@ class VoiceChat(commands.Cog):
             if self._http:
                 await self._http.close()
 
-    async def red_delete_data_for_user(self, **kwargs):
-        """디스크에는 서버별 수신 허용 여부와 인스턴스 전체의 요청 횟수를 저장한다."""
+    async def red_delete_data_for_user(self, *, user_id, **kwargs):
+        """참여자의 말이나 그 내용을 인용한 답변이 남을 수 있는 텍스트 문맥을 지운다."""
+        await asyncio.gather(*self._text.forget(user_id=user_id), return_exceptions=True)
 
     async def _reserve_request(self):
         # 응답 시간 초과나 취소도 사용량에 포함되도록 요청을 보내기 전에 사용 횟수를 올린다.
@@ -304,8 +305,19 @@ class VoiceChat(commands.Cog):
         await ctx.send("이 서버의 음성 대화 수신을 중지했습니다.")
 
     @commands.Cog.listener()
-    async def on_message_without_command(self, message):
+    async def on_message(self, message):
         await self._text.handle(message)
+
+    @commands.Cog.listener("on_thread_join")
+    @commands.Cog.listener("on_thread_remove")
+    @commands.Cog.listener("on_thread_delete")
+    async def on_thread_membership_change(self, thread):
+        self._text.forget(thread.guild.id, channel_id=thread.id)
+
+    @commands.Cog.listener()
+    async def on_raw_thread_member_remove(self, payload):
+        # 작성자가 스레드 멤버 캐시에 없을 때도 Discord의 퇴장 이벤트를 처리한다.
+        self._text.thread_members_removed(payload)
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
