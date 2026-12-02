@@ -59,13 +59,22 @@ ready DAVE session. Stage channels are outside the transport's scope.
 
 The published ``discord-ext-voice-recv==0.5.2a179`` wheel passes transport-
 decrypted bytes directly to its Opus decoder. This adapter uses discord.py's
-socket and voice websocket hooks to perform the additional DAVE step. Recheck
-these hooks and both media directions before updating the pins.
+socket and voice websocket hooks to perform the additional DAVE step. Starting
+with davey 0.2.0, the gateway integration must prepare the transition after a
+commit or welcome and execute it when instructed by the gateway. Transition ID
+zero takes effect on preparation. Before updating the pins, verify these calls
+in the candidate discord.py release. Test both native media directions,
+out-of-order and wrapping RTP sequences, and a live in-call epoch change with
+the candidate versions. The davey 0.2.0 release also fixes nonce reuse when
+the encryption key for the same epoch is reinstalled. The current 0.1.7 pin
+predates this fix. Qualify a combination containing the fix before production
+use.
 
 * `Discord voice protocol <https://docs.discord.com/developers/topics/voice-connections>`_
 * `Discord DAVE whitepaper <https://daveprotocol.com/>`_
 * `discord.py 2.7.1 gateway <https://github.com/Rapptz/discord.py/blob/v2.7.1/discord/gateway.py>`_
 * `davey 0.1.7 distribution <https://pypi.org/project/davey/0.1.7/>`_
+* `davey 0.2.0 transition API changes <https://github.com/Snazzah/davey/releases/tag/py-0.2.0>`_
 * `Voice receive extension wheel <https://pypi.org/project/discord-ext-voice-recv/0.5.2a179/>`_
 
 Joining checks the Discord voice client, the bot's guild voice state and the
@@ -86,8 +95,9 @@ Immediately before delivering an utterance, the transport checks that the bot
 still owns the connection, can listen and has a ready DAVE session, and that the
 speaker is still eligible. Cancellation inside one callback allows the next
 utterance to be delivered.
-The bot respects Discord voice-state settings. A physical headset mute that
-sends no speech has no separate Discord event.
+The bot reads Discord's voice state. Muting a hardware microphone can stop
+speech at the source without changing Discord's mute flags. Turning down
+headphone output affects only the wearer.
 
 Buffers and diagnostics
 -----------------------
@@ -124,18 +134,33 @@ in to Discord or calling a worker. Record the commit, package versions and
 test counts. Check that all cases in ``test_voicechat_dave.py`` passed, since
 pytest skips them when optional dependencies are missing.
 
-An operator with access to a disposable guild and consenting participants can
-verify Discord negotiation, audible playback and speaker attribution. Use a
-short local WAV and an in-memory callback that counts samples per speaker.
-Record observations using temporary participant labels.
+Production accounts, live Discord calls, GPU inference and paid APIs have not
+been exercised in this qualification. An operator with access to a disposable
+guild and consenting participants can run the following checks. Use distinct
+test phrases, an in-memory callback to check each speaker's audio, and a short
+local WAV for replies. Record observations using temporary participant labels.
 
 #. Start music and confirm a VoiceChat join reports the existing connection
    while music continues. Release the player and join with VoiceChat.
 #. Have two humans speak overlapping distinct phrases, then swap speakers.
    Verify separate user IDs and intelligible 16 kHz utterances. Play a short
    local WAV and confirm the participants can hear it.
-#. Mute one microphone, then deafen and undeafen the bot. Check that capture
-   resumes only for eligible humans. Repeat with another bot present.
+#. Mute one participant's hardware microphone, speak a test phrase, then unmute
+   and speak a different phrase. Only the second phrase should arrive. Repeat
+   with Discord self-mute and server mute. Confirm another human is still
+   heard and another bot is ignored.
+#. Separately toggle the bot's Discord self-deafen and server-deafen states.
+   Check that callbacks stop while each is active and resume with fresh speech
+   after it is cleared. Verify that no utterance buffered before deafening is
+   delivered on resumption.
+#. Keep the bot connected while a third participant joins or leaves. In the
+   test harness, compare the session's epoch authenticator before and after in
+   memory. Record only whether it changed. To exercise the callback queue,
+   hold the callback on an initial utterance and speak a second distinct phrase
+   before the membership change. Release the callback after the epoch changes
+   and speak a third phrase. Verify that the third phrase arrives without the
+   queued second phrase in that or any later callback. The remaining
+   participant must also hear a new WAV reply.
 #. Move or disconnect the bot while receiving and playing. Rejoin, check that
    old speech is discarded and confirm that Audio can subsequently acquire the
    guild. For capacity testing, repeat at the intended concurrency and record CPU,
