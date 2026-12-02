@@ -1,0 +1,61 @@
+"""Windows 트레이 실행 테스트에 사용하는 로컬 HTTP 대역이다."""
+
+import hmac
+import json
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        expected = "Bearer " + self.server.token
+        if self.path != "/health":
+            status = 404
+        elif not hmac.compare_digest(self.headers.get("Authorization", ""), expected):
+            status = 401
+        elif Path("reject-health").exists():
+            status = 401
+        else:
+            Path(f"healthy-{os.getpid()}").touch()
+            status = 200
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+def main():
+    if os.environ.get(os.environ["SMOKE_SETTING"]) != os.environ["SMOKE_EXPECTED"]:
+        sys.exit(8)
+    if "VOICE_SERVICE_TOKEN" in os.environ:
+        sys.exit(9)
+    token = Path(os.environ["VOICE_SERVICE_TOKEN_FILE"]).read_text(encoding="ascii").strip()
+    for stream, value in [(sys.stderr, token), (sys.stdout, os.environ["MOCK_CONTENT"])]:
+        if stream:
+            try:
+                print(value, file=stream, flush=True)
+            except OSError:
+                pass
+    address = (os.environ["VOICE_HOST"], int(os.environ["VOICE_PORT"]))
+    with HTTPServer(address, Health) as server:
+        server.token = token
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(180)"])
+        try:
+            pending = Path("pids.tmp")
+            pending.write_text(json.dumps([os.getpid(), child.pid]), encoding="ascii")
+            # 읽기 핸들이 열린 이전 파일을 교체하지 않도록 실행마다 별도 기록을 게시한다.
+            pending.replace(f"pids-{time.monotonic_ns():020d}.json")
+            server.serve_forever()
+        finally:
+            child.terminate()
+            child.wait()
+
+
+if __name__ == "__main__":
+    main()

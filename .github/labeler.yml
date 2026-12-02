@@ -282,6 +282,7 @@
   - docs/index.rst
   - docs/version_guarantees.rst
   - docs/voicechat/tts/**/*
+  - docs/voicechat/windows/**/*
   - README.md
 "Category: Docs - User Guides":
   - docs/getting_started.rst
