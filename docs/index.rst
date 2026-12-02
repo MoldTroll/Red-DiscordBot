@@ -56,6 +56,7 @@ Welcome to Red - Discord Bot's documentation!
     cog_guides/reports
     cog_guides/streams
     cog_guides/trivia
+    cog_guides/voicechat
     cog_guides/warnings
     red_core_data_statement
 

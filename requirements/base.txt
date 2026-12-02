@@ -26,7 +26,9 @@ discord-py==2.7.1
 distro==1.9.0 ; sys_platform == 'linux'
     # via -r base.in
 filelock==4.2.12
-    # via python-discovery
+    # via
+    #   -r base.in
+    #   python-discovery
 frozenlist==1.8.0
     # via
     #   aiohttp

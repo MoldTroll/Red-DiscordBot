@@ -1,0 +1,351 @@
+import asyncio
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from redbot.cogs.voicechat import session as voice
+from redbot.cogs.voicechat.services import Reply
+
+
+TRIGGER = "야, 레드 말 좀 해봐!"
+PCM = b"\x00\x01"
+
+
+async def until(predicate):
+    async with asyncio.timeout(3):
+        while not predicate():
+            await asyncio.sleep(0.001)
+
+
+def channel(guild_id):
+    return SimpleNamespace(id=guild_id * 10, guild=SimpleNamespace(id=guild_id))
+
+
+@pytest.fixture
+async def voice_bot(monkeypatch):
+    monkeypatch.setattr(voice, "STT_INTERVAL", 0)
+    guild = channel(1)
+    services = SimpleNamespace(
+        stt=SimpleNamespace(transcribe=AsyncMock(return_value=TRIGGER)),
+        engine=SimpleNamespace(respond=AsyncMock(return_value=Reply("그래.", "happy"))),
+        tts=SimpleNamespace(synthesize=AsyncMock(return_value=b"wav")),
+    )
+    allowed = {1, 2, 3}
+    reserve = AsyncMock(return_value=True)
+    can_process = AsyncMock(return_value=True)
+    handles = []
+
+    async def connect(target, receive):
+        handle = SimpleNamespace(
+            channel=target, play_wav=AsyncMock(), close=AsyncMock(), receive=receive
+        )
+        handles.append(handle)
+        return handle
+
+    manager = voice.SessionManager(allowed.__contains__, connect, reserve, can_process=can_process)
+
+    async def start(target=guild):
+        await manager.start(target, ["레드", "R.ed"], "한국어로 대답.", services)
+        return handles[-1]
+
+    yield SimpleNamespace(
+        manager=manager,
+        start=start,
+        services=services,
+        handles=handles,
+        reserve=reserve,
+        can_process=can_process,
+        allowed=allowed,
+        guild=guild,
+        connect=connect,
+    )
+    await manager.close()
+
+
+@pytest.mark.parametrize(
+    "phrase, expected",
+    [
+        (TRIGGER, True),
+        ("야레드 말좀 해봐", True),
+        ("야레드, 말좀 해 봐", True),
+        ("야레드 말좀 해봐라고 말해", False),
+        ("  야 R.ED 말 좀 해 봐.  ", True),
+        ("야， 레드 말  좀 해봐？", True),
+        ("야 레드 말 좀 해봐 라고 해", False),
+        ("누가 야 레드 말 좀 해봐", False),
+        ("야 Rzed 말 좀 해봐", False),
+        ("레드 말 좀 해봐", False),
+        ("야 레드", False),
+    ],
+)
+def test_whole_wake_phrase(phrase, expected):
+    pattern = voice._call_pattern(["레드", "R.ed"])
+    assert bool(pattern.fullmatch(voice._normalize(phrase))) is expected
+
+
+async def test_turn_limit_timestamps_pseudonyms_and_duplicate_calls(voice_bot):
+    h = voice_bot
+    first = await h.start()
+    second = await h.start(channel(2))
+    h.services.stt.transcribe.return_value = "오늘 날씨"
+    for n in range(21):
+        await first.receive(1 + n % 2, PCM)
+        await until(lambda: len(h.manager.sessions[1].history) == min(n + 1, 20))
+        await until(lambda: h.services.stt.transcribe.await_count == n + 1)
+    await second.receive(1, PCM)
+    await until(lambda: bool(h.manager.sessions[2].history))
+    h.services.stt.transcribe.return_value = TRIGGER
+    await asyncio.gather(*(first.receive(n, PCM) for n in (1, 2)))
+    await until(lambda: h.services.stt.transcribe.await_count == 24)
+    first.play_wav.assert_awaited_once_with(b"wav")
+    h.reserve.assert_awaited_once_with()
+    h.services.tts.synthesize.assert_awaited_once_with(Reply("그래.", "happy"))
+    h.services.engine.respond.assert_awaited_once()
+    character, turns = h.services.engine.respond.await_args.args
+    assert character == "한국어로 대답."
+    assert len(turns) == 20
+    assert turns[-1].text == TRIGGER
+    assert len({t.speaker for t in turns}) == 2
+    assert {t.speaker for t in turns}.isdisjoint({"1", "2"})
+    assert turns[-1].speaker != h.manager.sessions[2].history[-1][1].speaker
+    assert all(datetime.fromisoformat(t.timestamp).utcoffset() == timedelta(0) for t in turns)
+
+
+async def test_idle_expiry_and_stale_queued_recordings(voice_bot, monkeypatch):
+    h = voice_bot
+    monkeypatch.setattr(voice, "HISTORY_SECONDS", 0.04)
+    handle = await h.start()
+    h.services.stt.transcribe.return_value = "기록"
+    await handle.receive(1, PCM)
+    history = h.manager.sessions[1].history
+    await until(lambda: bool(history))
+    await until(lambda: not history)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_transcribe(pcm):
+        started.set()
+        await release.wait()
+        return TRIGGER
+
+    h.services.stt.transcribe.side_effect = slow_transcribe
+    await handle.receive(1, PCM)
+    await started.wait()
+    await handle.receive(2, PCM)
+    await asyncio.sleep(0.06)
+    release.set()
+    await until(lambda: h.manager.sessions[1].queue.empty())
+    assert h.services.stt.transcribe.await_count == 2
+    assert not history
+    h.reserve.assert_not_awaited()
+    h.services.engine.respond.assert_not_awaited()
+
+
+async def test_bad_pcm_overload_and_closed_session(voice_bot):
+    h = voice_bot
+    h.services.stt.transcribe.return_value = "짧게"
+    handle = await h.start()
+    for data in (b"", b"\x00", bytes(voice.MAX_PCM_BYTES + 2), "audio"):
+        await handle.receive(1, data)
+    for uid in (0, -1, None, True, 2**64):
+        await handle.receive(uid, PCM)
+    for uid in range(1, 101):
+        await handle.receive(uid, PCM)
+    await until(lambda: h.services.stt.transcribe.await_count == voice.QUEUE_SIZE)
+    await h.manager.stop(1)
+    replacement = await h.start()
+    await handle.receive(1, PCM)
+    await replacement.receive(1, PCM)
+    await until(lambda: h.services.stt.transcribe.await_count == voice.QUEUE_SIZE + 1)
+    handle.close.assert_awaited_once()
+    assert len(h.manager.sessions[1].history) == 1
+
+
+async def test_quota_denial_and_service_backoff(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    h.reserve.return_value = False
+    await handle.receive(1, PCM)
+    await until(lambda: h.reserve.await_count == 1)
+    h.services.engine.respond.assert_not_awaited()
+    h.services.stt.transcribe.side_effect = RuntimeError("STT offline")
+    await handle.receive(1, PCM)
+    await until(lambda: h.manager.sessions[1].stt_backoff_until > 0)
+    await handle.receive(1, PCM)
+    assert h.services.stt.transcribe.await_count == 2
+    assert h.manager.sessions[1].queue.empty()
+
+
+@pytest.mark.parametrize("boundary", ["stt", "reserve", "gpt", "tts"])
+@pytest.mark.parametrize("change", ["revoke", "disable", "move"])
+async def test_permission_checked_after_each_await(voice_bot, boundary, change):
+    h = voice_bot
+    handle = await h.start()
+    steps = {
+        "stt": h.services.stt.transcribe,
+        "reserve": h.reserve,
+        "gpt": h.services.engine.respond,
+        "tts": h.services.tts.synthesize,
+        "play": handle.play_wav,
+    }
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args):
+        entered.set()
+        await release.wait()
+        return steps[boundary].return_value
+
+    steps[boundary].side_effect = delayed
+    await handle.receive(1, PCM)
+    await entered.wait()
+    if change == "revoke":
+        h.allowed.clear()
+    elif change == "disable":
+        h.can_process.return_value = False
+    else:
+        handle.channel = channel(2)
+    release.set()
+    await until(lambda: h.manager.active_channel(1) is None)
+    for name in list(steps)[list(steps).index(boundary) + 1 :]:
+        steps[name].assert_not_awaited()
+    handle.close.assert_awaited_once()
+
+
+async def test_preflight_capacity_revoke_connect_and_reconnect(voice_bot):
+    h = voice_bot
+    entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def late_connector(target, receive):
+        entered.set()
+        try:
+            await asyncio.Future()
+        except asyncio.CancelledError:
+            # 연결을 취소한 뒤에도 새 연결 핸들을 반환하는 경우를 재현한다.
+            cancelled.set()
+            await release.wait()
+        return await h.connect(target, receive)
+
+    h.manager.connect_voice = late_connector
+    pending = asyncio.create_task(h.start())
+    await entered.wait()
+    with pytest.raises(voice.SessionError):
+        await h.start()
+    h.allowed.remove(1)
+    stop = asyncio.create_task(h.manager.stop(1))
+    await cancelled.wait()
+    with pytest.raises(voice.SessionError):
+        await h.start()
+    h.allowed.add(1)
+    with pytest.raises(voice.SessionError):
+        await h.start()
+    release.set()
+    await stop
+    with pytest.raises(voice.SessionError):
+        await pending
+    late_handle = h.handles[0]
+    late_handle.close.assert_awaited_once()
+    h.manager.connect_voice = h.connect
+    await h.start()
+    await h.start(channel(2))
+    with pytest.raises(voice.SessionError):
+        await h.start(channel(3))
+    await late_handle.receive(1, PCM)
+    assert h.manager.sessions[1].queue.empty()
+    h.services.stt.transcribe.assert_not_awaited()
+
+
+async def test_default_deny_and_disconnect_retry(voice_bot):
+    h = voice_bot
+    h.allowed.clear()
+    with pytest.raises(voice.SessionError):
+        await h.start()
+    assert not h.handles
+    h.allowed.add(1)
+    handle = await h.start()
+    handle.close.side_effect = [RuntimeError("disconnect failed"), None]
+    with pytest.raises(voice.SessionError):
+        await h.manager.stop(1)
+    with pytest.raises(voice.SessionError):
+        await h.start()
+    await handle.receive(1, PCM)
+    h.services.stt.transcribe.assert_not_awaited()
+    assert await h.manager.stop(1)
+    assert h.manager.active_channel(1) is None
+    assert not await h.manager.stop(1)
+
+
+async def test_playback_echo_and_cancellation(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    playing, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def play(wav):
+        playing.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    handle.play_wav.side_effect = play
+    await handle.receive(1, PCM)
+    await playing.wait()
+    await handle.receive(2, PCM)
+    await h.manager.stop(1)
+    assert cancelled.is_set()
+    assert h.services.stt.transcribe.await_count == 1
+    handle.close.assert_awaited_once()
+
+
+async def test_duplicate_captured_during_slow_answer(voice_bot, monkeypatch):
+    h = voice_bot
+    monkeypatch.setattr(voice, "CALL_COOLDOWN", 0)
+    handle = await h.start()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_answer(*args):
+        entered.set()
+        await release.wait()
+        return Reply("들었어.", "happy")
+
+    h.services.engine.respond.side_effect = slow_answer
+    await handle.receive(1, PCM)
+    await entered.wait()
+    await handle.receive(2, PCM)
+    release.set()
+    await asyncio.wait_for(h.manager.sessions[1].queue.join(), timeout=3)
+    assert h.services.stt.transcribe.await_count == 2
+    h.services.engine.respond.assert_awaited_once()
+    handle.play_wav.assert_awaited_once()
+
+
+async def test_pcm_released_during_a_long_response(voice_bot, monkeypatch):
+    h = voice_bot
+    monkeypatch.setattr(voice, "HISTORY_SECONDS", 0.1)
+    recordings = []
+    utterance = voice._Utterance
+
+    def capture(*args):
+        recording = utterance(*args)
+        recordings.append(recording)
+        return recording
+
+    monkeypatch.setattr(voice, "_Utterance", capture)
+    handle = await h.start()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_answer(*args):
+        entered.set()
+        await release.wait()
+        return Reply("좋아.", "happy")
+
+    h.services.engine.respond.side_effect = slow_answer
+    await handle.receive(1, PCM)
+    await entered.wait()
+    assert not recordings[0].pcm
+    await handle.receive(2, PCM)
+    assert recordings[1].pcm == PCM
+    await until(lambda: not recordings[1].pcm)
+    release.set()
+    await asyncio.wait_for(h.manager.sessions[1].queue.join(), timeout=3)
+    assert h.services.stt.transcribe.await_count == 1
