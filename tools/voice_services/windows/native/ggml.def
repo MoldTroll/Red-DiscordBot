@@ -1,0 +1,5 @@
+LIBRARY ggml.dll
+EXPORTS
+    ggml_backend_load_all_from_path
+    ggml_backend_dev_by_type
+    ggml_backend_dev_by_name

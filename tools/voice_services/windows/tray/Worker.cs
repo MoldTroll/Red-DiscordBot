@@ -133,23 +133,45 @@ namespace RedVoiceTray
 
         private static void ApplyProfile(string dir, IDictionary<string, string> environment)
         {
-#if STT
-            const string variable = "STT_DEVICE";
-#else
+#if !STT
             const string variable = "TTS_BACKEND";
-#endif
             if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(variable))) return;
+#endif
             string path = Path.Combine(dir, "voice-profile.txt");
             if (!File.Exists(path)) return;
             string profile = File.ReadAllText(path).Trim().ToLowerInvariant();
 #if STT
+            if (profile == "whispercppcpu" || profile == "sparkcuda")
+            {
+                bool spark = profile == "sparkcuda";
+                RequireProfileValue(environment, "STT_BACKEND", "whisper.cpp");
+                RequireProfileValue(environment, "STT_DEVICE", spark ? "cuda" : "cpu");
+                string bridge = Path.Combine(dir, spark ? "RedVoiceWhisper-arm64.dll" : "RedVoiceWhisper.dll");
+                if (!File.Exists(bridge)) throw new SetupError("Install the matching whisper.cpp profile");
+                environment["STT_WHISPER_CPP_BRIDGE"] = bridge;
+                environment["PYTHONDONTWRITEBYTECODE"] = "1";
+                return;
+            }
             if (profile != "cpu" && profile != "cuda") throw new SetupError("Invalid STT voice-profile.txt");
+            environment["STT_BACKEND"] = "faster-whisper";
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("STT_DEVICE")))
+                environment["STT_DEVICE"] = profile;
 #else
             if (profile == "local") profile = "qwen";
             else if (profile != "clova") throw new SetupError("Invalid TTS voice-profile.txt");
-#endif
             environment[variable] = profile;
+#endif
         }
+
+#if STT
+        private static void RequireProfileValue(IDictionary<string, string> environment, string name, string value)
+        {
+            string inherited;
+            if (environment.TryGetValue(name, out inherited) && !string.IsNullOrEmpty(inherited) && inherited != value)
+                throw new SetupError(name + " conflicts with the installed STT profile");
+            environment[name] = value;
+        }
+#endif
 
         internal string HealthError()
         {
