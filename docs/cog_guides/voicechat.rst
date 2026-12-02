@@ -20,7 +20,9 @@ VoiceChat은 관리자가 수신을 시작한 음성 채널에서 대화를 듣�
    ``voicechat.json``\ 에는 호출 이름, 별칭, 두 워커의 주소, 모델, 인증 파일 세 개의 경로를 지정합니다.
    Red JSON 드라이버가 관리하는 ``settings.json``\ 은 별도의 파일입니다.
 #. 인증 파일을 준비하고 Red 실행 계정이 읽을 수 있게 설정합니다. 각 파일에 값 하나를 넣습니다. 경로를 바꿀 때도 먼저 새 인증 파일을 준비합니다.
-   ``stt_token_file``\ 과 ``tts_token_file``\ 에는 각 워커가 ``VOICE_SERVICE_TOKEN_FILE``\ 로 읽는 토큰과 같은 값을 담은 파일을 지정합니다.
+   각 워커 호스트에서 ``VOICE_SERVICE_TOKEN_FILE``\ 에 해당 워커의 토큰 파일 경로를 설정합니다.
+   Red 호스트에서는 ``stt_token_file``\ 과 ``tts_token_file``\ 에 각 워커와 같은 토큰 값을 담은 로컬 파일 경로를 지정합니다.
+   예전 설정에서 옮길 때는 각 워커 환경의 원문 변수 ``VOICE_SERVICE_TOKEN``\ 을 제거한 뒤 시작합니다.
    워커 토큰은 BOM과 공백 없는 ASCII 한 줄이며 마지막 LF 또는 CRLF 한 개를 허용합니다.
    토큰 길이는 STT 8,183바이트, TTS 4,096바이트까지입니다.
    ``openai_key_file``\ 에는 Responses API를 사용할 프로젝트 키 파일을 지정합니다.
