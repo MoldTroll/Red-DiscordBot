@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 
 class Health(BaseHTTPRequestHandler):
@@ -48,7 +49,8 @@ def main():
         try:
             pending = Path("pids.tmp")
             pending.write_text(json.dumps([os.getpid(), child.pid]), encoding="ascii")
-            pending.replace("pids.json")
+            # 읽기 핸들이 열린 이전 파일을 교체하지 않도록 실행마다 별도 기록을 게시한다.
+            pending.replace(f"pids-{time.monotonic_ns():020d}.json")
             server.serve_forever()
         finally:
             child.terminate()

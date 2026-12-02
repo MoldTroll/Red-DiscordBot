@@ -98,7 +98,7 @@ $tray = "$env:LOCALAPPDATA\RedVoice\STT\RedVoiceSTT.exe"
 
 ## 모델 없는 실행 확인
 
-저장소 루트에서 두 EXE를 빌드한 뒤 아래 명령을 실행합니다. 테스트는 임시 설치 디렉터리와 loopback 포트에서 표준 라이브러리 기반 HTTP 대역을 구동합니다.
+같은 역할의 트레이가 이미 실행 중이면 중복 실행 검사에서 종료 코드 2가 반환됩니다. 두 트레이를 사용하지 않는 Windows 사용자 세션에서, 저장소 루트의 빌드 명령을 실행한 뒤 아래 검사를 진행합니다. 테스트는 임시 설치 디렉터리와 loopback 포트에서 HTTP 대역을 구동합니다.
 
 ```powershell
 python tools/voice_services/windows/tests/smoke_tray.py --build-dir dist/voice-windows

@@ -147,16 +147,19 @@ class Tray:
             timeout=10,
         ).returncode
 
+    def latest_pid_record(self):
+        return max(self.directory.glob("pids-*.json"), default=None)
+
     def generation(self, old=None):
         def ready():
             if self.owner.poll() is not None:
                 raise RuntimeError(
                     f"{self.exe.name} exited ({self.owner.returncode}); check for an existing tray"
                 )
-            try:
-                pids = json.loads((self.directory / "pids.json").read_text(encoding="ascii"))
-            except (FileNotFoundError, PermissionError):
+            record = self.latest_pid_record()
+            if record is None:
                 return None
+            pids = json.loads(record.read_text(encoding="ascii"))
             return (
                 pids if pids != old and (self.directory / f"healthy-{pids[0]}").exists() else None
             )
@@ -206,8 +209,10 @@ def exercise(tray, other):
     expect(tray.command("--start"), 0, f"{label} start")
     pids = tray.generation(pids)
     with watch_processes(pids) as exited:
-        expect(tray.command("--restart"), 0, f"{label} restart")
-        pids = tray.generation(pids)
+        # 기존 PID 기록을 열어 둔 상태에서도 새 워커는 PID와 인증 성공 상태를 게시해야 한다.
+        with tray.latest_pid_record().open("rb"):
+            expect(tray.command("--restart"), 0, f"{label} restart")
+            pids = tray.generation(pids)
         until(exited, f"{label} previous worker and child to stop")
 
     expect(tray.command("--stop"), 0, f"{label} stop before immediate start")
