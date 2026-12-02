@@ -110,7 +110,7 @@ int speech_segments(Session &session, const std::vector<float> &audio) {
 }
 }
 
-extern "C" __declspec(dllexport) void *stt_open(
+extern "C" __declspec(dllexport) void *stt_open_v2(
         const wchar_t *path, const wchar_t *vad_path, int cuda, int threads) noexcept {
     try {
         if (!path || !vad_path || (cuda != 0 && cuda != 1) || threads < 1 || !load_backends(cuda != 0)) return nullptr;

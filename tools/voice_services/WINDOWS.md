@@ -66,6 +66,8 @@ sox --version
 
 확장 STT ZIP을 풉니다. [STT 모델과 공식 ZIP 해시 표](README-stt.md)에서 해당 파일 두 개를 받고 해시를 대조합니다. 런타임 ZIP을 비어 있는 별도 폴더에 풀고 모델과 토큰 파일을 준비합니다. 아래 예제의 `python`은 ARM64 CPython입니다. x64 또는 ARM64 CPU 검증에는 같은 절차에서 CPU용 런타임과 `-Profile WhisperCppCPU`를 사용합니다.
 
+`-WorkerSource`로 워커 파일을 별도로 공급할 때도 어댑터와 같은 리비전을 사용합니다. VAD를 포함한 어댑터는 `stt_open_v2`로 모델을 엽니다. 초기화 함수가 다른 조합은 시작 시 오류로 종료되므로, 업그레이드할 때 확장 ZIP 전체를 새 디렉터리에 설치하세요.
+
 ```powershell
 python -c "import sysconfig; print(sysconfig.get_platform())"
 $destination = Join-Path $env:LOCALAPPDATA 'RedVoice/STT-Spark'

@@ -362,8 +362,8 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
                 clear=True,
             )
         )
-        self.dll = Mock()
-        self.dll.stt_open.return_value = 123
+        self.dll = Mock(spec_set=["stt_open_v2", "stt_transcribe", "stt_close"])
+        self.dll.stt_open_v2.return_value = 123
         self.windows = SimpleNamespace(name="nt", environ=os.environ, add_dll_directory=Mock())
         self.enterContext(patch("whisper_cpp_backend.os", self.windows))
         self.load_dll = self.enterContext(patch("whisper_cpp_backend.ctypes.CDLL"))
@@ -384,6 +384,14 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, key):
                     Config.from_env()
         self.load_dll.assert_not_called()
+
+    def test_rejects_old_bridge_before_calling_its_incompatible_initializer(self):
+        old_dll = Mock(spec_set=["stt_open", "stt_transcribe", "stt_close"])
+        self.load_dll.side_effect = [Mock(), old_dll]
+        with self.assertRaisesRegex(RuntimeError, "Cannot load the pinned whisper.cpp bridge"):
+            load_transcriber(Config.from_env())
+        self.assertEqual(old_dll.mock_calls, [])
+        self.windows.add_dll_directory.return_value.close.assert_called_once_with()
 
     async def test_two_slots_release_disconnected_waiters_and_drain_active_inference(self):
         os.environ["STT_MAX_CONCURRENCY"] = "2"
@@ -487,7 +495,7 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(closing, 5)
         self.assertEqual(self.dll.stt_transcribe.call_count, 3)
         transcribe.close()
-        self.dll.stt_open.assert_called_once_with(str(self.model), str(self.vad), 0, 2)
+        self.dll.stt_open_v2.assert_called_once_with(str(self.model), str(self.vad), 0, 2)
         self.dll.stt_close.assert_called_once_with(123)
 
     def test_reuses_probed_model_and_copies_pcm_and_utf8_in_memory(self):
@@ -501,7 +509,7 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
                 (str(self.bridge), DLL_SEARCH_FLAGS),
             ],
         )
-        self.dll.stt_open.assert_called_once_with(str(self.model), str(self.vad), 0, 2)
+        self.dll.stt_open_v2.assert_called_once_with(str(self.model), str(self.vad), 0, 2)
         self.dll.stt_transcribe.side_effect = [" 안녕하세요 ".encode(), b"", None]
         pcm = b"\x00\x80\xff\x7f"
         self.assertEqual(transcribe(pcm), "안녕하세요")
@@ -519,10 +527,10 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
 
     def test_cuda_probe_failure_aborts_without_retrying_on_cpu(self):
         os.environ.update(STT_DEVICE="cuda", CUBLASLT_LOG_FILE="unused", GGML_SCHED_DEBUG="1")
-        self.dll.stt_open.return_value = None
+        self.dll.stt_open_v2.return_value = None
         with self.assertRaisesRegex(RuntimeError, "cuda warm-up failed"):
             load_transcriber(Config.from_env())
-        self.dll.stt_open.assert_called_once_with(str(self.model), str(self.vad), 1, 2)
+        self.dll.stt_open_v2.assert_called_once_with(str(self.model), str(self.vad), 1, 2)
         self.assertEqual(os.environ["CUDA_CACHE_DISABLE"], "1")
         self.assertNotIn("CUBLASLT_LOG_FILE", os.environ)
         self.assertNotIn("GGML_SCHED_DEBUG", os.environ)
