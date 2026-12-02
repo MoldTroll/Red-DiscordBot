@@ -31,10 +31,21 @@ $nativeStt = $WorkerProfile -in @('WhisperCppCPU', 'SparkCUDA')
 $manifest = "requirements-${slug}.txt"
 $files = @("service_${slug}.py")
 if ($nativeStt) {
+    # Python 자동화가 PowerShell 7의 PSModulePath를 상속한 Windows PowerShell 5.1에서도 검증한다.
+    Import-Module -Name (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility') -ErrorAction Stop
     $manifest = 'requirements-stt-whispercpp.txt'
     $files += 'whisper_cpp_backend.py'
-    if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'whisper-LICENSE.txt') -PathType Leaf)) {
-        throw 'Use the STT ZIP built with -WithWhisperCpp for this profile.'
+    $vadName = 'ggml-silero-v6.2.0.bin'
+    $nativeAssets = @('whisper-LICENSE.txt', 'silero-LICENSE.txt', 'silero-vad.psd1')
+    foreach ($asset in @($vadName) + $nativeAssets) {
+        if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot $asset) -PathType Leaf)) {
+            throw 'Use the STT ZIP built with -WithWhisperCpp for this profile.'
+        }
+    }
+    $vad = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'silero-vad.psd1')
+    $vadSource = Join-Path $PSScriptRoot $vadName
+    if ((Get-FileHash -LiteralPath $vadSource -Algorithm SHA256).Hash -ne $vad.SHA256) {
+        throw 'Packaged Silero VAD model failed SHA-256 verification.'
     }
 } elseif ($WorkerProfile -eq 'Local') {
     $files += $manifest
@@ -132,7 +143,20 @@ try {
     if ($nativeStt) {
         $installedName = if ($WorkerProfile -eq 'SparkCUDA') { 'RedVoiceWhisper-arm64.dll' } else { 'RedVoiceWhisper.dll' }
         Copy-Item -LiteralPath $adapter -Destination (Join-Path $dest $installedName) -Force
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'whisper-LICENSE.txt') -Destination $dest -Force
+        foreach ($asset in $nativeAssets) {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $asset) -Destination $dest -Force
+        }
+        $vadDest = Join-Path $dest $vadName
+        $pendingVad = "$vadDest.installing"
+        try {
+            Copy-Item -LiteralPath $vadSource -Destination $pendingVad -Force
+            if ((Get-FileHash -LiteralPath $pendingVad -Algorithm SHA256).Hash -ne $vad.SHA256) {
+                throw 'Installed Silero VAD model failed SHA-256 verification.'
+            }
+            Move-Item -LiteralPath $pendingVad -Destination $vadDest -Force
+        } finally {
+            [IO.File]::Delete($pendingVad)
+        }
     }
     $runbook = "README-${slug}.md"
     if (Test-Path -LiteralPath (Join-Path $source $runbook) -PathType Leaf) {

@@ -42,7 +42,12 @@ class WhisperCppTranscriber:
             # 어댑터가 참조할 공식 DLL을 지정한 디렉터리에서 먼저 로드한다.
             self._whisper = ctypes.CDLL(str(runtime / "whisper.dll"), winmode=DLL_SEARCH_FLAGS)
             self._dll = ctypes.CDLL(str(bridge), winmode=DLL_SEARCH_FLAGS)
-            self._dll.stt_open.argtypes = (ctypes.c_wchar_p, ctypes.c_int, ctypes.c_int)
+            self._dll.stt_open.argtypes = (
+                ctypes.c_wchar_p,
+                ctypes.c_wchar_p,
+                ctypes.c_int,
+                ctypes.c_int,
+            )
             self._dll.stt_open.restype = ctypes.c_void_p
             self._dll.stt_transcribe.argtypes = (
                 ctypes.c_void_p,
@@ -52,7 +57,10 @@ class WhisperCppTranscriber:
             self._dll.stt_transcribe.restype = ctypes.c_char_p
             self._dll.stt_close.argtypes = (ctypes.c_void_p,)
             self._dll.stt_close.restype = None
-            self._handle = self._dll.stt_open(str(model), int(device == "cuda"), cpu_threads)
+            vad_model = bridge.with_name("ggml-silero-v6.2.0.bin")
+            self._handle = self._dll.stt_open(
+                str(model), str(vad_model), int(device == "cuda"), cpu_threads
+            )
         except (OSError, AttributeError):
             self._dll_directory.close()
             raise RuntimeError(

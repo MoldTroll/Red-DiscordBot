@@ -31,6 +31,10 @@ py -3.11 -m venv .venv-stt
 
 Windows ARM64에서는 ARM64 CPython 3.11과 `requirements-stt-whispercpp.txt`를 사용합니다. 이 프로필의 Python 패키지는 HTTP 처리에 쓰이며 모델은 같은 프로세스의 네이티브 DLL에서 실행합니다. 워커가 시작할 때 모델을 한 번 열고, 메모리에서 한국어 PCM을 처리합니다. 설치기와 트레이를 사용할 때는 [Windows 설치 절차](WINDOWS.md)를 따릅니다.
 
+확장 STT ZIP에는 CPU에서 발화 구간을 감지하는 Silero VAD 모델도 들어 있습니다. 워커는 이를 시작할 때 한 번 열고, 발화가 없는 구간은 `{"text":""}`로 반환합니다. 독립 CLI도 어댑터와 같은 폴더의 `ggml-silero-v6.2.0.bin`을 사용합니다. 어댑터를 직접 빌드한 경우 아래 고정 파일을 같은 위치에 두고 SHA-256 `2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987`을 확인합니다. [whisper.cpp용 공식 Silero v6.2.0 GGML](https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v6.2.0.bin) · [b5454의 지원 모델](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/models/download-vad-model.sh#L33)
+
+공식 b5454 Windows ARM64 CPU·CUDA ZIP은 **ARMv8.7-A 명령어를 지원하는 CPU**가 필요합니다. 두 배포본 모두 호스트 코드를 `-march=armv8.7-a`로 빌드합니다. [b5454 CPU 설정](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm.cmake#L12) · [같은 설정을 사용하는 CUDA 도구 모음](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm-cuda.cmake#L1)
+
 아래 파일에서 **대상에 맞는 ZIP 하나와 다국어 모델 하나**를 받습니다. 어댑터의 C API 기준은 whisper.cpp `b5454`의 커밋 `d1be6fde11ac6e0407606b4e42fe72d34add8037`입니다. `b5907`은 ARM64 CUDA 13.5 배포이므로 교체할 때 어댑터 ABI와 드라이버를 다시 검증해야 합니다. [b5454 공식 자산 및 해시](https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/b5454) · [b5907 공식 릴리스](https://github.com/ggml-org/whisper.cpp/releases/tag/b5907)
 
 | 대상 | 공식 다운로드 | SHA-256 |
@@ -62,6 +66,7 @@ python -m venv .venv-stt
 .\.venv-stt\Scripts\python.exe -m pip install --only-binary=:all: -r tools/voice_services/requirements-stt-whispercpp.txt
 .\.venv-stt\Scripts\python.exe -m pip check
 $env:VOICE_SERVICE_TOKEN_FILE = (Resolve-Path ../example-secrets/stt-token).Path
+$env:VOICE_SERVICE_TOKEN = $null
 $env:STT_BACKEND = 'whisper.cpp'
 $env:STT_DEVICE = 'cuda'
 $env:STT_MODEL = (Resolve-Path ../example-models/ggml-tiny.bin).Path
@@ -76,8 +81,8 @@ $env:STT_WHISPER_CPP_BRIDGE = (Resolve-Path ../RedVoiceSTT/RedVoiceWhisper-arm64
 
 | 환경 변수 | 기본값 | 용도 |
 | --- | --- | --- |
-| `VOICE_SERVICE_TOKEN_FILE` | 배포 시 지정 | 공백 없는 출력 가능한 ASCII 토큰 한 줄. BOM 없이 최대 8183바이트이며 끝의 LF 또는 CRLF 한 번을 허용합니다. |
-| `VOICE_SERVICE_TOKEN` | 기존 배포 호환 | 이전에 직접 주입하던 토큰을 단독 설정한 경우에만 사용합니다. 두 변수가 모두 있으면 빈 값이라도 시작에 실패합니다. |
+| `VOICE_SERVICE_TOKEN_FILE` | whisper.cpp·트레이 필수 | 공백 없는 출력 가능한 ASCII 토큰 한 줄. BOM 없이 최대 8183바이트이며 끝의 LF 또는 CRLF 한 번을 허용합니다. |
+| `VOICE_SERVICE_TOKEN` | 기존 faster-whisper 독립 실행 호환 | 이전에 직접 주입하던 토큰을 단독 설정한 경우에만 사용합니다. whisper.cpp는 파일 경로를 요구합니다. 두 변수가 모두 있으면 빈 값이라도 시작에 실패합니다. |
 | `VOICE_HOST` | `127.0.0.1` | 워커가 수신할 주소 |
 | `VOICE_PORT` | `8765` | STT 전용 TCP 포트 |
 | `STT_BACKEND` | `faster-whisper` | `faster-whisper` 또는 Windows용 `whisper.cpp` |
@@ -108,7 +113,7 @@ $env:STT_MODEL = '../example-models/multilingual-whisper'
 
 워커는 시작할 때 파일을 읽고 설정 원본에 쓰지 않습니다. 토큰을 교체할 때는 읽기 권한을 유지한 새 파일을 준비해 같은 파일시스템에서 원자적으로 교체하고 워커와 호출자를 함께 갱신·재시작하세요. 배포 설정의 동시 편집은 관리 도구에서 최신 버전을 다시 읽고 자신이 담당한 키만 바꿉니다. 버전 충돌이 발생하면 다른 사람의 변경을 보존한 뒤 다시 적용합니다.
 
-워커는 모델과 디코더의 시작 점검이 끝난 뒤 포트를 엽니다. faster-whisper는 VAD를 점검하고 whisper.cpp는 한국어 지원 여부와 요청한 장치에서의 추론을 점검합니다. 원격 연결에는 사설 VPN 또는 loopback 워커 앞단의 HTTPS 리버스 프록시를 사용합니다. 방화벽은 호출자의 접근만 허용하고 프록시에서도 인증 헤더와 요청·응답 본문 기록을 끕니다.
+워커는 VAD와 다국어 모델을 열고 디코더의 시작 점검이 끝난 뒤 포트를 엽니다. whisper.cpp CUDA 프로필은 요청한 장치에서 모델 가중치 할당과 백엔드 선택을 확인하고 워밍업합니다. 원격 연결에는 사설 VPN 또는 loopback 워커 앞단의 HTTPS 리버스 프록시를 사용합니다. 방화벽은 호출자의 접근만 허용하고 프록시에서도 인증 헤더와 요청·응답 본문 기록을 끕니다.
 
 ## 동시 전사와 GPU
 
@@ -158,3 +163,9 @@ finally:
 ```
 
 모델 없는 단독 테스트는 저장소 루트에서 `.venv-stt/bin/python -m unittest discover -s tools/voice_services -p test_service_stt.py`로 실행합니다. Windows에서는 `.\.venv-stt\Scripts\python.exe`를 사용합니다. [구현과 검증 기록](../../docs/voicechat/stt/IMPLEMENTATION.md) · [남은 운영 검증](../../docs/voicechat/stt/TODO.md)
+
+실제 워커의 VAD 회귀 검사는 저장소 루트에서 아래 명령으로 실행합니다. 실행 중인 워커와 같은 토큰 파일 경로를 설정하고, 예상 단어가 있는 16 kHz 모노 PCM16 한국어 WAV를 준비합니다. 검사는 메모리에서 생성한 4초 비발화 신호 다섯 개의 빈 응답과 음량을 낮춘 한국어 발화의 인식을 확인합니다.
+
+```powershell
+python tools/voice_services/windows/tests/check_stt_vad.py --speech-wav sample-ko.wav --expected-word 오늘
+```

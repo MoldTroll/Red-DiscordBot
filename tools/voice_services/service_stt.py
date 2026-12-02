@@ -22,10 +22,12 @@ PCM_SUBTYPE = bytes.fromhex("01000000 0000 1000 8000 00aa00389b71")
 MAX_TOKEN_BYTES = 8190 - len("Bearer ")  # aiohttp 기본 헤더 값 길이에서 인증 접두사를 뺀다.
 
 
-def read_service_token() -> str:
+def read_service_token(*, require_file: bool = False) -> str:
     """시작 시 파일 참조 또는 기존 환경 설정에서 인증 토큰 하나를 읽는다."""
     path_value = os.environ.get("VOICE_SERVICE_TOKEN_FILE")
     token = os.environ.get("VOICE_SERVICE_TOKEN")
+    if require_file and path_value is None:
+        raise ValueError("Set VOICE_SERVICE_TOKEN_FILE for the whisper.cpp backend")
     if path_value is not None:
         if token is not None:
             raise ValueError(
@@ -76,7 +78,10 @@ class Config:
                 raise ValueError(f"{name} must be a positive integer")
             return int(value)
 
-        token = read_service_token()
+        backend = os.environ.get("STT_BACKEND", "faster-whisper")
+        if backend not in ("faster-whisper", "whisper.cpp"):
+            raise ValueError("STT_BACKEND must be faster-whisper or whisper.cpp")
+        token = read_service_token(require_file=backend == "whisper.cpp")
         host = os.environ.get("VOICE_HOST", "127.0.0.1")
         if not host.strip():
             raise ValueError("VOICE_HOST must contain a bind address")
@@ -86,9 +91,6 @@ class Config:
         device = os.environ.get("STT_DEVICE", "cpu")
         if device not in ("cpu", "cuda"):
             raise ValueError("STT_DEVICE must be cpu or cuda")
-        backend = os.environ.get("STT_BACKEND", "faster-whisper")
-        if backend not in ("faster-whisper", "whisper.cpp"):
-            raise ValueError("STT_BACKEND must be faster-whisper or whisper.cpp")
         path = os.environ.get("STT_MODEL")
         if not path:
             raise ValueError("Set STT_MODEL to a local model")
@@ -240,6 +242,7 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
     slots = asyncio.BoundedSemaphore(config.max_concurrency)
     # HTTP 슬롯 수만큼 업로드와 대기를 허용하고 whisper.cpp 컨텍스트는 한 번에 하나만 실행한다.
     executor = ThreadPoolExecutor(max_workers=1) if config.backend == "whisper.cpp" else None
+    model_turn = asyncio.Lock() if executor is not None else None
 
     @web.middleware
     async def authenticate(request, handler):
@@ -277,6 +280,13 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
 
         await slots.acquire()
         future = None
+        owns_model_turn = False
+
+        def release_resources(_=None):
+            if owns_model_turn:
+                model_turn.release()
+            slots.release()
+
         try:
             try:
                 wav = await asyncio.wait_for(request.read(), timeout=30)
@@ -285,31 +295,38 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
             pcm = extract_pcm(wav, max_bytes)
             if pcm.count(0) == len(pcm):
                 return web.json_response({"text": ""})
+            if model_turn is not None:
+                # 연결이 끊기면 이 대기는 취소된다. 실행 중인 작업만 끝까지 보호한다.
+                await model_turn.acquire()
+                owns_model_turn = True
             future = asyncio.get_running_loop().run_in_executor(executor, run_inference, pcm)
-            # 연결이 끊겨도 네이티브 추론은 계속된다. 추론이 끝나야 슬롯을 반환한다.
-            future.add_done_callback(lambda _: slots.release())
+            future.add_done_callback(release_resources)
             result = await asyncio.shield(future)
             if result is None:
                 raise web.HTTPInternalServerError(text="STT inference failed")
             return web.json_response({"text": result})
         finally:
             if future is None:
-                slots.release()
+                release_resources()
 
     # HTTP 파싱 오류에 원문이 포함될 수 있다. 외부 AppRunner에서도 접근·프로토콜 로그를 끈다.
     protocol_logger = logging.getLogger("voice_stt.protocol")
     protocol_logger.disabled = True
+    handler_args = {"access_log": None, "logger": protocol_logger, "auto_decompress": False}
+    if model_turn is not None:
+        # run_app과 외부 AppRunner가 모두 연결 종료를 대기 중인 핸들러에 전달한다.
+        handler_args["handler_cancellation"] = True
     app = web.Application(
         middlewares=[authenticate],
         client_max_size=body_limit,
-        handler_args={"access_log": None, "logger": protocol_logger, "auto_decompress": False},
+        handler_args=handler_args,
     )
     app.router.add_get("/health", health)
     app.router.add_post("/transcribe", transcribe_request)
     if executor is not None:
 
         async def drain_inferences(app):
-            # 연결이 취소된 요청도 대기열에 남을 수 있어 모델을 닫기 전에 모두 마친다.
+            # 클라이언트가 먼저 떠났어도 이미 실행 중인 추론은 모델을 닫기 전에 마친다.
             await asyncio.to_thread(executor.shutdown)
 
         app.on_cleanup.append(drain_inferences)

@@ -152,9 +152,10 @@ namespace RedVoiceTray
                 environment["PYTHONDONTWRITEBYTECODE"] = "1";
                 return;
             }
-            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("STT_DEVICE"))) return;
             if (profile != "cpu" && profile != "cuda") throw new SetupError("Invalid STT voice-profile.txt");
-            environment["STT_DEVICE"] = profile;
+            environment["STT_BACKEND"] = "faster-whisper";
+            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("STT_DEVICE")))
+                environment["STT_DEVICE"] = profile;
 #else
             if (profile == "local") profile = "qwen";
             else if (profile != "clova") throw new SetupError("Invalid TTS voice-profile.txt");

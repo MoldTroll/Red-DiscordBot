@@ -72,9 +72,13 @@ class Tray:
             (source / "requirements-stt.txt").write_text("red-voice-unused-test-package==1")
         powershell = shutil.which("powershell") or shutil.which("pwsh")
         setting = "STT_DEVICE" if role == "STT" else "TTS_BACKEND"
-        expected = {"CUDA": "cuda", "Local": "qwen", "WhisperCppCPU": "cpu", "SparkCUDA": "cuda"}[
-            profile
-        ]
+        expected = {
+            "CPU": "cpu",
+            "CUDA": "cuda",
+            "Local": "qwen",
+            "WhisperCppCPU": "cpu",
+            "SparkCUDA": "cuda",
+        }[profile]
         install_env = os.environ.copy()
         python_option = ["-Python", sys.executable]
         if profile == "CUDA":
@@ -130,6 +134,14 @@ class Tray:
             SMOKE_SETTING=setting,
             SMOKE_EXPECTED=expected,
         )
+        if role == "STT":
+            self.env["SMOKE_STT_BACKEND"] = "whisper.cpp" if native else "faster-whisper"
+        if profile in ("CPU", "CUDA"):
+            # 네이티브 CLI에서 사용한 백엔드가 남아도 기존 설치의 엔진으로 기동한다.
+            self.env["STT_BACKEND"] = "whisper.cpp"
+        if profile == "CPU":
+            # 기존 프로필에서는 셸에서 장치를 바꿀 수 있다.
+            self.env.update(STT_DEVICE="cuda", SMOKE_EXPECTED="cuda")
         if native:
             self.env["STT_WHISPER_CPP_BRIDGE"] = "ignored-by-installed-profile.dll"
             self.env["SMOKE_BRIDGE"] = str(
@@ -288,6 +300,29 @@ def check_rejected_credentials(tray):
         check_rejected_setup(tray, env, b"Clear VOICE_SERVICE_TOKEN")
 
 
+def check_rejected_install(package, profile, destination, detail):
+    result = subprocess.run(
+        [
+            shutil.which("powershell") or shutil.which("pwsh"),
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(package / "Install-VoiceTray.ps1"),
+            "-Profile",
+            profile,
+            "-Destination",
+            str(destination),
+            "-Python",
+            sys.executable,
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+    if result.returncode == 0 or detail not in result.stderr:
+        raise RuntimeError(f"{profile} installer did not report expected error {detail!r}")
+
+
 def check_whisper_profiles(packages, temporary):
     stt = packages / "RedVoiceSTT"
     tts = packages / "RedVoiceTTS"
@@ -301,6 +336,9 @@ def check_whisper_profiles(packages, temporary):
         "whisper_cpp_backend.py",
         "requirements-stt-whispercpp.txt",
         "whisper-LICENSE.txt",
+        "silero-LICENSE.txt",
+        "silero-vad.psd1",
+        "ggml-silero-v6.2.0.bin",
     ):
         expect((stt / name).is_file(), True, "STT package " + name)
         expect((tts / name).exists(), False, "TTS package " + name)
@@ -309,6 +347,9 @@ def check_whisper_profiles(packages, temporary):
         with ExitStack() as stack:
             tray = Tray("STT", packages, temporary, stack, profile)
             until(lambda: tray.command("--status") == 0, f"{profile} healthy status")
+            for name in ("ggml-silero-v6.2.0.bin", "silero-LICENSE.txt", "silero-vad.psd1"):
+                if (tray.directory / name).read_bytes() != (stt / name).read_bytes():
+                    raise RuntimeError(f"{profile} installed different {name} bytes")
             expect(tray.command("--exit"), 0, f"{profile} exit")
             tray.owner.wait(timeout=TIMEOUT)
         wrong_device = "cpu" if profile == "SparkCUDA" else "cuda"
@@ -320,27 +361,13 @@ def check_whisper_profiles(packages, temporary):
         )
         check_output(tray)
     if not arm:
-        script = packages / "RedVoiceSTT" / "Install-VoiceTray.ps1"
-        result = subprocess.run(
-            [
-                shutil.which("powershell") or shutil.which("pwsh"),
-                "-NoProfile",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(script),
-                "-Profile",
-                "SparkCUDA",
-                "-Destination",
-                str(temporary / "Spark rejected"),
-                "-Python",
-                sys.executable,
-            ],
-            capture_output=True,
-            timeout=120,
+        check_rejected_install(
+            stt, "SparkCUDA", temporary / "Spark rejected", b"requires native Windows ARM64 Python"
         )
-        if result.returncode == 0 or b"requires native Windows ARM64 Python" not in result.stderr:
-            raise RuntimeError("SparkCUDA installer did not reject emulated or x64 Python")
+    (stt / "ggml-silero-v6.2.0.bin").write_bytes(b"damaged model")
+    rejected_dest = temporary / "invalid VAD"
+    check_rejected_install(stt, "WhisperCppCPU", rejected_dest, b"failed SHA-256 verification")
+    expect(rejected_dest.exists(), False, "damaged Silero VAD installer preflight")
 
 
 def check_output(tray):
@@ -390,6 +417,11 @@ def main():
         for tray in (stt, tts):
             check_rejected_credentials(tray)
             check_output(tray)
+        with ExitStack() as stack:
+            cpu = Tray("STT", packages, temporary, stack, "CPU")
+            until(lambda: cpu.command("--status") == 0, "legacy CPU profile with CUDA override")
+            expect(cpu.command("--exit"), 0, "legacy CPU profile exit")
+            cpu.owner.wait(timeout=TIMEOUT)
         if options.with_whisper_cpp:
             check_whisper_profiles(packages, temporary)
     print("Windows STT and TTS tray smoke test passed.")

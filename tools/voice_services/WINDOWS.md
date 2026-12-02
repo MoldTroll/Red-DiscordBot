@@ -19,7 +19,7 @@ Windows 10 또는 Windows Server 2016 이상의 대화형 데스크톱과 .NET F
 
 기본 빌드는 같은 체크아웃의 워커, 의존성 목록과 운영 문서를 각 ZIP에 포함합니다. 한 역할만 만들려면 `-Role STT` 또는 `-Role TTS`를 지정합니다. 워커를 별도 경로에서 패키징할 때는 해당 `tools/voice_services` 디렉터리를 `-WorkerSource`로 지정합니다. 워커가 없는 체크아웃에서는 런처 전용 ZIP을 만들 수 있습니다.
 
-**Windows ARM64 / RTX Spark용 STT 배포본**은 아래 명령으로 만듭니다. 빌드 PC에 Visual Studio C++ x64·ARM64 빌드 도구, Windows SDK와 CMake 3.21 이상이 필요합니다. 첫 빌드에서 고정된 upstream 커밋의 헤더를 내려받아 SHA-256을 검증합니다. `RedVoiceSTT.zip` 하나에 두 아키텍처의 whisper.cpp 어댑터와 설치기를 담으며 기존 STT 프로필도 사용할 수 있습니다. 모델과 upstream 런타임은 배포 대상에서 별도로 준비합니다.
+**Windows ARM64 / RTX Spark용 STT 배포본**은 아래 명령으로 만듭니다. 빌드 PC에 Visual Studio C++ x64·ARM64 빌드 도구, Windows SDK와 CMake 3.21 이상이 필요합니다. 빌드에서 고정된 upstream 헤더와 Silero VAD 모델을 SHA-256으로 검증합니다. `RedVoiceSTT.zip` 하나에 두 아키텍처의 어댑터, VAD 모델, 라이선스 및 설치기를 담으며 기존 STT 프로필도 사용할 수 있습니다. 다국어 GGML 음성 인식 모델과 upstream DLL은 배포 대상에서 별도로 준비합니다.
 
 ```powershell
 .\tools\voice_services\windows\Build-VoiceTray.ps1 -Role STT -WithWhisperCpp
@@ -43,8 +43,8 @@ ZIP을 풀고 `Install-VoiceTray.ps1`이 있는 디렉터리에서 실행합니�
 | --- | --- |
 | STT `CPU` | x64 Visual C++ 런타임과 한국어를 지원하는 로컬 CTranslate2 Whisper 모델을 준비합니다. `STT_MODEL`에 `model.bin`, `config.json`, `tokenizer.json`이 들어 있는 폴더를 지정합니다. |
 | STT `CUDA` | CTranslate2 4.9.1 Windows x64 wheel을 GPU에서 실행하려면 호환 NVIDIA 드라이버, CUDA 12.8의 cuBLAS 12, x64 Visual C++ 런타임이 필요합니다. cuBLAS DLL을 워커의 `PATH`에서 찾을 수 있어야 합니다. 모델 형식은 CPU와 같습니다. [고정된 wheel의 GPU 요구 사항](README-stt.md) |
-| STT `WhisperCppCPU` | 확장 ZIP, 대상 아키텍처의 64비트 CPython 3.11, VC++ 런타임, 공식 b5454 CPU ZIP(x64 또는 ARM64), 다국어 GGML 모델 파일을 준비합니다. |
-| STT `SparkCUDA` | 확장 ZIP, ARM64 CPython 3.11, ARM64 VC++ 런타임, RTX Spark 드라이버 616.41 이상, 공식 b5454 Windows ARM64 CUDA 13.4 ZIP 및 다국어 GGML 모델 파일을 준비합니다. |
+| STT `WhisperCppCPU` | 확장 ZIP, 대상 아키텍처의 64비트 CPython 3.11, VC++ 런타임, 공식 b5454 CPU ZIP(x64 또는 ARM64), 다국어 GGML 모델 파일을 준비합니다. ARM64 ZIP은 ARMv8.7-A 명령어를 지원하는 CPU가 필요합니다. [b5454 CPU 빌드 설정](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm.cmake#L12) |
+| STT `SparkCUDA` | ARMv8.7-A 명령어를 지원하는 CPU, 확장 ZIP, ARM64 CPython 3.11, ARM64 VC++ 런타임, RTX Spark 드라이버 616.41 이상, 공식 b5454 Windows ARM64 CUDA 13.4 ZIP 및 다국어 GGML 모델 파일을 준비합니다. [b5454 CUDA 도구 모음](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm-cuda.cmake#L1) |
 | TTS `CLOVA` | 워커를 시작하는 세션에서 `CLOVA_CLIENT_ID_FILE`과 `CLOVA_CLIENT_SECRET_FILE`에 각 자격 증명 파일의 경로를 지정합니다. `CLOVA_SPEAKER`로 화자를 선택할 수 있습니다. 합성 요청에는 제공자의 요금이 적용될 수 있습니다. |
 | TTS `Local` | 워커 문서에 맞는 CUDA용 PyTorch·torchaudio wheel과 Qwen3-TTS 의존성을 준비합니다. SoX는 워커의 `PATH`에 있어야 합니다. 최초 기동 시 모델을 받으므로 오프라인 운용에는 준비된 Hugging Face 캐시가 필요합니다. |
 
@@ -88,6 +88,9 @@ STT와 TTS는 각자 다른 Bearer 토큰을 사용합니다. 워커 계정만 �
 ```powershell
 # STT 창
 $env:VOICE_SERVICE_TOKEN = $null
+# whisper.cpp CLI에서 사용하던 셸을 기존 CPU/CUDA 트레이용으로 전환한다.
+$env:STT_BACKEND = $null
+$env:STT_DEVICE = $null
 $env:STT_MODEL = (Resolve-Path .\models\faster-whisper-small).Path
 $env:VOICE_SERVICE_TOKEN_FILE = (Resolve-Path .\secrets\stt-token).Path
 Start-Process "$env:LOCALAPPDATA\RedVoice\STT\RedVoiceSTT.exe"

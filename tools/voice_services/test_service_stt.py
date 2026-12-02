@@ -16,10 +16,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from aiohttp import web
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestClient, TestServer
 
-from service_stt import MAX_TOKEN_BYTES, Config, create_app, load_transcriber
+from service_stt import MAX_TOKEN_BYTES, Config, create_app, extract_pcm, load_transcriber
 from whisper_cpp_backend import DLL_SEARCH_FLAGS
 
 
@@ -255,6 +255,15 @@ class TestSTTCredentials(unittest.TestCase):
                 os.environ["VOICE_SERVICE_TOKEN"] = invalid
                 self.assert_credentials_rejected()
 
+    def test_whisper_cpp_requires_file_even_with_valid_direct_token(self):
+        os.environ.update(STT_BACKEND="whisper.cpp", VOICE_SERVICE_TOKEN=TOKEN)
+        with self.assertRaisesRegex(ValueError, "VOICE_SERVICE_TOKEN_FILE"):
+            Config.from_env()
+        self.token_file.write_text(TOKEN, encoding="ascii")
+        os.environ["VOICE_SERVICE_TOKEN_FILE"] = str(self.token_file)
+        with self.assertRaisesRegex(ValueError, "only one"):
+            Config.from_env()
+
     def test_conflicting_sources_are_rejected_even_if_one_is_empty(self):
         self.token_file.write_bytes(TOKEN.encode("ascii"))
         for direct, path in (
@@ -333,15 +342,18 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
         self.model = directory / "다국어 모델.bin"
         self.model.touch()
         self.bridge = directory / "RedVoiceWhisper.dll"
+        self.vad = directory / "ggml-silero-v6.2.0.bin"
         self.bridge.touch()
         self.runtime = directory / "official runtime"
         self.runtime.mkdir()
         (self.runtime / "whisper.dll").touch()
+        token_file = directory / "token"
+        token_file.write_text(TOKEN, encoding="ascii")
         self.enterContext(
             patch.dict(
                 os.environ,
                 {
-                    "VOICE_SERVICE_TOKEN": TOKEN,
+                    "VOICE_SERVICE_TOKEN_FILE": str(token_file),
                     "STT_MODEL": str(self.model),
                     "STT_BACKEND": "whisper.cpp",
                     "STT_WHISPER_CPP_DIR": str(self.runtime),
@@ -373,84 +385,109 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
                     Config.from_env()
         self.load_dll.assert_not_called()
 
-    async def test_two_slots_share_one_model_and_drain_before_shutdown(self):
+    async def test_two_slots_release_disconnected_waiters_and_drain_active_inference(self):
         os.environ["STT_MAX_CONCURRENCY"] = "2"
         config = Config.from_env()
         transcribe = load_transcriber(config)
         self.addCleanup(transcribe.close)
         loop = asyncio.get_running_loop()
-        submit = loop.run_in_executor
-        second_pcm = b"\x00\x10\x00\xf0" * 1600
         first_started = asyncio.Event()
-        second_queued = asyncio.Event()
+        waiting = asyncio.Event()
+        disconnected = asyncio.Event()
+        cleanup_started = asyncio.Event()
         release = threading.Event()
+        second_pcm = b"\x00\x10\x00\xf0" * 1600
+        abandoned_pcm = b"\x00\x30\x00\xd0" * 1600
 
-        def observe_submission(executor, function, *args):
-            future = submit(executor, function, *args)
-            if args == (second_pcm,):
-                second_queued.set()
-            return future
+        def observe_upload(wave_bytes, limit):
+            pcm = extract_pcm(wave_bytes, limit)
+            if pcm != PCM:
+                waiting.set()
+            return pcm
 
         def decode(handle, samples, count):
             self.assertEqual(handle, 123)
             if samples[0] == 8192:
                 loop.call_soon_threadsafe(first_started.set)
-                self.assertTrue(release.wait(5))
+                self.assertTrue(release.wait(10))
                 return "첫 번째".encode()
             self.assertEqual(samples[0], 4096)
             return "두 번째".encode()
 
+        @web.middleware
+        async def observe_disconnect(request, handler):
+            try:
+                return await handler(request)
+            except asyncio.CancelledError:
+                disconnected.set()
+                raise
+
+        async def observe_cleanup(app):
+            cleanup_started.set()
+
+        self.enterContext(patch("service_stt.extract_pcm", observe_upload))
         self.dll.stt_transcribe.side_effect = decode
-        self.enterContext(patch.object(loop, "run_in_executor", observe_submission))
-        for disconnect in (False, True):
-            with self.subTest(disconnect=disconnect):
-                first_started.clear()
-                second_queued.clear()
-                release.clear()
-                self.dll.stt_transcribe.reset_mock()
-                cleanup_started = asyncio.Event()
+        app = create_app(config, transcribe)
+        app.middlewares.insert(0, observe_disconnect)
+        app.on_cleanup.insert(0, observe_cleanup)
+        # run_app과 같은 기본 설정으로 실제 TCP 연결에서 서버 측 핸들러 취소를 검사한다.
+        runner = web.AppRunner(app, handler_cancellation=False)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        url = f"http://127.0.0.1:{runner.addresses[0][1]}/transcribe"
+        client = await self.enterAsyncContext(ClientSession())
 
-                async def observe_cleanup(app):
-                    cleanup_started.set()
+        async def post(pcm):
+            async with client.post(url, headers=WAV_HEADERS, data=wav(pcm)) as r:
+                if r.status == 200:
+                    return r.status, await r.json()
+                return r.status, r.headers.get("Retry-After")
 
-                app = create_app(config, transcribe)
-                app.on_cleanup.insert(0, observe_cleanup)
-                async with TestClient(TestServer(app)) as client:
+        async def queued(pcm):
+            waiting.clear()
+            task = asyncio.create_task(post(pcm))
+            await asyncio.wait_for(waiting.wait(), 3)
+            return task
 
-                    async def post(pcm):
-                        async with client.post(
-                            "/transcribe", headers=WAV_HEADERS, data=wav(pcm)
-                        ) as r:
-                            return r.status, await r.json()
+        async def disconnect(task):
+            disconnected.clear()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.wait_for(disconnected.wait(), 3)
 
-                    first = asyncio.create_task(post(PCM))
-                    try:
-                        await asyncio.wait_for(first_started.wait(), 3)
-                        second = asyncio.create_task(post(second_pcm))
-                        await asyncio.wait_for(second_queued.wait(), 3)
-                        self.assertEqual(self.dll.stt_transcribe.call_count, 1)
-                        async with client.post(
-                            "/transcribe", headers=WAV_HEADERS, data=wav()
-                        ) as r:
-                            self.assertEqual((r.status, r.headers["Retry-After"]), (503, "1"))
-                        if disconnect:
-                            for task in (first, second):
-                                task.cancel()
-                            await asyncio.gather(first, second, return_exceptions=True)
-                            closing = asyncio.create_task(client.close())
-                            await asyncio.wait_for(cleanup_started.wait(), 3)
-                            self.assertFalse(closing.done())
-                    finally:
-                        release.set()
-                    if disconnect:
-                        await asyncio.wait_for(closing, 5)
-                        self.assertEqual(self.dll.stt_transcribe.call_count, 2)
-                    else:
-                        self.assertEqual(await first, (200, {"text": "첫 번째"}))
-                        self.assertEqual(await second, (200, {"text": "두 번째"}))
-                        self.assertEqual(await post(PCM), (200, {"text": "첫 번째"}))
+        try:
+            first = asyncio.create_task(post(PCM))
+            await asyncio.wait_for(first_started.wait(), 3)
+            abandoned = await queued(abandoned_pcm)
+            self.assertEqual(await post(PCM), (503, "1"))
+            await disconnect(abandoned)
+            second = await queued(second_pcm)
+            self.assertEqual(self.dll.stt_transcribe.call_count, 1)
+            self.assertEqual(await post(PCM), (503, "1"))
+            release.set()
+            self.assertEqual(await first, (200, {"text": "첫 번째"}))
+            self.assertEqual(await second, (200, {"text": "두 번째"}))
+            self.assertEqual(self.dll.stt_transcribe.call_count, 2)
+
+            release.clear()
+            first_started.clear()
+            active = asyncio.create_task(post(PCM))
+            await asyncio.wait_for(first_started.wait(), 3)
+            await disconnect(active)
+            abandoned = await queued(abandoned_pcm)
+            self.assertEqual(await post(PCM), (503, "1"))
+            await disconnect(abandoned)
+            closing = asyncio.create_task(runner.cleanup())
+            await asyncio.wait_for(cleanup_started.wait(), 3)
+            self.assertFalse(closing.done())
+        finally:
+            release.set()
+        await asyncio.wait_for(closing, 5)
+        self.assertEqual(self.dll.stt_transcribe.call_count, 3)
         transcribe.close()
-        self.dll.stt_open.assert_called_once_with(str(self.model), 0, 2)
+        self.dll.stt_open.assert_called_once_with(str(self.model), str(self.vad), 0, 2)
         self.dll.stt_close.assert_called_once_with(123)
 
     def test_reuses_probed_model_and_copies_pcm_and_utf8_in_memory(self):
@@ -464,7 +501,7 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
                 (str(self.bridge), DLL_SEARCH_FLAGS),
             ],
         )
-        self.dll.stt_open.assert_called_once_with(str(self.model), 0, 2)
+        self.dll.stt_open.assert_called_once_with(str(self.model), str(self.vad), 0, 2)
         self.dll.stt_transcribe.side_effect = [" 안녕하세요 ".encode(), b"", None]
         pcm = b"\x00\x80\xff\x7f"
         self.assertEqual(transcribe(pcm), "안녕하세요")
@@ -485,7 +522,7 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
         self.dll.stt_open.return_value = None
         with self.assertRaisesRegex(RuntimeError, "cuda warm-up failed"):
             load_transcriber(Config.from_env())
-        self.dll.stt_open.assert_called_once_with(str(self.model), 1, 2)
+        self.dll.stt_open.assert_called_once_with(str(self.model), str(self.vad), 1, 2)
         self.assertEqual(os.environ["CUDA_CACHE_DISABLE"], "1")
         self.assertNotIn("CUBLASLT_LOG_FILE", os.environ)
         self.assertNotIn("GGML_SCHED_DEBUG", os.environ)
