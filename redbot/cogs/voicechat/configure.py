@@ -23,13 +23,14 @@ from .settings import (
     SettingsError,
     build_clients,
     build_engine,
+    parse_character,
     read_budget_group,
     read_bounded_file,
     read_settings,
 )
 
 
-class _RevisionChanged(Exception):
+class RevisionChanged(Exception):
     """다른 작성자가 먼저 설정을 변경했다."""
 
 
@@ -50,10 +51,12 @@ def _metadata(info: os.stat_result):
     return info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)
 
 
-def _confirm(path: Path, original: bytes, metadata: os.stat_result):
-    current, info = read_bounded_file(path)
+def _confirm(path: Path, original: bytes, metadata: os.stat_result, *, single_file: bool = False):
+    current, info = read_bounded_file(path, single_file=single_file)
     if current != original or _metadata(info) != _metadata(metadata):
-        raise _RevisionChanged
+        raise RevisionChanged
+    if single_file and not os.path.samestat(info, metadata):
+        raise RevisionChanged
 
 
 _LINUX_ACL = "system.posix_acl_access"
@@ -107,7 +110,14 @@ def _prepare_acl(temporary: Path, acl: bytes | None):
     raise SettingsError("원본 파일의 접근 제어 목록을 보존할 수 없습니다.")
 
 
-def _replace(path: Path, data: bytes, original: bytes, metadata: os.stat_result):
+def _replace(
+    path: Path,
+    data: bytes,
+    original: bytes,
+    metadata: os.stat_result,
+    *,
+    single_file: bool = False,
+):
     acl = _access_acl(path)
     temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     temporary_path = Path(temporary.name)
@@ -123,17 +133,22 @@ def _replace(path: Path, data: bytes, original: bytes, metadata: os.stat_result)
             # 모드가 상속된 ACL의 마스크를 넓히기 전에 원본 ACL을 적용한다.
             _prepare_acl(temporary_path, acl)
             os.chmod(temporary_path, stat.S_IMODE(metadata.st_mode))
+            temporary_info = os.fstat(fd)
             if (
-                _metadata(os.fstat(fd)) != _metadata(metadata)
+                _metadata(temporary_info) != _metadata(metadata)
                 or _access_acl(temporary_path) != acl
             ):
                 raise SettingsError("원본 파일의 접근 권한 또는 소유권을 보존할 수 없습니다.")
             temporary.write(data)
             temporary.flush()
             os.fsync(fd)
-        _confirm(path, original, metadata)
+        _confirm(path, original, metadata, single_file=single_file)
         if _access_acl(path) != acl:
-            raise _RevisionChanged
+            raise RevisionChanged
+        if single_file:
+            current = temporary_path.lstat()
+            if current.st_nlink != 1 or not os.path.samestat(current, temporary_info):
+                raise SettingsError("임시 파일이 변경되었습니다.")
         if (
             _metadata(temporary_path.stat()) != _metadata(metadata)
             or _access_acl(temporary_path) != acl
@@ -155,15 +170,47 @@ def _validate(directory: Path, text_only: bool, *, values=None):
         build_clients(settings)
 
 
-def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> str:
+def _check_revision(original: bytes, expected: str) -> str:
     if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected.lower()):
         raise SettingsError("SHA-256 값이 필요합니다.")
+    revision = hashlib.sha256(original).hexdigest()
+    if revision != expected.lower():
+        raise RevisionChanged
+    return revision
+
+
+def read_character(directory: Path) -> tuple[bytes, str]:
+    """오너에게 보낼 파일의 원문과 해당 바이트의 SHA-256을 함께 반환한다."""
+    data, _ = read_bounded_file(directory / "character.md", single_file=True)
+    parse_character(data)
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def character_revision(directory: Path) -> str:
+    """내용이 잘못된 파일도 새 성격으로 교체할 수 있도록 원문의 버전을 구한다."""
+    data, _ = read_bounded_file(directory / "character.md", single_file=True)
+    return hashlib.sha256(data).hexdigest()
+
+
+def apply_character(directory: Path, data: bytes, expected: str) -> str:
+    """기존 버전이 일치할 때만 해당 인스턴스의 character.md를 교체한다."""
+    parse_character(data)
+    path = directory / "character.md"
+    with FileLock(str(path) + ".lock", timeout=10):
+        original, metadata = read_bounded_file(path, single_file=True)
+        revision = _check_revision(original, expected)
+        if original == data:
+            _confirm(path, original, metadata, single_file=True)
+            return revision
+        _replace(path, data, original, metadata, single_file=True)
+        return hashlib.sha256(data).hexdigest()
+
+
+def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> str:
     path = (directory / "voicechat.json").resolve(strict=True)
     with FileLock(str(path) + ".lock", timeout=10):
         original, metadata = read_bounded_file(path)
-        revision = hashlib.sha256(original).hexdigest()
-        if revision != expected.lower():
-            raise _RevisionChanged
+        revision = _check_revision(original, expected)
         current = _object(original)
         changes = _object(read_bounded_file(patch)[0])
         if text_only and changes.keys() - {"model", "openai_key_file", "budget_group"}:
@@ -215,6 +262,12 @@ def main(argv=None) -> int:
     actions = parser.add_subparsers(dest="action", required=True)
     check = actions.add_parser("check", help="설정과 인증 파일 검사", allow_abbrev=False)
     actions.add_parser("revision", help="현재 voicechat.json의 SHA-256 출력")
+    character = actions.add_parser("character", help="캐릭터 성격 파일 확인 및 변경")
+    operations = character.add_subparsers(dest="operation", required=True)
+    operations.add_parser("revision", help="현재 character.md의 SHA-256 출력")
+    upload = operations.add_parser("apply", help="지정한 버전의 character.md 교체", allow_abbrev=False)
+    upload.add_argument("--file", type=Path, required=True, help="새 성격을 담은 Markdown 파일")
+    upload.add_argument("--expect", required=True, help="편집 전 character.md의 SHA-256")
     _budget_parser(actions)
     apply = actions.add_parser("apply", help="지정한 버전에 부분 변경 적용", allow_abbrev=False)
     apply.add_argument("--patch", type=Path, required=True, help="변경할 항목을 담은 JSON 파일")
@@ -234,9 +287,17 @@ def main(argv=None) -> int:
             result = "OK"
         elif args.action == "budget":
             result = _budget(args)
+        elif args.action == "character":
+            if args.operation == "revision":
+                result = character_revision(args.directory)
+            else:
+                if args.file.suffix.lower() != ".md":
+                    raise SettingsError("Markdown 파일이 필요합니다.")
+                data, _ = read_bounded_file(args.file, single_file=True)
+                result = apply_character(args.directory, data, args.expect)
         else:
             result = _apply(args.directory, args.patch, args.expect, text_only=args.text_only)
-    except _RevisionChanged:
+    except RevisionChanged:
         print("설정이 변경되었습니다. 현재 버전을 확인하고 다시 시도하세요.", file=sys.stderr)
         return 1
     except BudgetError as exc:

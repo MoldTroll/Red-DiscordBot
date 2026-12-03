@@ -13,12 +13,35 @@ VoiceChat은 허용된 서버에서 봇을 직접 멘션한 질문에 그 봇의
 Red는 다음 시작 때도 VoiceChat을 불러옵니다. ``[p]unload voicechat``\ 으로 내리면
 다음 시작 때도 꺼져 있습니다. 서버 허용 목록은 별도로 관리합니다.
 
+봇의 성격 파일 바꾸기
+---------------------
+
+Red가 봇 오너로 확인한 사용자는 해당 봇과의 DM에서 성격을 바꿀 수 있습니다.
+VoiceChat이 그 인스턴스의 ``<DATA_PATH>/cogs/VoiceChat/character.md``\ 를 직접 관리하므로
+HostRelay 설정, 대화용 서버 허용, 음성 연결이나 API 키가 필요 없습니다. 파일을 주고받을 때는 GPT 요청을 사용하지 않습니다.
+
+#. 봇에게 DM으로 ``[p]voicechat character`` 또는 ``[p]voicechat character download``\ 를 보냅니다.
+   봇이 보낸 ``character-<SHA-256>.md``\ 를 내려받습니다. 파일명에 든 64자리 해시는 편집 전 버전입니다.
+#. 파일명을 유지하고 말투와 성격을 편집합니다. 파일은 BOM을 포함할 수 있는 UTF-8이며 최대 16 KiB입니다.
+   앞뒤 공백과 줄바꿈을 제외한 본문은 1~4,096자여야 합니다.
+#. 같은 봇에 ``[p]voicechat character upload``\ 를 보내면서 편집한 파일 하나를 **같은 메시지에** 첨부합니다.
+   다른 작성자가 그동안 파일을 바꿨다면 최신 파일을 다시 내려받아 자신의 편집 내용을 합친 뒤 올립니다.
+
+새 성격을 적용하려면 ``persona.md``\ 처럼 직접 만든 Markdown 파일 하나를 첨부해
+같은 업로드 명령을 보냅니다. 이 경우 봇이 첨부를 받는 동안 다른 변경이 먼저 적용되면 업로드를 중단합니다.
+첨부 이름에 관계없이 명령을 받은 봇의 ``character.md``\ 만 갱신합니다.
+서버 채널에서 다운로드를 요청해도 봇은 오너의 DM으로 파일을 보냅니다. 서버에서 업로드하면
+봇은 채널에 처리 결과만 알리지만, 오너가 첨부한 파일은 그 채널의 사용자가 볼 수 있습니다.
+
+텍스트 대화에는 다음 멘션부터 반영됩니다. 음성 수신 중에는 기존 성격이 유지되므로
+바로 반영하려면 해당 서버에서 ``[p]voicechat stop`` 후 ``[p]voicechat start``\ 로 수신을 다시 시작하세요.
+
 텍스트로 질문하기
 -----------------
 
 #. 텍스트 대화와 예산 관리는 기본 Red 설치와 봇 하나로 사용할 수 있습니다. VoiceChat을 불러온 뒤
-   ``<DATA_PATH>/cogs/VoiceChat/character.md``\ 에 캐릭터의 말투와 성격을 씁니다.
-   같은 디렉터리의 ``voicechat.json``\ 에 지정된 ``openai_key_file`` 경로에 OpenAI 키를 준비합니다.
+   위 절차로 캐릭터의 말투와 성격을 설정합니다.
+   인스턴스의 ``voicechat.json``\ 에 지정된 ``openai_key_file`` 경로에 OpenAI 키를 준비합니다.
    기본 상대 경로는 ``secrets/openai.key``\ 입니다. 텍스트 대화에는 음성 연결, STT·TTS 워커와 워커 토큰이 필요 없습니다.
 #. 봇 오너가 ``[p]voicechat allow <guild_id>``\ 로 대상 서버를 허용합니다. 처음에는 허용된 서버가 없습니다.
    봇이 대상 텍스트 채널을 보고 메시지를 보낼 수 있어야 합니다. 스레드에서는 스레드에 메시지를 보낼 권한이 필요합니다.
@@ -33,7 +56,7 @@ Red는 다음 시작 때도 VoiceChat을 불러옵니다. ``[p]unload voicechat`
 서버 허용 목록은 인스턴스별로 음성·텍스트에 함께 적용되고, 월 예산은 같은 그룹의 봇들이 공유합니다. 봇 오너가
 ``[p]voicechat revoke <guild_id>``\ 를 실행하면 두 방식 모두 차단됩니다.
 ``[p]voicechat stop``\ 은 음성 수신만 중지합니다.
-봇·웹훅 메시지, DM, 일반 채팅, 멘션만 보낸 메시지에는 답하지 않습니다.
+봇·웹훅 메시지, DM, 일반 채팅, 멘션만 보낸 메시지에는 캐릭터로 답하지 않습니다.
 질문에 봇을 다시 멘션하거나 다른 사용자·역할 멘션을 넣어도 건너뜁니다.
 Red의 사용자 허용·차단, 서버·채널 무시 설정과 관리자 예외가 적용됩니다. VoiceChat이 비활성화된 서버에서는 답하지 않습니다.
 
@@ -86,6 +109,26 @@ Red의 사용자 허용·차단, 서버·채널 무시 설정과 관리자 예�
 사람과 위임받은 자동화는 같은 설정 도구를 사용합니다. Red 가상환경에서 예시의
 ``./instance/cogs/VoiceChat``\ 을 대상 인스턴스의 Cog 데이터 디렉터리로 바꾸세요.
 
+호스트에서 성격을 편집할 때는 편집 전에 ``character revision``\ 으로 현재 파일의 SHA-256을 확인하고
+작업용 사본을 만듭니다. SFTP로 사본을 내려받아 편집했다면 완성된 파일을 별도 경로에 올립니다.
+Red 서비스 계정에서 다음과 같이 편집 전 해시를 지정해 반영합니다.
+
+.. code-block:: console
+
+   $ python -m redbot.cogs.voicechat.configure --directory ./instance/cogs/VoiceChat character revision
+   $ python -m redbot.cogs.voicechat.configure --directory ./instance/cogs/VoiceChat character apply --file ./edited.md --expect <revision>
+
+Discord와 CLI로 관리할 때는 대상 디렉터리에 ``character.md``\ 를 독립된 일반 파일로 두세요.
+다른 파일로 이어지는 심볼릭 링크, 하드 링크와 Windows 재분석 지점은 거부합니다.
+기존 파일이 16 KiB 이내이고 글자 수나 인코딩이 잘못됐다면 유효한 새 Markdown을 올려 복구할 수 있습니다.
+Discord 업로드와 ``character apply``\ 는 같은 내용 검사와 파일 잠금을 사용하고 기존 접근 권한을 보존합니다.
+두 CLI 명령은 성공하면 현재 파일의 SHA-256을 출력합니다.
+해시가 달라졌다면 최신 파일과 자신의 사본을 대조해 변경 내용을 합친 뒤 새 해시로 재시도하세요.
+SFTP로 운영 ``character.md``\ 를 직접 교체하는 방식도 그대로 동작합니다. 직접 쓰기는 이 잠금에 참여하지 않으므로
+여러 사람이 편집할 때는 Discord나 CLI로 반영하세요.
+
+서비스 설정과 인증 파일은 아래 명령으로 검사합니다.
+
 .. code-block:: console
 
    $ python -m redbot.cogs.voicechat.configure --directory ./instance/cogs/VoiceChat check
@@ -121,7 +164,7 @@ Windows에서는 원본과 임시 파일의 소유자·그룹·DACL이 일치할
 Linux에서는 소유자·그룹·모드와 POSIX 접근 ACL을 보존합니다. 접근 권한을 확인하거나
 보존할 수 없으면 원본을 유지합니다. 사용자 지정 권한 때문에 변경이 거부되면
 서비스 계정의 파일 접근 정책을 확인하세요. 설정 검사와 버전 조회는 읽기만 수행합니다.
-캐릭터 파일과 인증 파일은 호스트에서 별도로 교체합니다. 텍스트 멘션은 질문을 처리할 때 설정과 캐릭터를 읽습니다.
+인증 파일은 호스트에서 별도로 교체합니다. 텍스트 멘션은 질문을 처리할 때 설정과 캐릭터를 읽습니다.
 음성 설정 변경은 다음 음성 수신 시작부터 적용됩니다. 예산 그룹을 변경한 경우에는 두 방식 모두
 VoiceChat을 다시 로드해야 새 그룹으로 요청할 수 있습니다.
 

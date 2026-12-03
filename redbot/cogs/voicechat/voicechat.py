@@ -1,4 +1,5 @@
 import asyncio
+import io
 import logging
 import re
 import sqlite3
@@ -7,6 +8,7 @@ from uuid import uuid4
 
 import aiohttp
 import discord
+from yarl import URL
 
 from redbot.core import Config, commands, data_manager
 from redbot.core.data_manager import cog_data_path
@@ -16,7 +18,14 @@ from .budget import BudgetError, BudgetLedger, budget_directory
 from .budget_admin import budget_report, format_budget
 from .services import ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
-from .settings import SettingsError, build_clients, initialize, read_budget_group, read_settings
+from .settings import (
+    MAX_FILE_BYTES,
+    SettingsError,
+    build_clients,
+    initialize,
+    read_budget_group,
+    read_settings,
+)
 from .text import TextMentions
 
 
@@ -57,6 +66,41 @@ async def _connect(channel, on_utterance):
             await on_utterance(user_id, pcm)
 
     return await connect_voice(channel, receive)
+
+
+async def _read_attachment(
+    session: aiohttp.ClientSession, attachment: discord.Attachment
+) -> bytes:
+    # Discord가 제공한 서명 URL의 인코딩을 유지하고 다른 호스트로 이동하지 않는다.
+    try:
+        url = URL(attachment.url, encoded=True)
+    except ValueError:
+        raise SettingsError("Discord 첨부 파일 주소를 확인하세요.") from None
+    if url.scheme != "https" or url.raw_authority != "cdn.discordapp.com":
+        raise SettingsError("Discord 첨부 파일 주소를 확인하세요.")
+    async with session.get(
+        url,
+        headers={"Accept-Encoding": "identity"},
+        timeout=aiohttp.ClientTimeout(total=15),
+        allow_redirects=False,
+    ) as response:
+        if (
+            response.status != 200
+            or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+        ):
+            raise SettingsError("Discord에서 첨부 파일을 받을 수 없습니다. 파일을 다시 첨부하세요.")
+        declared = response.headers.get("Content-Length")
+        if declared is not None and declared != str(attachment.size):
+            raise SettingsError("첨부 파일의 실제 크기가 Discord에 표시된 크기와 다릅니다.")
+        limit = min(attachment.size, MAX_FILE_BYTES)
+        body = bytearray()
+        async for chunk in response.content.iter_chunked(4096):
+            if len(body) + len(chunk) > limit:
+                raise SettingsError("첨부 파일의 실제 크기가 Discord에 표시된 크기와 다릅니다.")
+            body.extend(chunk)
+        if len(body) != attachment.size:
+            raise SettingsError("첨부 파일의 실제 크기가 Discord에 표시된 크기와 다릅니다.")
+    return bytes(body)
 
 
 class VoiceChat(commands.Cog):
@@ -180,6 +224,10 @@ class VoiceChat(commands.Cog):
         if not await self.bot.is_owner(ctx.author):
             raise commands.CheckFailure("봇 오너 전용 명령입니다.")
 
+    def _check_open(self):
+        if self._closing:
+            raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
+
     def _occupied_guilds(self):
         return self._pending.keys() | self._sessions.sessions.keys()
 
@@ -193,7 +241,88 @@ class VoiceChat(commands.Cog):
 
     @commands.group()
     async def voicechat(self, ctx):
-        """캐릭터 대화 허용 서버, 요청 한도와 음성 연결을 관리합니다."""
+        """캐릭터 설정, 대화 허용 서버, 요청 한도와 음성 연결을 관리합니다."""
+
+    @voicechat.group(invoke_without_command=True, ignore_extra=False)
+    @commands.is_owner()
+    async def character(self, ctx):
+        """현재 캐릭터 Markdown을 오너 DM으로 받습니다."""
+        await self._send_character(ctx)
+
+    @character.command(name="download", ignore_extra=False)
+    @commands.is_owner()
+    async def character_download(self, ctx):
+        """현재 캐릭터 Markdown을 오너 DM으로 받습니다."""
+        await self._send_character(ctx)
+
+    async def _send_character(self, ctx):
+        await self._require_owner(ctx)
+        from .configure import read_character
+
+        try:
+            data, revision = await asyncio.to_thread(read_character, self.directory)
+        except SettingsError as exc:
+            return await ctx.send(str(exc))
+        except OSError:
+            return await ctx.send("character.md를 읽을 수 없습니다. 파일 상태와 접근 권한을 확인하세요.")
+        prefixes = await self.bot.get_valid_prefixes()
+        if prefixes:
+            instruction = (
+                "파일을 편집한 뒤 이름을 유지하고 이 DM에서 다음 명령에 첨부하세요.\n"
+                f"`{prefixes[-1]}voicechat character upload`"
+            )
+        else:
+            instruction = "이 DM에서 파일을 다시 올리려면 먼저 Red의 전역 명령 접두사를 설정하세요."
+        await self._require_owner(ctx)
+        self._check_open()
+        try:
+            await ctx.author.send(
+                instruction,
+                file=discord.File(io.BytesIO(data), filename=f"character-{revision}.md"),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except (discord.HTTPException, aiohttp.ClientError, OSError):
+            return await ctx.send("파일을 DM으로 보낼 수 없습니다. 봇의 DM을 허용한 뒤 다시 시도하세요.")
+        if ctx.guild is not None:
+            await ctx.send("현재 캐릭터 파일을 오너 DM으로 보냈습니다.")
+
+    @character.command(name="upload", ignore_extra=False)
+    @commands.is_owner()
+    async def character_upload(self, ctx):
+        """이 인스턴스의 캐릭터를 첨부한 Markdown 파일 하나로 바꿉니다."""
+        await self._require_owner(ctx)
+        from .configure import RevisionChanged, apply_character, character_revision
+
+        attachments = ctx.message.attachments
+        if len(attachments) != 1 or not attachments[0].filename.lower().endswith(".md"):
+            return await ctx.send("이 명령에 .md 파일 하나를 첨부하세요.")
+        attachment = attachments[0]
+        if not 0 < attachment.size <= MAX_FILE_BYTES:
+            return await ctx.send("비어 있지 않은 16 KiB 이하의 .md 파일을 첨부하세요.")
+        # 브라우저가 중복 다운로드 이름에 번호를 붙여도 원래 버전을 확인한다.
+        tagged = re.match(r"(?:SPOILER_)?character-([0-9a-f]{64})", attachment.filename, re.I)
+        try:
+            revision = await asyncio.to_thread(character_revision, self.directory)
+            if tagged and tagged[1].lower() != revision:
+                raise RevisionChanged
+            self._check_open()
+            try:
+                data = await _read_attachment(self._http, attachment)
+            except (aiohttp.ClientError, TimeoutError):
+                return await ctx.send("첨부 파일을 받지 못했습니다. 잠시 후 다시 시도하세요.")
+            async with self._permissions_lock:
+                await self._require_owner(ctx)
+                self._check_open()
+                await _finish_before_cancellation(
+                    asyncio.to_thread(apply_character, self.directory, data, revision)
+                )
+        except RevisionChanged:
+            return await ctx.send("다른 변경이 먼저 적용되었습니다. 현재 파일을 다시 내려받아 편집하세요.")
+        except SettingsError as exc:
+            return await ctx.send(str(exc))
+        except OSError:
+            return await ctx.send("character.md를 갱신할 수 없습니다. 파일 상태와 접근 권한을 확인하세요.")
+        await ctx.send("캐릭터 파일을 갱신했습니다. 다음 텍스트 멘션과 다음 음성 수신 시작부터 적용됩니다.")
 
     @voicechat.command()
     @commands.is_owner()
@@ -203,8 +332,7 @@ class VoiceChat(commands.Cog):
         if not 0 < guild_id < 2**64:
             return await ctx.send("유효한 서버 ID를 입력하세요.")
         async with self._permissions_lock:
-            if self._closing:
-                raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
+            self._check_open()
 
             async def save_allowance():
                 await self.config.allowed_guilds.set(sorted(self._allowed | {guild_id}))

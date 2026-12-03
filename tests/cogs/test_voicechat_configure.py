@@ -26,18 +26,6 @@ def instance(tmp_path):
     return tmp_path
 
 
-@pytest.fixture
-def supports_acl_change(instance):
-    if sys.platform not in ("linux", "win32"):
-        pytest.skip("이 플랫폼에서는 ACL을 보존하는 설정 변경을 지원하지 않습니다.")
-    try:
-        configure._access_acl(instance / "voicechat.json")
-    except OSError as exc:
-        if sys.platform == "linux" and exc.errno == errno.EOPNOTSUPP:
-            pytest.skip("테스트 파일시스템에서 POSIX ACL 조회를 지원하지 않습니다.")
-        raise
-
-
 def revision(directory):
     return hashlib.sha256((directory / "voicechat.json").read_bytes()).hexdigest()
 
@@ -407,3 +395,176 @@ def test_unsupported_acl_check_refuses_changes_only(instance, monkeypatch, platf
     assert apply(instance, write_patch(instance, {}), before) == 0
     assert apply(instance, write_patch(instance, {"name": "보리"}), before) == 1
     assert revision(instance) == before
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_character_cli_round_trip_without_workers_or_settings(instance, tmp_path_factory, capsys):
+    path = instance / "character.md"
+    other = tmp_path_factory.mktemp("other-instance")
+    settings.initialize(other)
+    other_character = (other / "character.md").read_bytes()
+    (instance / "voicechat.json").unlink()
+    for name in settings.CREDENTIAL_FILES.values():
+        (instance / name).unlink()
+    original, before = configure.read_character(instance)
+    assert original == path.read_bytes() and before == hashlib.sha256(original).hexdigest()
+    args = ["--directory", str(instance), "character"]
+    assert configure.main([*args, "revision"]) == 0
+    assert capsys.readouterr().out.strip() == before
+    acl = configure._access_acl(path)
+    metadata = path.stat()
+    new = instance / "edited.MD"
+    data = ("\ufeff # 봄\r\n" + "가" * 4091 + "\r\n ").encode()
+    new.write_bytes(data)
+    after = hashlib.sha256(data).hexdigest()
+    change = [*args, "apply", "--file", str(new), "--expect"]
+    assert configure.main([*change, before.upper()]) == 0
+    assert capsys.readouterr().out.strip() == after
+    assert configure.read_character(instance) == (data, after)
+    assert configure._access_acl(path) == acl
+    assert configure._metadata(path.stat()) == configure._metadata(metadata)
+    assert configure.main([*change, after]) == 0
+    assert configure.main([*change, before]) == 1
+    assert "변경되었습니다" in capsys.readouterr().err
+    assert (other / "character.md").read_bytes() == other_character
+    assert not (instance / "voicechat.json").exists()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"", b" \r\n\t", b"\xef\xbb\xbf", b"\xffprivate-value", b"x" * 4097, b" " * 16384 + b"x"],
+    ids=["empty", "whitespace", "bom-only", "encoding", "characters", "bytes"],
+)
+def test_invalid_character_never_replaces_file_or_exposes_contents(instance, capsys, data):
+    original, before = configure.read_character(instance)
+    new = instance / "private-path.md"
+    new.write_bytes(data)
+    args = [
+        "--directory",
+        str(instance),
+        "character",
+        "apply",
+        "--file",
+        str(new),
+        "--expect",
+        before,
+    ]
+    assert configure.main(args) == 1
+    assert configure.read_character(instance) == (original, before)
+    out, err = capsys.readouterr()
+    assert not out and err
+    assert all(value not in err for value in (str(instance), new.name, "private-value"))
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_character_repair_and_extension_checks(instance, capsys):
+    path = instance / "character.md"
+    path.write_bytes(b"\xff")
+    with pytest.raises(settings.SettingsError):
+        configure.read_character(instance)
+    with pytest.raises(settings.SettingsError):
+        settings.read_settings(instance)
+    before = configure.character_revision(instance)
+    assert before == hashlib.sha256(b"\xff").hexdigest()
+    other = instance / "private.json"
+    other.write_text("private-value", encoding="utf-8")
+    args = [
+        "--directory",
+        str(instance),
+        "character",
+        "apply",
+        "--file",
+        str(other),
+        "--expect",
+        before,
+    ]
+    assert configure.main(args) == 1
+    assert path.read_bytes() == b"\xff"
+    assert "private" not in capsys.readouterr().err
+    for data in (b"x" * 4096, "\U0001f338".encode() * 4096):
+        before = configure.apply_character(instance, data, before)
+        assert configure.read_character(instance) == (data, before)
+        assert settings.read_settings(instance).character == data.decode()
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_character_edits_from_the_same_revision_preserve_one_writer(instance):
+    before = configure.character_revision(instance)
+
+    def write(data):
+        try:
+            return configure.apply_character(instance, data, before)
+        except configure.RevisionChanged:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(write, (b"one", b"two")))
+    data, after = configure.read_character(instance)
+    assert results.count(None) == 1
+    assert after in results and data in (b"one", b"two")
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_character_links_cannot_be_downloaded_or_replaced(instance, tmp_path_factory, link):
+    path = instance / "character.md"
+    private = tmp_path_factory.mktemp("other-data") / "credentials"
+    private.write_bytes(b"private-value")
+    path.unlink()
+    if link == "symlink":
+        try:
+            path.symlink_to(private)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows 심볼릭 링크 생성 권한이 필요합니다.")
+            raise
+    else:
+        path.hardlink_to(private)
+    for read in (configure.read_character, configure.character_revision):
+        with pytest.raises(settings.SettingsError):
+            read(instance)
+    with pytest.raises(settings.SettingsError):
+        configure.apply_character(
+            instance, b"new", hashlib.sha256(private.read_bytes()).hexdigest()
+        )
+    assert path.samefile(private) and private.read_bytes() == b"private-value"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 재분석 지점 검사")
+def test_character_rejects_windows_junction(instance, tmp_path_factory):
+    import _winapi
+
+    path = instance / "character.md"
+    private = tmp_path_factory.mktemp("private-directory")
+    path.unlink()
+    _winapi.CreateJunction(str(private), str(path))
+    assert path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    with pytest.raises(settings.SettingsError):
+        configure.read_character(instance)
+    with pytest.raises(settings.SettingsError):
+        configure.apply_character(instance, b"new", "0" * 64)
+    assert path.samefile(private)
+
+
+@pytest.mark.parametrize("is_download", [False, True])
+def test_character_checks_opened_file_identity(instance, monkeypatch, is_download):
+    path = instance / "character.md"
+    private = instance / "private"
+    private.write_bytes(b"private-value")
+    windows = os.name == "nt"
+    open_fd = settings._open_windows_single_file if windows else os.open
+
+    def swapped_file(filename, *args, **kwargs):
+        return open_fd(private if filename == path else filename, *args, **kwargs)
+
+    if windows:
+        monkeypatch.setattr(settings, "_open_windows_single_file", swapped_file)
+    else:
+        monkeypatch.setattr(os, "open", swapped_file)
+    with pytest.raises(settings.SettingsError, match="변경되었습니다"):
+        if is_download:
+            configure.read_character(instance)
+        else:
+            configure.apply_character(
+                instance, b"new", hashlib.sha256(private.read_bytes()).hexdigest()
+            )
+    assert private.read_bytes() == b"private-value"
