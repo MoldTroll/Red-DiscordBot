@@ -1,6 +1,7 @@
 """음성 대화 인스턴스 설정을 검사하고 지정한 버전에 부분 변경을 적용한다."""
 
 import argparse
+from contextlib import closing
 import errno
 import hashlib
 import json
@@ -10,6 +11,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 
 from filelock import FileLock
 
@@ -17,19 +19,30 @@ from redbot.core import data_manager
 
 from .budget import BudgetError, BudgetLedger, budget_directory
 from .budget_admin import budget_report
+from .character_directory import (
+    CharacterDirectory,
+    UnsupportedCharacterPlatform,
+    character_directory,
+    character_lock,
+    character_management_supported,
+    check_lock_credentials,
+)
 from .services import ServiceError
 from .settings import (
+    CREDENTIAL_FILES,
     MAX_FILE_BYTES,
     SettingsError,
     build_clients,
     build_engine,
+    credential_paths,
+    parse_character,
     read_budget_group,
     read_bounded_file,
     read_settings,
 )
 
 
-class _RevisionChanged(Exception):
+class RevisionChanged(Exception):
     """다른 작성자가 먼저 설정을 변경했다."""
 
 
@@ -50,10 +63,12 @@ def _metadata(info: os.stat_result):
     return info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)
 
 
-def _confirm(path: Path, original: bytes, metadata: os.stat_result):
-    current, info = read_bounded_file(path)
+def _confirm(path: Path, original: bytes, metadata: os.stat_result, *, single_file: bool = False):
+    current, info = read_bounded_file(path, single_file=single_file)
     if current != original or _metadata(info) != _metadata(metadata):
-        raise _RevisionChanged
+        raise RevisionChanged
+    if single_file and not os.path.samestat(info, metadata):
+        raise RevisionChanged
 
 
 _LINUX_ACL = "system.posix_acl_access"
@@ -64,6 +79,9 @@ def _access_acl(path: Path) -> bytes | None:
         import ctypes
         from ctypes import wintypes
 
+        # 파일별 EFS 키를 임시 파일로 옮길 수 없으므로 평문 바이트를 쓰기 전에 중단한다.
+        if path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_ENCRYPTED:
+            raise SettingsError("EFS로 암호화된 파일은 이 도구로 교체할 수 없습니다.")
         get_security = ctypes.WinDLL("advapi32", use_last_error=True).GetFileSecurityW
         get_security.argtypes = (
             wintypes.LPCWSTR,
@@ -73,8 +91,8 @@ def _access_acl(path: Path) -> bytes | None:
             wintypes.LPDWORD,
         )
         get_security.restype = wintypes.BOOL
-        # 소유자, 그룹, DACL(상속 및 보호 플래그 포함)을 담은 보안 설명자를 비교한다.
-        fields = 0x1 | 0x2 | 0x4
+        # 소유자, 그룹, DACL과 SACL의 필수 무결성 레이블까지 같은지 비교한다.
+        fields = 0x1 | 0x2 | 0x4 | 0x10
         needed = wintypes.DWORD()
         get_security(str(path), fields, None, 0, ctypes.byref(needed))
         if ctypes.get_last_error() != 122 or not needed.value:
@@ -107,7 +125,15 @@ def _prepare_acl(temporary: Path, acl: bytes | None):
     raise SettingsError("원본 파일의 접근 제어 목록을 보존할 수 없습니다.")
 
 
-def _replace(path: Path, data: bytes, original: bytes, metadata: os.stat_result):
+def _replace(
+    path: Path,
+    data: bytes,
+    original: bytes,
+    metadata: os.stat_result,
+    *,
+    single_file: bool = False,
+    check_directory=None,
+):
     acl = _access_acl(path)
     temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     temporary_path = Path(temporary.name)
@@ -123,23 +149,41 @@ def _replace(path: Path, data: bytes, original: bytes, metadata: os.stat_result)
             # 모드가 상속된 ACL의 마스크를 넓히기 전에 원본 ACL을 적용한다.
             _prepare_acl(temporary_path, acl)
             os.chmod(temporary_path, stat.S_IMODE(metadata.st_mode))
+            temporary_info = os.fstat(fd)
             if (
-                _metadata(os.fstat(fd)) != _metadata(metadata)
+                _metadata(temporary_info) != _metadata(metadata)
                 or _access_acl(temporary_path) != acl
             ):
                 raise SettingsError("원본 파일의 접근 권한 또는 소유권을 보존할 수 없습니다.")
             temporary.write(data)
             temporary.flush()
             os.fsync(fd)
-        _confirm(path, original, metadata)
-        if _access_acl(path) != acl:
-            raise _RevisionChanged
-        if (
-            _metadata(temporary_path.stat()) != _metadata(metadata)
-            or _access_acl(temporary_path) != acl
-        ):
-            raise SettingsError("임시 파일의 접근 권한 또는 소유권이 변경되었습니다.")
-        os.replace(temporary_path, path)
+        attempts = 11 if single_file and os.name == "nt" else 1
+        for attempt in range(1, attempts + 1):
+            _confirm(path, original, metadata, single_file=single_file)
+            if _access_acl(path) != acl:
+                raise RevisionChanged
+            if single_file:
+                current = temporary_path.lstat()
+                if current.st_nlink != 1 or not os.path.samestat(current, temporary_info):
+                    raise SettingsError("임시 파일이 변경되었습니다.")
+            if (
+                _metadata(temporary_path.stat()) != _metadata(metadata)
+                or _access_acl(temporary_path) != acl
+            ):
+                raise SettingsError("임시 파일의 접근 권한 또는 소유권이 변경되었습니다.")
+            if single_file:
+                _check_character_credentials(path, metadata)
+            if check_directory is not None:
+                check_directory()
+            try:
+                os.replace(temporary_path, path)
+                return
+            except OSError as exc:
+                if attempt == attempts or getattr(exc, "winerror", None) not in (5, 32):
+                    raise
+                # 열려 있는 Windows 읽기 핸들이 닫히기를 잠시 기다린 뒤 모든 조건을 다시 검사한다.
+                time.sleep(0.05)
     finally:
         if temporary_path.exists():
             if os.name == "nt":
@@ -155,20 +199,101 @@ def _validate(directory: Path, text_only: bool, *, values=None):
         build_clients(settings)
 
 
-def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> str:
+def _check_revision(original: bytes, expected: str) -> str:
     if len(expected) != 64 or any(c not in "0123456789abcdef" for c in expected.lower()):
         raise SettingsError("SHA-256 값이 필요합니다.")
+    revision = hashlib.sha256(original).hexdigest()
+    if revision != expected.lower():
+        raise RevisionChanged
+    return revision
+
+
+def _check_character_credentials(path: Path, metadata: os.stat_result, *, paths=None):
+    config_path = path.parent / "voicechat.json"
+    try:
+        config_info = config_path.stat()
+    except FileNotFoundError:
+        pass
+    else:
+        if os.path.samestat(metadata, config_info):
+            raise SettingsError("캐릭터 파일과 JSON 설정은 서로 다른 파일을 지정하세요.")
+    if paths is None:
+        paths = credential_paths(path.parent).values()
+    for credential in paths:
+        try:
+            credential_info = credential.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if os.path.samestat(metadata, credential_info):
+            raise SettingsError("캐릭터 파일과 인증 파일은 서로 다른 파일을 지정하세요.")
+
+
+def _read_managed_character(path: Path) -> tuple[bytes, os.stat_result]:
+    _check_character_credentials(path, path.lstat())
+    data, metadata = read_bounded_file(path, single_file=True)
+    # 읽는 동안 설정이나 인증 파일을 가리키는 링크가 바뀌면 원문과 해시를 전달하지 않는다.
+    _check_character_credentials(path, metadata)
+    return data, metadata
+
+
+def read_character(directory: Path | CharacterDirectory) -> tuple[bytes, str]:
+    """오너에게 보낼 파일의 원문과 해당 바이트의 SHA-256을 함께 반환한다."""
+    with character_directory(directory) as (pinned, _):
+        data, _ = _read_managed_character(pinned / "character.md")
+    parse_character(data)
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def character_revision(directory: Path | CharacterDirectory) -> str:
+    """내용이 잘못된 파일도 새 성격으로 교체할 수 있도록 원문의 버전을 구한다."""
+    with character_directory(directory) as (pinned, _):
+        data, _ = _read_managed_character(pinned / "character.md")
+    return hashlib.sha256(data).hexdigest()
+
+
+def apply_character(directory: Path | CharacterDirectory, data: bytes, expected: str) -> str:
+    """기존 버전이 일치할 때만 해당 인스턴스의 character.md를 교체한다."""
+    parse_character(data)
+    with character_directory(directory) as (pinned, check_directory), character_lock(pinned):
+        path = pinned / "character.md"
+        original, metadata = _read_managed_character(path)
+        revision = _check_revision(original, expected)
+        if original == data:
+            _confirm(path, original, metadata, single_file=True)
+            _check_character_credentials(path, metadata)
+            return revision
+        _replace(
+            path,
+            data,
+            original,
+            metadata,
+            single_file=True,
+            check_directory=check_directory,
+        )
+        return hashlib.sha256(data).hexdigest()
+
+
+def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> str:
     path = (directory / "voicechat.json").resolve(strict=True)
     with FileLock(str(path) + ".lock", timeout=10):
         original, metadata = read_bounded_file(path)
-        revision = hashlib.sha256(original).hexdigest()
-        if revision != expected.lower():
-            raise _RevisionChanged
+        revision = _check_revision(original, expected)
         current = _object(original)
         changes = _object(read_bounded_file(patch)[0])
         if text_only and changes.keys() - {"model", "openai_key_file", "budget_group"}:
             raise SettingsError("텍스트 전용 변경에는 model, openai_key_file, budget_group을 지정하세요.")
         updated = {**current, **changes}
+        credential_changes = {
+            field
+            for field, default in CREDENTIAL_FILES.items()
+            if field in changes and changes[field] != current.get(field, default)
+        }
+        if credential_changes and character_management_supported():
+            character = directory / "character.md"
+            configured = credential_paths(directory, updated)
+            changed_paths = [configured[field] for field in credential_changes]
+            _check_character_credentials(character, character.stat(), paths=changed_paths)
+            check_lock_credentials(directory, changed_paths)
         _validate(directory, text_only, values=updated)
         if updated == current:
             _confirm(path, original, metadata)
@@ -215,6 +340,12 @@ def main(argv=None) -> int:
     actions = parser.add_subparsers(dest="action", required=True)
     check = actions.add_parser("check", help="설정과 인증 파일 검사", allow_abbrev=False)
     actions.add_parser("revision", help="현재 voicechat.json의 SHA-256 출력")
+    character = actions.add_parser("character", help="캐릭터 성격 파일 확인 및 변경")
+    operations = character.add_subparsers(dest="operation", required=True)
+    operations.add_parser("revision", help="현재 character.md의 SHA-256 출력")
+    upload = operations.add_parser("apply", help="지정한 버전의 character.md 교체", allow_abbrev=False)
+    upload.add_argument("--file", type=Path, required=True, help="새 성격을 담은 Markdown 파일")
+    upload.add_argument("--expect", required=True, help="편집 전 character.md의 SHA-256")
     _budget_parser(actions)
     apply = actions.add_parser("apply", help="지정한 버전에 부분 변경 적용", allow_abbrev=False)
     apply.add_argument("--patch", type=Path, required=True, help="변경할 항목을 담은 JSON 파일")
@@ -234,12 +365,25 @@ def main(argv=None) -> int:
             result = "OK"
         elif args.action == "budget":
             result = _budget(args)
+        elif args.action == "character":
+            with closing(CharacterDirectory(args.directory)) as directory:
+                if args.operation == "revision":
+                    result = character_revision(directory)
+                else:
+                    if args.file.suffix.lower() != ".md":
+                        raise SettingsError("Markdown 파일이 필요합니다.")
+                    with directory.operation() as (pinned, _):
+                        character = pinned / "character.md"
+                        _check_character_credentials(character, args.file.lstat())
+                        data, source = read_bounded_file(args.file, single_file=True)
+                        _check_character_credentials(character, source)
+                    result = apply_character(directory, data, args.expect)
         else:
             result = _apply(args.directory, args.patch, args.expect, text_only=args.text_only)
-    except _RevisionChanged:
+    except RevisionChanged:
         print("설정이 변경되었습니다. 현재 버전을 확인하고 다시 시도하세요.", file=sys.stderr)
         return 1
-    except BudgetError as exc:
+    except (BudgetError, UnsupportedCharacterPlatform) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except (OSError, ValueError, ServiceError, RuntimeError, sqlite3.Error):

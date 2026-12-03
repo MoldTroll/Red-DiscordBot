@@ -13,7 +13,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from redbot.cogs.voicechat import configure, settings
+from redbot.cogs.voicechat import character_directory, configure, settings
+
+
+requires_character_management = pytest.mark.skipif(
+    not character_directory.character_management_supported(), reason="Windows·Linux 캐릭터 관리 검사"
+)
 
 
 @pytest.fixture
@@ -24,18 +29,6 @@ def instance(tmp_path):
         key.parent.mkdir(exist_ok=True)
         key.write_text("mock-private-value", encoding="utf-8")
     return tmp_path
-
-
-@pytest.fixture
-def supports_acl_change(instance):
-    if sys.platform not in ("linux", "win32"):
-        pytest.skip("이 플랫폼에서는 ACL을 보존하는 설정 변경을 지원하지 않습니다.")
-    try:
-        configure._access_acl(instance / "voicechat.json")
-    except OSError as exc:
-        if sys.platform == "linux" and exc.errno == errno.EOPNOTSUPP:
-            pytest.skip("테스트 파일시스템에서 POSIX ACL 조회를 지원하지 않습니다.")
-        raise
 
 
 def revision(directory):
@@ -323,6 +316,55 @@ def test_windows_acl_preserved_and_custom_dacl_fails_closed(instance):
     assert set(instance.iterdir()) == entries
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows EFS 보호 속성 검사")
+def test_windows_character_rejects_efs_before_creating_temporary(instance, monkeypatch):
+    path = instance / "character.md"
+    original, before = configure.read_character(instance)
+    original_stat = Path.stat
+
+    def encrypted_target(self, *args, **kwargs):
+        info = original_stat(self, *args, **kwargs)
+        if self == path and kwargs.get("follow_symlinks", True):
+            return SimpleNamespace(
+                st_file_attributes=info.st_file_attributes | stat.FILE_ATTRIBUTE_ENCRYPTED
+            )
+        return info
+
+    def reject_temporary(*args, **kwargs):
+        pytest.fail("EFS 파일의 임시 평문 파일을 생성했습니다.")
+
+    monkeypatch.setattr(Path, "stat", encrypted_target)
+    monkeypatch.setattr(configure.tempfile, "NamedTemporaryFile", reject_temporary)
+    with pytest.raises(settings.SettingsError, match="EFS"):
+        configure.apply_character(instance, b"updated", before)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 필수 무결성 레이블 검사")
+def test_windows_character_keeps_explicit_integrity_label_without_writing_temporary(
+    instance, monkeypatch
+):
+    path = instance / "character.md"
+    original, before = configure.read_character(instance)
+    inherited = configure._access_acl(path)
+    subprocess.run(
+        ["icacls.exe", str(path), "/setintegritylevel", "L"], check=True, capture_output=True
+    )
+    labeled = configure._access_acl(path)
+    assert labeled != inherited
+    create = configure.tempfile.NamedTemporaryFile
+
+    def observe_temporary(*args, **kwargs):
+        stream = create(*args, **kwargs)
+        stream.write = lambda data: pytest.fail("무결성 레이블 검사 전에 임시 파일에 썼습니다.")
+        return stream
+
+    monkeypatch.setattr(configure.tempfile, "NamedTemporaryFile", observe_temporary)
+    with pytest.raises(settings.SettingsError):
+        configure.apply_character(instance, b"updated", before)
+    assert path.read_bytes() == original and configure._access_acl(path) == labeled
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux POSIX 접근 ACL 검사")
 @pytest.mark.parametrize("inherited", [False, True])
 def test_linux_access_acl_and_inherited_default(instance, inherited):
@@ -407,3 +449,584 @@ def test_unsupported_acl_check_refuses_changes_only(instance, monkeypatch, platf
     assert apply(instance, write_patch(instance, {}), before) == 0
     assert apply(instance, write_patch(instance, {"name": "보리"}), before) == 1
     assert revision(instance) == before
+
+
+@pytest.mark.parametrize("platform", ["darwin", "freebsd14"])
+def test_unsupported_character_management_preserves_host_edits(
+    instance, monkeypatch, capsys, platform
+):
+    monkeypatch.setattr(character_directory, "sys", SimpleNamespace(platform=platform))
+    path = instance / "character.md"
+    path.write_text("호스트에서 편집한 성격", encoding="utf-8")
+    args = ["--directory", str(instance)]
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("지원하지 않는 호스트에서 관리용 핸들을 열었습니다.")
+
+    with monkeypatch.context() as handles:
+        handles.setattr(character_directory.os, "open", unexpected_open)
+        handles.setattr(character_directory, "_windows_directory", unexpected_open)
+        with pytest.raises(settings.SettingsError, match="Windows와 Linux"):
+            configure.read_character(instance)
+        for action in (["revision"], ["apply", "--file", str(path), "--expect", "0" * 64]):
+            assert configure.main([*args, "character", *action]) == 1
+            out, err = capsys.readouterr()
+            assert not out and "Windows와 Linux" in err
+
+    assert settings.read_settings(instance).character == "호스트에서 편집한 성격"
+    assert configure.main([*args, "check"]) == 0
+    assert not (instance / "character.md.lock").exists()
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_character_cli_round_trip_without_workers_or_settings(instance, tmp_path_factory, capsys):
+    path = instance / "character.md"
+    other = tmp_path_factory.mktemp("other-instance")
+    settings.initialize(other)
+    other_character = (other / "character.md").read_bytes()
+    (instance / "voicechat.json").unlink()
+    for name in settings.CREDENTIAL_FILES.values():
+        (instance / name).unlink()
+    original, before = configure.read_character(instance)
+    assert original == path.read_bytes() and before == hashlib.sha256(original).hexdigest()
+    args = ["--directory", str(instance), "character"]
+    assert configure.main([*args, "revision"]) == 0
+    assert capsys.readouterr().out.strip() == before
+    acl = configure._access_acl(path)
+    metadata = path.stat()
+    new = instance / "edited.MD"
+    data = ("\ufeff # 봄\r\n" + "가" * 4091 + "\r\n ").encode()
+    new.write_bytes(data)
+    after = hashlib.sha256(data).hexdigest()
+    change = [*args, "apply", "--file", str(new), "--expect"]
+    assert configure.main([*change, before.upper()]) == 0
+    assert capsys.readouterr().out.strip() == after
+    assert configure.read_character(instance) == (data, after)
+    assert configure._access_acl(path) == acl
+    assert configure._metadata(path.stat()) == configure._metadata(metadata)
+    assert configure.main([*change, after]) == 0
+    assert configure.main([*change, before]) == 1
+    assert "변경되었습니다" in capsys.readouterr().err
+    assert (other / "character.md").read_bytes() == other_character
+    assert not (instance / "voicechat.json").exists()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"", b" \r\n\t", b"\xef\xbb\xbf", b"\xffprivate-value", b"x" * 4097, b" " * 16384 + b"x"],
+    ids=["empty", "whitespace", "bom-only", "encoding", "characters", "bytes"],
+)
+@requires_character_management
+def test_invalid_character_never_replaces_file_or_exposes_contents(instance, capsys, data):
+    original, before = configure.read_character(instance)
+    new = instance / "private-path.md"
+    new.write_bytes(data)
+    args = [
+        "--directory",
+        str(instance),
+        "character",
+        "apply",
+        "--file",
+        str(new),
+        "--expect",
+        before,
+    ]
+    assert configure.main(args) == 1
+    assert configure.read_character(instance) == (original, before)
+    out, err = capsys.readouterr()
+    assert not out and err
+    assert all(value not in err for value in (str(instance), new.name, "private-value"))
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_character_repair_and_extension_checks(instance, capsys):
+    path = instance / "character.md"
+    path.write_bytes(b"\xff")
+    with pytest.raises(settings.SettingsError):
+        configure.read_character(instance)
+    with pytest.raises(settings.SettingsError):
+        settings.read_settings(instance)
+    before = configure.character_revision(instance)
+    assert before == hashlib.sha256(b"\xff").hexdigest()
+    other = instance / "private.json"
+    other.write_text("private-value", encoding="utf-8")
+    args = [
+        "--directory",
+        str(instance),
+        "character",
+        "apply",
+        "--file",
+        str(other),
+        "--expect",
+        before,
+    ]
+    assert configure.main(args) == 1
+    assert path.read_bytes() == b"\xff"
+    assert "private" not in capsys.readouterr().err
+    for data in (b"x" * 4096, "\U0001f338".encode() * 4096):
+        before = configure.apply_character(instance, data, before)
+        assert configure.read_character(instance) == (data, before)
+        assert settings.read_settings(instance).character == data.decode()
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_character_edits_from_the_same_revision_preserve_one_writer(instance):
+    before = configure.character_revision(instance)
+
+    def write(data):
+        try:
+            return configure.apply_character(instance, data, before)
+        except configure.RevisionChanged:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(write, (b"one", b"two")))
+    data, after = configure.read_character(instance)
+    assert results.count(None) == 1
+    assert after in results and data in (b"one", b"two")
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_character_directory_move_during_save_preserves_other_instance(tmp_path, monkeypatch):
+    directory, moved, other = (tmp_path / name for name in ("instance", "moved", "other"))
+    for target in (directory, other):
+        target.mkdir()
+        settings.initialize(target)
+    original, revision = configure.read_character(directory)
+    fsync = os.fsync
+
+    def redirect_after_flush(fd):
+        fsync(fd)
+        if os.name == "nt":
+            # Windows에서는 작업 동안 열린 디렉터리를 옮길 수 없다.
+            with pytest.raises(PermissionError):
+                directory.rename(moved)
+        else:
+            directory.rename(moved)
+            directory.symlink_to(other, target_is_directory=True)
+
+    monkeypatch.setattr(os, "fsync", redirect_after_flush)
+    if os.name == "nt":
+        configure.apply_character(directory, b"new", revision)
+        assert (directory / "character.md").read_bytes() == b"new"
+    else:
+        with pytest.raises(settings.SettingsError, match="디렉터리"):
+            configure.apply_character(directory, b"new", revision)
+        assert (moved / "character.md").read_bytes() == original
+    assert (other / "character.md").read_bytes() == original
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+@requires_character_management
+def test_character_links_cannot_be_downloaded_or_replaced(instance, tmp_path_factory, link):
+    path = instance / "character.md"
+    private = tmp_path_factory.mktemp("other-data") / "credentials"
+    private.write_bytes(b"private-value")
+    path.unlink()
+    if link == "symlink":
+        try:
+            path.symlink_to(private)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows 심볼릭 링크 생성 권한이 필요합니다.")
+            raise
+    else:
+        path.hardlink_to(private)
+    for read in (configure.read_character, configure.character_revision):
+        with pytest.raises(settings.SettingsError):
+            read(instance)
+    with pytest.raises(settings.SettingsError):
+        configure.apply_character(
+            instance, b"new", hashlib.sha256(private.read_bytes()).hexdigest()
+        )
+    assert path.samefile(private) and private.read_bytes() == b"private-value"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 재분석 지점 검사")
+def test_character_rejects_windows_junction(instance, tmp_path_factory):
+    import _winapi
+
+    path = instance / "character.md"
+    private = tmp_path_factory.mktemp("private-directory")
+    path.unlink()
+    _winapi.CreateJunction(str(private), str(path))
+    assert path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    with pytest.raises(settings.SettingsError):
+        configure.read_character(instance)
+    with pytest.raises(settings.SettingsError):
+        configure.apply_character(instance, b"new", "0" * 64)
+    assert path.samefile(private)
+
+
+@pytest.mark.parametrize("is_download", [False, True])
+@requires_character_management
+def test_character_checks_opened_file_identity(instance, monkeypatch, is_download):
+    path = instance / "character.md"
+    private = instance / "private"
+    private.write_bytes(b"private-value")
+    windows = os.name == "nt"
+    open_fd = settings._open_windows_single_file if windows else os.open
+
+    def swapped_file(filename, *args, **kwargs):
+        return open_fd(private if Path(filename).name == path.name else filename, *args, **kwargs)
+
+    if windows:
+        monkeypatch.setattr(settings, "_open_windows_single_file", swapped_file)
+    else:
+        monkeypatch.setattr(os, "open", swapped_file)
+    with pytest.raises(settings.SettingsError, match="변경되었습니다"):
+        if is_download:
+            configure.read_character(instance)
+        else:
+            configure.apply_character(
+                instance, b"new", hashlib.sha256(private.read_bytes()).hexdigest()
+            )
+    assert private.read_bytes() == b"private-value"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 읽기 핸들의 삭제 공유 검사")
+def test_character_download_detects_external_rename_while_handle_is_open(instance, monkeypatch):
+    path = instance / "character.md"
+    replacement = instance / "new.md"
+    replacement.write_bytes(b"updated")
+    original_stat = path.stat()
+    fstat = os.fstat
+
+    def replace_after_handle_check(fd):
+        metadata = fstat(fd)
+        if os.path.samestat(metadata, original_stat):
+            path.rename(instance / "previous.md")
+            os.replace(replacement, path)
+        return metadata
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", replace_after_handle_check)
+        with pytest.raises(settings.SettingsError, match="변경되었습니다"):
+            configure.read_character(instance)
+    assert configure.read_character(instance) == (
+        b"updated",
+        hashlib.sha256(b"updated").hexdigest(),
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 읽기 중 관리 명령의 원자 교체 검사")
+@pytest.mark.parametrize("read", [configure.read_character, configure.character_revision])
+def test_windows_character_writer_waits_for_open_reader(instance, monkeypatch, read):
+    path = instance / "character.md"
+    original, before = configure.read_character(instance)
+    original_stat = path.stat()
+    opened, resume_reader, writer_attempted = Event(), Event(), Event()
+    fstat, replace = os.fstat, os.replace
+
+    def pause_open_reader(fd):
+        metadata = fstat(fd)
+        if not opened.is_set() and os.path.samestat(metadata, original_stat):
+            opened.set()
+            assert resume_reader.wait(5)
+        return metadata
+
+    def watch_writer(source, destination):
+        try:
+            return replace(source, destination)
+        except PermissionError as exc:
+            assert exc.winerror in (5, 32) and destination == path
+            writer_attempted.set()
+            raise
+
+    monkeypatch.setattr(os, "fstat", pause_open_reader)
+    monkeypatch.setattr(os, "replace", watch_writer)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reader = pool.submit(read, instance)
+        try:
+            assert opened.wait(5)
+            writer = pool.submit(configure.apply_character, instance, b"updated", before)
+            assert writer_attempted.wait(5)
+            assert not writer.done()
+        finally:
+            resume_reader.set()
+        expected = (original, before) if read is configure.read_character else before
+        assert reader.result(timeout=5) == expected
+        assert writer.result(timeout=5) == hashlib.sha256(b"updated").hexdigest()
+    assert path.read_bytes() == b"updated"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 파일 교체 재시도의 충돌 검사")
+@pytest.mark.parametrize("edit", ["contents", "label", "credential"])
+def test_windows_character_rechecks_changes_before_retry(instance, monkeypatch, edit):
+    path = instance / "character.md"
+    original, before = configure.read_character(instance)
+    replace = os.replace
+    with path.open("rb") as hold:
+
+        def concurrent_edit(source, destination):
+            try:
+                replace(source, destination)
+            except PermissionError:
+                hold.close()
+                if edit == "contents":
+                    path.write_bytes(b"external")
+                elif edit == "label":
+                    subprocess.run(
+                        ["icacls.exe", str(path), "/setintegritylevel", "L"],
+                        check=True,
+                        capture_output=True,
+                    )
+                else:
+                    write_patch(instance, {"openai_key_file": path.name}, "voicechat.json")
+                raise
+
+        monkeypatch.setattr(os, "replace", concurrent_edit)
+        error = settings.SettingsError if edit == "credential" else configure.RevisionChanged
+        with pytest.raises(error):
+            configure.apply_character(instance, b"updated", before)
+    assert path.read_bytes() == (b"external" if edit == "contents" else original)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 디렉터리의 파일 생성 권한 검사")
+def test_windows_read_only_directory_allows_character_download_and_revision(instance):
+    original, before = configure.read_character(instance)
+    sid = "*S-1-1-0"
+    subprocess.run(
+        ["icacls.exe", str(instance), "/deny", f"{sid}:(WD,AD)"], check=True, capture_output=True
+    )
+    try:
+        with pytest.raises(PermissionError):
+            (instance / "denied").touch()
+        assert configure.read_character(instance) == (original, before)
+        assert configure.character_revision(instance) == before
+        assert not (instance / "character.md.lock").exists()
+    finally:
+        subprocess.run(
+            ["icacls.exe", str(instance), "/remove:d", sid], check=True, capture_output=True
+        )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 캐릭터 잠금 파일의 충돌 검사")
+@pytest.mark.parametrize("exists", [False, True])
+def test_character_refuses_lock_path_used_for_credentials(instance, exists):
+    lock_path = instance / "character.md.lock"
+    if exists:
+        lock_path.write_bytes(b"example-private-value")
+        acl = configure._access_acl(lock_path)
+    write_patch(instance, {"tts_token_file": "secrets/../character.md.lock"}, "voicechat.json")
+    original, before = configure.read_character(instance)
+    with pytest.raises(settings.SettingsError, match="인증 파일"):
+        configure.apply_character(instance, b"updated", before)
+    assert (instance / "character.md").read_bytes() == original
+    assert lock_path.exists() == exists
+    if exists:
+        assert (
+            lock_path.read_bytes() == b"example-private-value"
+            and configure._access_acl(lock_path) == acl
+        )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 캐릭터 잠금 파일 보존 검사")
+def test_character_write_keeps_preexisting_lock_file(instance):
+    lock_path = instance / "character.md.lock"
+    lock_path.write_bytes(b"unrelated document")
+    original = lock_path.stat()
+    acl = configure._access_acl(lock_path)
+    before = configure.character_revision(instance)
+    configure.apply_character(instance, b"updated", before)
+    assert lock_path.read_bytes() == b"unrelated document"
+    assert os.path.samestat(original, lock_path.stat()) and configure._access_acl(lock_path) == acl
+
+
+def assert_character_access_refused(directory, message):
+    path = directory / "character.md"
+    original = path.read_bytes()
+    before = hashlib.sha256(original).hexdigest()
+    for read in (configure.read_character, configure.character_revision):
+        with pytest.raises(settings.SettingsError, match=message):
+            read(directory)
+    with pytest.raises(settings.SettingsError, match=message):
+        configure.apply_character(directory, b"new", before)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("field", settings.CREDENTIAL_FILES)
+@pytest.mark.parametrize("absolute", [False, True])
+@requires_character_management
+def test_character_management_refuses_configured_credential(instance, field, absolute, capsys):
+    path = instance / "character.md"
+    path.write_bytes(b"example-private-value")
+    alias = str(instance / "secrets" / ".." / path.name) if absolute else path.name
+    write_patch(instance, {field: alias}, "voicechat.json")
+    assert_character_access_refused(instance, "인증 파일")
+    assert configure.main(["--directory", str(instance), "character", "revision"]) == 1
+    captured = capsys.readouterr()
+    assert not captured.out and captured.err
+    assert "example-private-value" not in captured.err and str(instance) not in captured.err
+
+
+@requires_character_management
+def test_character_management_refuses_credential_directory_alias(instance, tmp_path_factory):
+    alias = tmp_path_factory.mktemp("credential-directory") / "alias"
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(instance), str(alias))
+    else:
+        alias.symlink_to(instance, target_is_directory=True)
+    write_patch(instance, {"openai_key_file": str(alias / "character.md")}, "voicechat.json")
+    assert_character_access_refused(instance, "인증 파일")
+
+
+@pytest.mark.parametrize("link", ["hardlink", "symlink"])
+@requires_character_management
+def test_character_management_refuses_alias_from_config_file(instance, link):
+    configuration = instance / "voicechat.json"
+    character = instance / "character.md"
+    character.write_text("{}", encoding="utf-8")
+    configuration.unlink()
+    if link == "hardlink":
+        configuration.hardlink_to(character)
+    else:
+        try:
+            configuration.symlink_to(character)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows 심볼릭 링크 생성 권한이 필요합니다.")
+            raise
+    assert_character_access_refused(instance, "JSON 설정")
+
+
+@pytest.mark.parametrize("read", [configure.read_character, configure.character_revision])
+@requires_character_management
+def test_character_management_rechecks_credential_paths_after_read(instance, monkeypatch, read):
+    read_file = configure.read_bounded_file
+
+    def update_after_read(path, **options):
+        result = read_file(path, **options)
+        if path.name == "character.md":
+            write_patch(instance, {"stt_token_file": path.name}, "voicechat.json")
+        return result
+
+    monkeypatch.setattr(configure, "read_bounded_file", update_after_read)
+    with pytest.raises(settings.SettingsError, match="인증 파일"):
+        read(instance)
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_character_apply_rechecks_credential_paths_before_replacement(instance, monkeypatch):
+    character = instance / "character.md"
+    original, before = configure.read_character(instance)
+    fsync = os.fsync
+
+    def update_after_flush(fd):
+        fsync(fd)
+        write_patch(instance, {"tts_token_file": character.name}, "voicechat.json")
+
+    monkeypatch.setattr(os, "fsync", update_after_flush)
+    with pytest.raises(settings.SettingsError, match="인증 파일"):
+        configure.apply_character(instance, b"new", before)
+    assert character.read_bytes() == original
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_unavailable_credential_path_does_not_block_character_management(instance, monkeypatch):
+    (instance / "unavailable").write_bytes(b"file")
+    if os.name == "nt":
+        (instance / "character.md.lock").touch()
+    candidate = "unavailable/sub/absent.key"
+    write_patch(instance, {"openai_key_file": candidate}, "voicechat.json")
+    original, before = configure.read_character(instance)
+    assert configure.character_revision(instance) == before
+    after = configure.apply_character(instance, b"updated", before)
+    assert configure.read_character(instance) == (b"updated", after)
+
+    # 식별자를 확인할 권한이 없으면 인증 파일과 다른 파일인지 단정할 수 없다.
+    path_stat = Path.stat
+
+    def denied(path, *args, **kwargs):
+        if path.name == "absent.key":
+            raise PermissionError()
+        return path_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    for read in (configure.read_character, configure.character_revision):
+        with pytest.raises(PermissionError):
+            read(instance)
+    with pytest.raises(PermissionError):
+        configure.apply_character(instance, original, after)
+    assert (instance / "character.md").read_bytes() == b"updated"
+
+
+@pytest.mark.parametrize("field", settings.CREDENTIAL_FILES)
+@requires_character_management
+def test_json_apply_refuses_new_character_credential(instance, field, capsys):
+    before = revision(instance)
+    patch = write_patch(instance, {field: "character.md"})
+    assert apply(instance, patch, before) == 1
+    assert revision(instance) == before
+    captured = capsys.readouterr()
+    assert not captured.out and captured.err and str(instance) not in captured.err
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows 캐릭터 쓰기의 잠금 파일 검사")
+def test_json_apply_refuses_character_lock_as_credential(instance):
+    before = revision(instance)
+    lock_path = instance / "character.md.lock"
+    lock_path.write_text("mock-value", encoding="utf-8")
+    patch = write_patch(instance, {"openai_key_file": lock_path.name})
+    assert apply(instance, patch, before, "--text-only") == 1
+    assert revision(instance) == before and lock_path.read_bytes() == b"mock-value"
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_json_apply_can_fix_one_of_several_existing_credential_aliases(instance):
+    configuration = instance / "voicechat.json"
+    raw = json.loads(configuration.read_bytes())
+    raw.update(stt_token_file="character.md", openai_key_file="character.md")
+    configuration.write_text(json.dumps(raw), encoding="utf-8")
+    key_path = settings.CREDENTIAL_FILES["openai_key_file"]
+    patch = write_patch(instance, {"openai_key_file": key_path})
+    assert apply(instance, patch, revision(instance), "--text-only") == 0
+    updated = json.loads(configuration.read_bytes())
+    assert updated["stt_token_file"] == "character.md"
+    assert updated["openai_key_file"] == key_path
+
+
+@pytest.mark.parametrize("protected", ["voicechat.json", *settings.CREDENTIAL_FILES])
+@requires_character_management
+def test_character_cli_rejects_protected_markdown_source(instance, protected, monkeypatch, capsys):
+    original, revision = configure.read_character(instance)
+    source = instance / "private.md"
+    if protected == "voicechat.json":
+        source.hardlink_to(instance / "voicechat.json")
+    else:
+        source.write_bytes(b"example-private-value")
+        write_patch(instance, {protected: source.name}, "voicechat.json")
+    read_file = configure.read_bounded_file
+
+    def read_other_files(path, **options):
+        assert path != source
+        return read_file(path, **options)
+
+    monkeypatch.setattr(configure, "read_bounded_file", read_other_files)
+    args = ["--directory", str(instance), "character", "apply", "--file", str(source), "--expect"]
+    assert configure.main([*args, revision]) == 1
+    assert (instance / "character.md").read_bytes() == original
+    captured = capsys.readouterr()
+    assert not captured.out and captured.err
+    assert "example-private-value" not in captured.err and str(source) not in captured.err
+
+
+@requires_character_management
+def test_character_cli_rechecks_source_after_read(instance, monkeypatch):
+    original, revision = configure.read_character(instance)
+    source = instance / "edit.md"
+    source.write_bytes(b"example-value")
+    read_file = configure.read_bounded_file
+
+    def assign_credential_after_read(path, **options):
+        data = read_file(path, **options)
+        if path == source:
+            write_patch(instance, {"openai_key_file": source.name}, "voicechat.json")
+        return data
+
+    monkeypatch.setattr(configure, "read_bounded_file", assign_credential_after_read)
+    args = ["--directory", str(instance), "character", "apply", "--file", str(source), "--expect"]
+    assert configure.main([*args, revision]) == 1
+    assert (instance / "character.md").read_bytes() == original

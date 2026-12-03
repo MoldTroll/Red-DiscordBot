@@ -63,14 +63,76 @@ def initialize(directory: Path):
             pass
 
 
-def read_bounded_file(path: Path) -> tuple[bytes, os.stat_result]:
+def _check_single_file(info: os.stat_result):
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        raise SettingsError("다른 파일과 연결되지 않은 일반 파일이 필요합니다.")
+
+
+def _open_windows_single_file(path: Path, flags: int) -> int:
+    """검사와 열기 사이에 바뀐 재분석 지점도 따라가지 않는 읽기 핸들을 얻는다."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_file = kernel.CreateFileW
+    open_file.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    )
+    open_file.restype = wintypes.HANDLE
+    # 읽는 동안 다른 작성자가 파일을 교체할 수 있도록 삭제 공유도 허용한다.
+    share_read_write_delete = 0x1 | 0x2 | 0x4
+    # GENERIC_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = open_file(str(path), 0x80000000, share_read_write_delete, None, 3, 0x00200000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, flags)
+    except BaseException:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+
+
+def read_bounded_file(path: Path, *, single_file: bool = False) -> tuple[bytes, os.stat_result]:
     """일반 파일을 크기 한도 안에서 읽고, 읽은 파일의 메타데이터를 함께 반환한다."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
-    with os.fdopen(os.open(path, flags), "rb") as stream:
+    if single_file:
+        initial = path.lstat()
+        _check_single_file(initial)
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    fd = (
+        _open_windows_single_file(path, flags)
+        if single_file and os.name == "nt"
+        else os.open(path, flags)
+    )
+    with os.fdopen(fd, "rb") as stream:
         metadata = os.fstat(stream.fileno())
         if not stat.S_ISREG(metadata.st_mode):
             raise SettingsError("일반 파일이 필요합니다.")
+        if single_file:
+            _check_single_file(metadata)
+            if not os.path.samestat(initial, metadata):
+                raise SettingsError("검사한 파일이 변경되었습니다.")
         data = stream.read(MAX_FILE_BYTES + 1)
+        if single_file:
+            # 열린 파일과 현재 경로를 대조해 읽는 도중에 교체된 파일을 반환하지 않는다.
+            current = path.lstat()
+            _check_single_file(current)
+            if (
+                not os.path.samestat(metadata, current)
+                or metadata.st_mtime_ns != current.st_mtime_ns
+            ):
+                raise SettingsError("검사한 파일이 변경되었습니다.")
     if len(data) > MAX_FILE_BYTES:
         raise SettingsError("파일 크기가 상한을 초과했습니다.")
     return data, metadata
@@ -107,17 +169,49 @@ def read_budget_group(directory: Path) -> str:
     return _budget_group(_read_values(directory))
 
 
+def credential_paths(directory: Path, values: dict | None = None) -> dict[str, Path]:
+    """인증 파일을 열지 않고 설정에 지정된 경로와 기존 인스턴스의 기본값을 구한다."""
+    if values is None:
+        try:
+            (directory / "voicechat.json").lstat()
+        except FileNotFoundError:
+            values = {}
+        else:
+            values = _read_values(directory)
+    paths = {}
+    for field, default in CREDENTIAL_FILES.items():
+        value = values.get(field, default)
+        if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
+            raise SettingsError(f"{field}에 파일 경로를 지정하세요.")
+        paths[field] = directory / value
+    return paths
+
+
+def parse_character(data: bytes) -> str:
+    """파일 원문에서 음성·텍스트 대화가 사용할 성격 지침을 검증한다."""
+    if len(data) > MAX_FILE_BYTES:
+        raise SettingsError("character.md는 16 KiB 이하여야 합니다.")
+    try:
+        character = data.decode("utf-8-sig").strip()
+    except UnicodeError:
+        raise SettingsError("character.md는 UTF-8이어야 합니다.") from None
+    if not character or len(character) > MAX_CHARACTER_CHARS:
+        raise SettingsError(f"character.md는 1~{MAX_CHARACTER_CHARS}자여야 합니다.")
+    return character
+
+
 def read_settings(directory: Path, *, values=None) -> Settings:
     raw = _read_values(directory) if values is None else values
     if not isinstance(raw, dict):
         raise SettingsError("voicechat.json에는 JSON 객체가 필요합니다.")
-    character = _read(directory / "character.md", "character.md").strip()
+    try:
+        character = parse_character(read_bounded_file(directory / "character.md")[0])
+    except OSError:
+        raise SettingsError("character.md를 읽을 수 없습니다.") from None
     # 기존 JSON은 유지하고 추가된 경로와 그룹의 기본값만 채운다.
     raw = {**CREDENTIAL_FILES, "budget_group": "default", **raw}
     if raw.keys() != DEFAULT_SETTINGS.keys():
         raise SettingsError("voicechat.json 항목을 운영 가이드의 예시와 맞춰 주세요.")
-    if not character or len(character) > MAX_CHARACTER_CHARS:
-        raise SettingsError(f"character.md는 1~{MAX_CHARACTER_CHARS}자여야 합니다.")
     aliases = raw["aliases"]
     if not isinstance(aliases, list) or len(aliases) > 15:
         raise SettingsError("aliases에는 별칭을 최대 15개까지 지정할 수 있습니다.")
@@ -128,12 +222,6 @@ def read_settings(directory: Path, *, values=None) -> Settings:
         not isinstance(raw[k], str) or not raw[k].strip() for k in ("stt_url", "tts_url", "model")
     ):
         raise SettingsError("STT/TTS URL과 모델 이름을 확인하세요.")
-    paths = {}
-    for field in CREDENTIAL_FILES:
-        value = raw[field]
-        if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
-            raise SettingsError(f"{field}에 파일 경로를 지정하세요.")
-        paths[field] = directory / value
     return Settings(
         tuple(n.strip() for n in names),
         character,
@@ -141,7 +229,7 @@ def read_settings(directory: Path, *, values=None) -> Settings:
         raw["tts_url"],
         raw["model"],
         budget_group=_budget_group(raw),
-        **paths,
+        **credential_paths(directory, raw),
     )
 
 

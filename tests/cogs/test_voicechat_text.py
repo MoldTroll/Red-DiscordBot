@@ -160,6 +160,48 @@ async def test_character_profile_worker_independence_and_shared_reservation(chat
     chat.worker.assert_not_called()
 
 
+@pytest.mark.usefixtures("supports_acl_change")
+async def test_uploaded_character_reaches_next_mention_and_next_voice_start(
+    chat, gateway, monkeypatch
+):
+    from redbot.core import commands
+    from redbot.cogs.voicechat import voicechat as cog_module
+
+    cog, guild = chat.cog, chat.guild
+    bot = cog.bot
+    bot.owner_ids.add(chat.author.id)
+    await cog.allow.callback(cog, chat.owner, guild.id)
+    voice = MagicMock(spec=discord.VoiceChannel)
+    voice.id, voice.guild = 888, guild
+    guild.voice_client = None
+    guild.me.voice = chat.author.voice = SimpleNamespace(channel=voice)
+    ctx = SimpleNamespace(guild=guild, author=chat.author, send=AsyncMock())
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=AsyncMock()))
+    handle = SimpleNamespace(channel=voice, close=AsyncMock())
+    monkeypatch.setattr(cog._sessions, "connect_voice", AsyncMock(return_value=handle))
+    await cog.start.callback(cog, ctx)
+
+    new_profile = "별자리를 설명하는 천문학자"
+    data = new_profile.encode()
+    monkeypatch.setattr(cog_module, "_read_attachment", AsyncMock(return_value=data))
+    monkeypatch.setattr(bot, "command_prefix", AsyncMock(return_value=[f"{MENTION} "]))
+    monkeypatch.setattr(commands.Context, "send", AsyncMock())
+    upload = chat.message(f"{MENTION} voicechat character upload")
+    upload.attachments = [SimpleNamespace(filename="astronomer.md", size=len(data))]
+    await gateway(upload)
+    assert settings.read_settings(cog.directory).character == new_profile
+    assert cog._sessions.sessions[guild.id].character == PROFILE
+    chat.request.assert_not_awaited()
+    assert cog._budget.report()["totals"]["requests"] == 0
+
+    await gateway(chat.message(f"{MENTION} 오늘 볼 별자리는?"))
+    chat.request.assert_awaited_once()
+    assert new_profile in chat.request.await_args.kwargs["json"]["instructions"]
+    await cog.stop.callback(cog, ctx)
+    await cog.start.callback(cog, ctx)
+    assert cog._sessions.sessions[guild.id].character == new_profile
+
+
 async def test_voice_trigger_and_text_mention_compete_for_last_request(chat, monkeypatch):
     cog, guild = chat.cog, chat.guild
     await cog.allow.callback(cog, chat.owner, guild.id)
