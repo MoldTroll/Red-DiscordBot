@@ -90,8 +90,10 @@ def _open_windows_single_file(path: Path, flags: int) -> int:
         wintypes.HANDLE,
     )
     open_file.restype = wintypes.HANDLE
-    # GENERIC_READ, 읽기·쓰기 공유, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
-    handle = open_file(str(path), 0x80000000, 0x3, None, 3, 0x00200000, None)
+    # 읽는 동안 다른 작성자가 파일을 교체할 수 있도록 삭제 공유도 허용한다.
+    share_read_write_delete = 0x1 | 0x2 | 0x4
+    # GENERIC_READ, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = open_file(str(path), 0x80000000, share_read_write_delete, None, 3, 0x00200000, None)
     if handle == wintypes.HANDLE(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
@@ -167,6 +169,24 @@ def read_budget_group(directory: Path) -> str:
     return _budget_group(_read_values(directory))
 
 
+def credential_paths(directory: Path, values: dict | None = None) -> dict[str, Path]:
+    """인증 파일을 열지 않고 설정에 지정된 경로와 기존 인스턴스의 기본값을 구한다."""
+    if values is None:
+        try:
+            (directory / "voicechat.json").lstat()
+        except FileNotFoundError:
+            values = {}
+        else:
+            values = _read_values(directory)
+    paths = {}
+    for field, default in CREDENTIAL_FILES.items():
+        value = values.get(field, default)
+        if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
+            raise SettingsError(f"{field}에 파일 경로를 지정하세요.")
+        paths[field] = directory / value
+    return paths
+
+
 def parse_character(data: bytes) -> str:
     """파일 원문에서 음성·텍스트 대화가 사용할 성격 지침을 검증한다."""
     if len(data) > MAX_FILE_BYTES:
@@ -202,12 +222,6 @@ def read_settings(directory: Path, *, values=None) -> Settings:
         not isinstance(raw[k], str) or not raw[k].strip() for k in ("stt_url", "tts_url", "model")
     ):
         raise SettingsError("STT/TTS URL과 모델 이름을 확인하세요.")
-    paths = {}
-    for field in CREDENTIAL_FILES:
-        value = raw[field]
-        if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
-            raise SettingsError(f"{field}에 파일 경로를 지정하세요.")
-        paths[field] = directory / value
     return Settings(
         tuple(n.strip() for n in names),
         character,
@@ -215,7 +229,7 @@ def read_settings(directory: Path, *, values=None) -> Settings:
         raw["tts_url"],
         raw["model"],
         budget_group=_budget_group(raw),
-        **paths,
+        **credential_paths(directory, raw),
     )
 
 

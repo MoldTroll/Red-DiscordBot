@@ -16,6 +16,7 @@ from redbot.core.utils.chat_formatting import pagify
 
 from .budget import BudgetError, BudgetLedger, budget_directory
 from .budget_admin import budget_report, format_budget
+from .character_directory import CharacterDirectory
 from .services import ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
 from .settings import (
@@ -114,6 +115,8 @@ class VoiceChat(commands.Cog):
         )
         self._allowed = set()
         self._permissions_lock = asyncio.Lock()
+        self._character_write_lock = asyncio.Lock()
+        self._character_directory = None
         self._closing = False
         self._pending = {}
         self._text = TextMentions(self)
@@ -125,11 +128,15 @@ class VoiceChat(commands.Cog):
         self._http = None
         self._budget = None
 
+    def _initialize_files(self):
+        self._character_directory = CharacterDirectory(self.directory)
+        initialize(self.directory)
+
     async def cog_load(self):
         self.directory = cog_data_path(self)
-        await asyncio.to_thread(initialize, self.directory)
-        self._allowed.update(await self.config.allowed_guilds())
         try:
+            await _finish_before_cancellation(asyncio.to_thread(self._initialize_files))
+            self._allowed.update(await self.config.allowed_guilds())
             async with self.config.budget_identity.get_lock():
                 await _finish_before_cancellation(self._start_budget())
             self._http = aiohttp.ClientSession(
@@ -139,6 +146,8 @@ class VoiceChat(commands.Cog):
                 trace_configs=[request_trace_config()],
             )
         except BaseException:
+            if self._character_directory is not None:
+                self._character_directory.close()
             if self._budget is not None:
                 await _finish_before_cancellation(asyncio.to_thread(self._budget.close))
             raise
@@ -197,6 +206,10 @@ class VoiceChat(commands.Cog):
         finally:
             async with self._permissions_lock:
                 self._allowed.clear()
+            # 새 쓰기는 _closing으로 차단하고, 이미 시작한 파일 교체가 끝날 때까지 기다린다.
+            async with self._character_write_lock:
+                if self._character_directory is not None:
+                    self._character_directory.close()
             try:
                 if self._http:
                     await self._http.close()
@@ -260,7 +273,7 @@ class VoiceChat(commands.Cog):
         from .configure import read_character
 
         try:
-            data, revision = await asyncio.to_thread(read_character, self.directory)
+            data, revision = await asyncio.to_thread(read_character, self._character_directory)
         except SettingsError as exc:
             return await ctx.send(str(exc))
         except OSError:
@@ -302,7 +315,7 @@ class VoiceChat(commands.Cog):
         # 브라우저가 중복 다운로드 이름에 번호를 붙여도 원래 버전을 확인한다.
         tagged = re.match(r"(?:SPOILER_)?character-([0-9a-f]{64})", attachment.filename, re.I)
         try:
-            revision = await asyncio.to_thread(character_revision, self.directory)
+            revision = await asyncio.to_thread(character_revision, self._character_directory)
             if tagged and tagged[1].lower() != revision:
                 raise RevisionChanged
             self._check_open()
@@ -310,11 +323,11 @@ class VoiceChat(commands.Cog):
                 data = await _read_attachment(self._http, attachment)
             except (aiohttp.ClientError, TimeoutError):
                 return await ctx.send("첨부 파일을 받지 못했습니다. 잠시 후 다시 시도하세요.")
-            async with self._permissions_lock:
+            async with self._character_write_lock:
                 await self._require_owner(ctx)
                 self._check_open()
                 await _finish_before_cancellation(
-                    asyncio.to_thread(apply_character, self.directory, data, revision)
+                    asyncio.to_thread(apply_character, self._character_directory, data, revision)
                 )
         except RevisionChanged:
             return await ctx.send("다른 변경이 먼저 적용되었습니다. 현재 파일을 다시 내려받아 편집하세요.")

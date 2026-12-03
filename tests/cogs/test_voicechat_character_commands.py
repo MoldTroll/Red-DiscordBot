@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import os
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -9,11 +10,14 @@ import pytest
 
 from redbot.cogs import voicechat as extension
 from redbot.cogs.voicechat import configure, settings, voicechat
+from redbot.cogs.voicechat.character_directory import character_management_supported
 from redbot.core import commands, data_manager
 
 
 @pytest.fixture
 async def character_cog(red, tmp_path, monkeypatch):
+    if not character_management_supported():
+        pytest.skip("Windows·Linux 캐릭터 관리 검사")
     monkeypatch.setattr(data_manager, "config_file", tmp_path / "config.json")
     monkeypatch.setattr(data_manager, "_instance_name", "red-a")
     red.owner_ids.add(7)
@@ -144,6 +148,55 @@ async def test_arbitrary_markdown_is_scoped_and_checks_edits_during_download(
     assert (other / "character.md").read_bytes() == untouched
 
 
+@pytest.mark.parametrize("during_transfer", [False, True])
+async def test_replaced_cog_directory_cannot_expose_or_change_other_instance(
+    character_cog, monkeypatch, tmp_path, during_transfer
+):
+    cog = character_cog
+    ctx = context(cog)
+    other = tmp_path / "other-instance"
+    other.mkdir()
+    settings.initialize(other)
+    character = cog.directory / "character.md"
+    original = character.read_bytes()
+    other_file = other / "character.md"
+    other_file.write_bytes(original)
+    moved = cog.directory.with_name("original-instance")
+
+    def redirect():
+        cog.directory.rename(moved)
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(other), str(cog.directory))
+        else:
+            cog.directory.symlink_to(other, target_is_directory=True)
+
+    async def fetch(*args):
+        if during_transfer:
+            redirect()
+        return b"new"
+
+    monkeypatch.setattr(voicechat, "_read_attachment", fetch)
+    ctx.message.attachments = [attachment("new.md", 3)]
+    try:
+        if not during_transfer:
+            redirect()
+        await cog.character_upload.callback(cog, ctx)
+        await cog.character_download.callback(cog, ctx)
+        ctx.author.send.assert_not_awaited()
+        assert other_file.read_bytes() == original
+        assert (moved / "character.md").read_bytes() == original
+        assert not (other / "character.md.lock").exists()
+    finally:
+        if moved.exists():
+            if os.name == "nt" and cog.directory.exists():
+                cog.directory.rmdir()
+            elif cog.directory.is_symlink():
+                cog.directory.unlink()
+            moved.rename(cog.directory)
+
+
 async def test_character_owner_revoked_during_fetch(character_cog, monkeypatch):
     cog = character_cog
     ctx = context(cog)
@@ -185,25 +238,50 @@ async def test_old_upload_finishing_download_after_reload_is_refused(character_c
     assert (cog.directory / "character.md").read_bytes() != b"old"
 
 
-@pytest.mark.usefixtures("supports_acl_change")
-async def test_unload_waits_for_started_character_write(character_cog, monkeypatch):
+@pytest.fixture
+async def writing_character(character_cog, supports_acl_change, monkeypatch):
     cog = character_cog
     ctx = context(cog)
     ctx.message.attachments = [attachment("fresh.md", 3)]
     started, release = asyncio.Event(), Event()
     loop = asyncio.get_running_loop()
-    apply = configure.apply_character
+    replace = configure._replace
 
-    def delayed_write(*args):
+    def delayed_write(*args, **kwargs):
         loop.call_soon_threadsafe(started.set)
-        assert release.wait(5)
-        return apply(*args)
+        assert release.wait(10)
+        return replace(*args, **kwargs)
 
-    monkeypatch.setattr(configure, "apply_character", delayed_write)
+    monkeypatch.setattr(configure, "_replace", delayed_write)
     monkeypatch.setattr(voicechat, "_read_attachment", AsyncMock(return_value=b"new"))
     command = asyncio.create_task(cog.character_upload.callback(cog, ctx))
     try:
         await asyncio.wait_for(started.wait(), 3)
+        yield command, release
+    finally:
+        release.set()
+        await asyncio.gather(command, return_exceptions=True)
+
+
+async def test_revoke_completes_during_character_write(character_cog, writing_character):
+    cog = character_cog
+    command, release = writing_character
+    ctx = context(cog)
+    await asyncio.wait_for(cog.allow.callback(cog, ctx, 123), 3)
+    assert cog._is_allowed(123)
+    await asyncio.wait_for(cog.revoke.callback(cog, ctx, 123), 3)
+    assert not cog._is_allowed(123)
+    assert 123 not in await cog.config.allowed_guilds()
+    assert not command.done()
+    release.set()
+    await command
+    assert (cog.directory / "character.md").read_bytes() == b"new"
+
+
+async def test_unload_waits_for_started_character_write(character_cog, writing_character):
+    cog = character_cog
+    command, release = writing_character
+    try:
         command.cancel()
         removing = asyncio.create_task(cog.bot.remove_cog("VoiceChat"))
         async with asyncio.timeout(3):
