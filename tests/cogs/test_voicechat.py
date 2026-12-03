@@ -526,8 +526,13 @@ async def test_busy_settlement_allows_voice_shutdown_and_budget_recovery(
     report = reloaded.report()
     assert report["live"] == ["red-a"]
     totals = report["totals"]
-    assert (totals["requests"], totals["unknown_usage"], totals["pending"]) == (1, 1, 0)
-    assert totals["held_usd"] != "0"
+    assert (totals["requests"], totals["unknown_usage"], totals["pending"]) == (1, 0, 0)
+    assert (totals["input_tokens"], totals["output_tokens"], totals["unknown_cached"]) == (
+        10,
+        2,
+        1,
+    )
+    assert totals["held_usd"] == "0.000014"
     with pytest.raises(BudgetError):
         reloaded.reserve("gpt-4.1-mini", 10, 2)
 

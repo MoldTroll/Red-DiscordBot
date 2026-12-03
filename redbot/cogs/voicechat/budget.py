@@ -1,6 +1,7 @@
 """같은 호스트의 Red 인스턴스가 사용하는 월간 Responses API 원장."""
 
 import errno
+import json
 import os
 import re
 import sqlite3
@@ -9,6 +10,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 from uuid import uuid4
 
@@ -61,6 +63,29 @@ def valid_model(model):
 
 def _count(value, maximum):
     return type(value) is int and 0 <= value <= maximum
+
+
+def _usage(model, inputs, outputs, cached, standard, writes):
+    model = model if valid_model(model) else None
+    standard = standard if type(standard) is bool else None
+    if not all(_count(n, 2**31 - 1) for n in (inputs, outputs)) or (
+        cached is not None and not _count(cached, inputs)
+    ):
+        return (model, None, None, None, standard, None)
+    if (
+        isinstance(writes, (tuple, list))
+        and len(writes) == 2
+        and all(_count(n, inputs) for n in writes)
+        and sum(writes) + (cached or 0) <= inputs
+    ):
+        writes = tuple(writes)
+    else:
+        writes = None
+    return (model, inputs, outputs, cached, standard, writes)
+
+
+def _usage_bytes(usage):
+    return json.dumps(usage, separators=(",", ":")).encode("ascii")
 
 
 def _money(value, maximum):
@@ -206,7 +231,6 @@ class BudgetLedger:
         self._run = None
         self._presence = None
         self._settlement_lock = Lock()
-        self._settlements = {}
         mode = "rwc" if allow_create else "rw"
         with closing(self._connect(mode)) as db:
             with db:
@@ -263,17 +287,72 @@ class BudgetLedger:
                 if self._read_generation(db) != self.generation:
                     raise BudgetError(_RESTORE)
                 self._check_started(db)
-                # 호출 태스크가 취소돼도 살아 있는 Cog가 수신한 사용량은 다음 거래에서 확정한다.
-                with self._settlement_lock:
-                    pending = self._settlements.copy()
-                for ticket, usage in pending.items():
-                    self._finish(db, ticket, *usage)
+                receipts = self._recover_settlements(db)
                 yield db
-            # 커밋이 실패한 경우 같은 정산을 재시도할 수 있게 원본을 남긴다.
-            with self._settlement_lock:
-                for ticket, usage in pending.items():
-                    if self._settlements.get(ticket) is usage:
-                        del self._settlements[ticket]
+            # 롤백한 거래는 표식을 남긴다. 커밋 뒤에 중단되더라도 완료된 예약은 다시 정산되지 않는다.
+            for receipt in receipts:
+                try:
+                    receipt.unlink(missing_ok=True)
+                except OSError:
+                    # 이미 커밋한 예약은 호출자에게 돌려주고, 파일 삭제는 다음 거래에서 재시도한다.
+                    pass
+
+    def _save_settlement(self, ticket, usage):
+        receipt = self.directory / f"{self.generation}.{self.group}.{self._run}.{ticket}.usage"
+        # 실행 ID마다 작성자가 하나다. 같은 실행에서 재시도해도 처음 게시한 결과를 유지한다.
+        with self._settlement_lock:
+            if receipt.exists():
+                return
+            temporary = NamedTemporaryFile(dir=self.directory, suffix=".tmp", delete=False)
+            try:
+                with temporary:
+                    temporary.write(_usage_bytes(usage))
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+                os.replace(temporary.name, receipt)
+                if os.name == "posix":
+                    directory_fd = os.open(self.directory, os.O_RDONLY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+            finally:
+                Path(temporary.name).unlink(missing_ok=True)
+
+    def _recover_settlements(self, db):
+        receipts = []
+        prefix = f"{self.generation}.{self.group}."
+        for path in self.directory.glob(prefix + "*.usage"):
+            ids = path.stem.removeprefix(prefix).split(".")
+            if len(ids) != 2 or not all(_valid_id(v) for v in ids):
+                continue
+            run, ticket = ids
+            row = self._pending_call(db, ticket, run)
+            if row is None:
+                receipts.append(path)
+                continue
+            try:
+                flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+                with os.fdopen(os.open(path, flags | getattr(os, "O_BINARY", 0)), "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise BudgetError("보류된 예산 정산 표식은 일반 파일이어야 합니다.")
+                    data = stream.read(513)
+            except FileNotFoundError:
+                continue
+            try:
+                if len(data) > 512:
+                    raise ValueError
+                fields = json.loads(data)
+                if not isinstance(fields, list) or len(fields) != 6:
+                    raise ValueError
+                usage = _usage(*fields)
+                if _usage_bytes(usage) != data:
+                    raise ValueError
+            except (ValueError, RecursionError):
+                raise BudgetError("보류된 예산 정산 표식을 확인하세요.") from None
+            self._finish(db, row, *usage)
+            receipts.append(path)
+        return receipts
 
     def _lock_path(self, run):
         return self.directory / f"live-{run}.lock"
@@ -403,8 +482,6 @@ class BudgetLedger:
         finally:
             self._presence.close()
             self._presence = None
-            with self._settlement_lock:
-                self._settlements.clear()
             # 행이 남았다면 그 행을 회수한 프로세스만 잠금 파일을 지운다.
             if unregistered:
                 self._lock_path(self._run).unlink(missing_ok=True)
@@ -556,47 +633,29 @@ class BudgetLedger:
         standard_tier=None,
         writes=None,
     ):
-        usage = (
-            self._run,
-            model,
-            input_tokens,
-            output_tokens,
-            cached_tokens,
-            standard_tier,
-            writes,
-        )
+        if not _valid_id(ticket) or not _valid_id(self._run):
+            raise BudgetError("유효한 요청 예약이 없습니다.")
+        usage = _usage(model, input_tokens, output_tokens, cached_tokens, standard_tier, writes)
         try:
             with self._write(timeout=_FINALIZE_TIMEOUT) as db:
-                self._finish(db, ticket, *usage)
+                row = self._pending_call(db, ticket, self._run)
+                if row is not None:
+                    self._finish(db, row, *usage)
         except sqlite3.OperationalError as exc:
             if is_busy(exc):
-                with self._settlement_lock:
-                    self._settlements.setdefault(ticket, usage)
+                self._save_settlement(ticket, usage)
             raise
 
-    def _finish(
-        self,
-        db,
-        ticket,
-        run,
-        model,
-        input_tokens,
-        output_tokens,
-        cached_tokens,
-        standard_tier,
-        writes,
-    ):
-        row = db.execute(
-            "SELECT * FROM calls WHERE ticket=? AND run=? AND state='pending'",
-            (ticket, run),
+    def _pending_call(self, db, ticket, run):
+        return db.execute(
+            "SELECT * FROM calls WHERE ticket=? AND run=? AND grp=? AND state IN ('pending','interrupted')",
+            (ticket, run, self.group),
         ).fetchone()
-        if row is None:
-            return
-        actual = model if valid_model(model) else None
-        counts = all(_count(v, 2**31 - 1) for v in (input_tokens, output_tokens))
-        if not counts or (cached_tokens is not None and not _count(cached_tokens, input_tokens)):
-            input_tokens = output_tokens = cached_tokens = None
-            counts = False
+
+    def _finish(
+        self, db, row, actual, input_tokens, output_tokens, cached_tokens, standard_tier, writes
+    ):
+        counts = input_tokens is not None
         cost, hold = None, row["hold"]
         prices = self._rates(db, row["revision"])
         requested = row["requested_model"]
@@ -634,7 +693,7 @@ class BudgetLedger:
                 cached_tokens,
                 cost,
                 hold,
-                ticket,
+                row["ticket"],
             ),
         )
 
