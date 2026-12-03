@@ -15,6 +15,7 @@ import pytest
 
 from redbot.cogs import voicechat
 from redbot.cogs.voicechat import services
+from redbot.cogs.voicechat.budget import BudgetError, BudgetLedger
 from redbot.cogs.voicechat.services import CharacterEngine, Reply, ServiceError, Turn, WorkerClient
 from redbot.core import data_manager
 
@@ -219,8 +220,6 @@ async def test_denial_or_invalid_input_never_sends(monkeypatch):
 async def test_standard_tier_write_pricing_uses_reported_ttl(
     tmp_path, monkeypatch, tier, breakdown, cost, hold, unpriced
 ):
-    from redbot.cogs.voicechat.budget import BudgetLedger
-
     ledger = BudgetLedger(tmp_path / "budget")
     ledger.start("example", {"month": "", "used": 0, "limit": 10})
     try:
@@ -261,8 +260,6 @@ async def test_standard_tier_write_pricing_uses_reported_ttl(
 
 
 def test_dollar_admission_covers_expensive_writes_and_unknown_models(tmp_path):
-    from redbot.cogs.voicechat.budget import BudgetError, BudgetLedger
-
     ledger = BudgetLedger(tmp_path / "budget")
     ledger.start("example", {"month": "", "used": 0, "limit": 10})
     try:
@@ -313,8 +310,6 @@ async def test_cancel_during_reservation_releases_unsent_call(monkeypatch):
 
 
 async def test_refused_connection_releases_request_and_dollar_reservation(tmp_path, monkeypatch):
-    from redbot.cogs.voicechat.budget import BudgetLedger
-
     ledger = BudgetLedger(tmp_path / "budget")
     ledger.start("example", {"limit": 1, "month": "", "used": 0})
     try:
@@ -568,8 +563,6 @@ async def test_cog_checks_month_and_permission_after_dns(network_cog, monkeypatc
 
 @pytest.mark.parametrize("sent", [True, False])
 async def test_known_settlement_retries_after_sqlite_writer_releases(tmp_path, monkeypatch, sent):
-    from redbot.cogs.voicechat.budget import BudgetLedger
-
     ledger = BudgetLedger(tmp_path / "budget")
     ledger.start("example", {"limit": 1, "month": "", "used": 0})
     connect = sqlite3.connect

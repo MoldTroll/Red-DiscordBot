@@ -36,6 +36,7 @@
 - SQLite 쓰기 경합이 취소된 요청보다 오래 지속된 상태에서 작성한 Cog를 유지하거나 정상 언로드했다. 별도 프로세스의 CLI가 두 경우 모두 입력 55·출력 180토큰과 설정 단가 적용액 0.000825 USD를 복구했다. 같은 세대의 이전 스냅샷에 예약 자체가 없으면 표식이 사용량을 되살리지 않았다.
 - 연속 두 달에 걸친 권한 검사와 새 달 마지막 슬롯, CLI 작업 중 원장 교체, 처리 등급 및 30분·12시간 캐시 쓰기별 정산도 대역으로 확인했다.
 - 실제 Cog의 HTTP 세션과 루프백 서버에서 DNS 조회, 연결 풀, TLS 핸드셰이크 중 취소·타임아웃 시 횟수와 달러 예약이 반환됐다. 서버가 POST를 받은 후 연결이 중단된 경우에는 두 예약을 유지했다. DNS 대기 중 월이 바뀐 경우 새 달에 여유가 있을 때만 서버가 POST 하나를 받았다.
+- Core의 확장 로드 검사를 먼저 실행한 뒤에도 캐릭터 엔진과 원장이 같은 모듈의 예외를 사용하도록 서비스 테스트의 import를 정리했다. 순서를 바꿔 실행한 로드·처리 등급 검사 7개가 통과했다.
 - Windows에서 `python -m pytest -p redbot.pytest tests/cogs tests/test_voicechat_session.py tests/core/test_config.py tests/core/test_info.py tools/voice_services/test_service_stt.py tools/voice_services/tests/test_service_tts.py` 실행 결과는 477개 통과, 5개 건너뜀, 하위 검사 64개 통과다. 건너뛴 항목은 Unix 소켓 1개, Linux 실제 POSIX ACL 2개, 선택형 추론 환경 2개다. Red pytest 플러그인을 자동 등록한 환경에서는 `-p redbot.pytest`를 생략한다.
 - Windows에서는 실제 NTFS의 상속 DACL을 유지한 저장, 명시적 DACL과 파일 잠금으로 실패했을 때 원본 보존을 확인했다. Linux의 ACL 복사·상속 제거·실패 처리는 대역으로 검사했다.
 - 전송 PR #7의 `5fde19d8`과 `V3/develop`의 두 워커를 함께 둔 시험에서 교차 경로 5개와 전송 연결 회귀 30개가 통과했다. 수정 전 실패했던 재입장과 중지 후 재입장 모두 소유 연결만 정리했다. 복구 후 loopback HTTP로 STT, 모의 Responses 요청 한 번, TTS를 거쳐 WAV 재생과 월 예약 한 번을 확인했다. 일반 Discord 연결, Lavalink 플레이어, 정상 VoiceChat 핸들은 그대로 유지됐다. 별도 회귀에서는 discord.py의 실제 음성 상태 캐시를 사용해 이전 퇴장 확인이 워커 상태 검사 중, 연결 중, 핸들 반환 후에 전달되는 세 경우와 새 연결의 실제 이동·퇴장을 조합해 6개 시나리오를 검증했다.
