@@ -26,9 +26,9 @@ NOTICE = (
 )
 
 
-async def _finish_config_write(write):
-    # 호출자가 취소되어도 저장 작업이 끝날 때까지 호출부의 잠금을 유지한다.
-    task = asyncio.create_task(write)
+async def _finish_before_cancellation(operation):
+    # 취소가 반복돼도 이미 시작한 저장·정리가 끝난 뒤 호출자에게 취소를 전달한다.
+    task = asyncio.ensure_future(operation)
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -38,7 +38,7 @@ async def _finish_config_write(write):
             except asyncio.CancelledError:
                 continue
         if not task.cancelled() and (error := task.exception()) is not None:
-            log.error("취소된 설정 작업의 저장 실패 (%s)", type(error).__name__)
+            log.error("호출자가 취소된 뒤 작업을 마치지 못했습니다 (%s)", type(error).__name__)
         raise
 
 
@@ -94,6 +94,9 @@ class VoiceChat(commands.Cog):
         text_tasks = self._text.forget()
         for cancelled in self._pending.values():
             cancelled.set()
+        await _finish_before_cancellation(self._close_resources(text_tasks))
+
+    async def _close_resources(self, text_tasks):
         try:
             await asyncio.gather(*text_tasks, return_exceptions=True)
             await self._sessions.close()
@@ -105,7 +108,9 @@ class VoiceChat(commands.Cog):
 
     async def red_delete_data_for_user(self, *, user_id, **kwargs):
         """참여자의 말이나 그 내용을 인용한 답변이 남을 수 있는 텍스트 문맥을 지운다."""
-        await asyncio.gather(*self._text.forget(user_id=user_id), return_exceptions=True)
+        tasks = self._text.forget(user_id=user_id)
+        if tasks:
+            await _finish_before_cancellation(asyncio.gather(*tasks, return_exceptions=True))
 
     async def _reserve_request(self):
         # 응답 시간 초과나 취소도 사용량에 포함되도록 요청을 보내기 전에 사용 횟수를 올린다.
@@ -122,7 +127,7 @@ class VoiceChat(commands.Cog):
             if reserved:
                 budget["used"] += 1
             if new_month or reserved:
-                await _finish_config_write(group.set(budget))
+                await _finish_before_cancellation(group.set(budget))
             return reserved
 
     async def _can_process(self, channel):
@@ -169,7 +174,7 @@ class VoiceChat(commands.Cog):
                 await self.config.allowed_guilds.set(sorted(self._allowed | {guild_id}))
                 self._allowed.add(guild_id)
 
-            await _finish_config_write(save_allowance())
+            await _finish_before_cancellation(save_allowance())
         await ctx.send(f"서버 {guild_id}에서 텍스트 멘션과 음성 대화를 허용했습니다.")
 
     @voicechat.command()
@@ -188,7 +193,7 @@ class VoiceChat(commands.Cog):
                 self._cancel_start(guild_id)
                 stopping = asyncio.create_task(self._sessions.stop(guild_id))
                 try:
-                    await _finish_config_write(
+                    await _finish_before_cancellation(
                         self.config.allowed_guilds.set(sorted(self._allowed))
                     )
                     saved = True
@@ -221,7 +226,7 @@ class VoiceChat(commands.Cog):
             budget = await group()
             if requests is not None and requests != budget["limit"]:
                 budget["limit"] = requests
-                await _finish_config_write(group.set(budget))
+                await _finish_before_cancellation(group.set(budget))
             month = datetime.now(timezone.utc).strftime("%Y-%m")
             used = budget["used"] if budget["month"] == month else 0
             count = budget["limit"]
@@ -305,8 +310,8 @@ class VoiceChat(commands.Cog):
         await ctx.send("이 서버의 음성 대화 수신을 중지했습니다.")
 
     @commands.Cog.listener()
-    async def on_message(self, message):
-        await self._text.handle(message)
+    async def on_unhandled_message(self, ctx):
+        await self._text.handle(ctx.message)
 
     @commands.Cog.listener("on_thread_join")
     @commands.Cog.listener("on_thread_remove")

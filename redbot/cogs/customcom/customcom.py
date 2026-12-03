@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import re
 import random
 from datetime import datetime, timedelta, timezone
@@ -636,7 +637,8 @@ class CustomCommands(commands.Cog):
             await ctx.send(box(p, lang="yaml"))
 
     @commands.Cog.listener()
-    async def on_message_without_command(self, message):
+    async def on_red_message_command(self, ctx):
+        message = ctx.message
         is_private = message.guild is None
 
         # user_allowed check, will be replaced with self.bot.user_allowed or
@@ -652,8 +654,6 @@ class CustomCommands(commands.Cog):
         if await self.bot.cog_disabled_in_guild(self, message.guild):
             return
 
-        ctx = await self.bot.get_context(message)
-
         if ctx.prefix is None:
             return
 
@@ -661,17 +661,21 @@ class CustomCommands(commands.Cog):
             raw_response, cooldowns = await self.commandobj.get(
                 message=message, command=ctx.invoked_with
             )
-            if isinstance(raw_response, list):
-                raw_response = random.choice(raw_response)
-            elif isinstance(raw_response, str):
-                pass
-            else:
-                raise NotFound()
+        except CCError:
+            return
+        if isinstance(raw_response, list):
+            raw_response = random.choice(raw_response)
+        elif not isinstance(raw_response, str):
+            return True
+        try:
             if cooldowns:
                 self.test_cooldowns(ctx, ctx.invoked_with, cooldowns)
         except CCError:
-            return
+            return True
 
+        # 등록 명령의 오류 처리기에 전달된 컨텍스트와 읽기 위치를 보존한다.
+        ctx = copy.copy(ctx)
+        ctx.view = copy.copy(ctx.view)
         # wrap the command here so it won't register with the bot
         fake_cc = commands.command(name=ctx.invoked_with)(self.cc_callback)
         fake_cc.params = self.prepare_args(raw_response)
@@ -681,6 +685,7 @@ class CustomCommands(commands.Cog):
         await self.bot.invoke(ctx)
         if not ctx.command_failed:
             await self.cc_command(*ctx.args, **ctx.kwargs, raw_response=raw_response)
+        return True
 
     async def cc_callback(self, *args, **kwargs) -> None:
         """

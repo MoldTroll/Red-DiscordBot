@@ -10,7 +10,7 @@ import discord
 
 from redbot.core import _downloader, data_manager
 from redbot.core._cli import parse_cli_flags
-from redbot.core.bot import Red
+from redbot.core.bot import Red, init_events
 
 
 def test_voicechat_extension_lifecycle(tmp_path):
@@ -53,23 +53,35 @@ async def ask(red, cog):
     msg = discord.Message(
         state=red._connection,
         channel=channel,
-        data={"type": 0, "id": "100000000000000002", "content": f"<@{guild.me.id}> 안녕?"},
+        data={
+            "type": 0,
+            "id": str(discord.utils.time_snowflake(discord.utils.utcnow())),
+            "content": f"<@{guild.me.id}> 안녕?",
+        },
     )
     msg.author = MagicMock(spec=discord.Member)
     msg.author.id, msg.author.guild, msg.author.bot = 7, guild, False
     guild.get_member.return_value = msg.author
     msg.mentions = [guild.me]
     sent = asyncio.Event()
-    channel.send = AsyncMock(side_effect=lambda *args, **kwargs: sent.set())
+    posted = MagicMock(spec=discord.Message)
+
+    async def post(*args, **kwargs):
+        sent.set()
+        return posted
+
+    channel.send = AsyncMock(side_effect=post)
     reply = Reply("반가워요!", "happy")
     with patch(
         "redbot.cogs.voicechat.settings.CharacterEngine.respond", return_value=reply
     ) as respond:
         red.dispatch("message", msg)
         await asyncio.wait_for(sent.wait(), 5)
+        await asyncio.wait_for(asyncio.gather(*cog._text._active), 5)
         character, turns = respond.await_args.args
         assert character == "다정한 사서" and [turn.text for turn in turns] == ["안녕?"]
     assert channel.send.await_args.args == (reply.text,)
+    posted.delete.assert_not_awaited()
     assert (await cog.config.budget())["used"] == 1
 
 
@@ -85,12 +97,13 @@ async def boot(directory, stage):
     await red._async_setup_hook()
     await _downloader._init(red)
     await red._pre_connect()
+    init_events(red, red._cli_flags)
     cog_dir = data_manager.cog_data_path() / "VoiceChat"
     try:
         if stage in ("new", "unloaded"):
             assert await red._config.packages() == []
             assert red.get_cog("VoiceChat") is None and red.get_command("voicechat") is None
-            assert not red.extra_events.get("on_message")
+            assert not red.extra_events.get("on_unhandled_message")
             assert "redbot.cogs.voicechat" not in sys.modules
         if stage == "new":
             assert not cog_dir.exists()

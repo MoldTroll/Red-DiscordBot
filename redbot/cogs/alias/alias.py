@@ -468,7 +468,8 @@ class Alias(commands.Cog):
         await self.paginate_alias_list(ctx, global_aliases)
 
     @commands.Cog.listener()
-    async def on_message_without_command(self, message: discord.Message):
+    async def on_red_message_command(self, ctx: commands.Context):
+        message = ctx.message
         if message.guild is not None:
             if await self.bot.cog_disabled_in_guild(self, message.guild):
                 return
@@ -487,3 +488,4 @@ class Alias(commands.Cog):
 
         if alias:
             await self.call_alias(message, prefix, alias)
+            return True

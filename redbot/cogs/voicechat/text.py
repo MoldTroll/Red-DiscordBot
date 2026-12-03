@@ -61,10 +61,14 @@ async def _is_thread_member(thread, user_id):
     return member.id == user_id
 
 
-def _red_policy_inputs(message):
-    # Red가 멤버의 역할로 차단 목록을, 채널 관리 권한으로 ignore 예외를 판단한다.
-    perms = message.channel.permissions_for(message.author)
+def _red_policy_inputs(bot, message):
+    # 스레드의 무시 여부는 그 부모 채널과 부모의 카테고리 설정도 따른다.
+    channel = message.channel
+    perms = channel.permissions_for(message.author)
     return (
+        channel.id,
+        bot._ignored_cache.message_channel_scope(channel),
+        message.author.id in bot.owner_ids,
         tuple(message.author._roles),
         message.guild.owner_id,
         perms.manage_guild,
@@ -183,7 +187,8 @@ class TextMentions:
 
     async def _permitted(self, message, uncached_author, history_used=False):
         bot = self.cog.bot
-        if await bot.cog_disabled_in_guild(self.cog, message.guild):
+        revision = bot._message_policy_revision(message.guild)
+        if revision is None or await bot.cog_disabled_in_guild(self.cog, message.guild):
             return False
         if not self._discord_permitted(message, uncached_author, history_used):
             return False
@@ -192,43 +197,15 @@ class TextMentions:
             # 원본 이벤트는 보존하고 Red의 역할별 차단·무시 판정에는 현재 멤버를 전달한다.
             message = copy.copy(message)
             message.author = author
-        policy_inputs = _red_policy_inputs(message)
+        policy_inputs = _red_policy_inputs(bot, message)
         return (
             await bot.message_eligible_as_command(message)
+            and not await bot.cog_disabled_in_guild(self.cog, message.guild)
+            and bot._message_policy_revision(message.guild) == revision
             and self._discord_permitted(message, uncached_author, history_used)
             and (message.guild.get_member(author.id) or uncached_author) is author
-            and _red_policy_inputs(message) == policy_inputs
+            and _red_policy_inputs(bot, message) == policy_inputs
         )
-
-    async def _is_command(self, message):
-        bot = self.cog.bot
-        ctx = await bot._get_command_context(message)
-        if ctx.valid:
-            return True
-        # Alias와 CustomCommands는 등록 명령이 없어도 독립적으로 메시지를 처리한다.
-        alias = bot.get_cog("Alias")
-        if alias and not await bot.cog_disabled_in_guild(alias, message.guild):
-            try:
-                prefix = await alias.get_prefix(message)
-            except ValueError:
-                pass
-            else:
-                name = message.content[len(prefix) :].split(" ", 1)[0]
-                if await alias._aliases.get_alias(message.guild, name):
-                    return True
-        custom = bot.get_cog("CustomCommands")
-        if (
-            custom
-            and ctx.prefix
-            and ctx.invoked_with
-            and not await bot.cog_disabled_in_guild(custom, message.guild)
-        ):
-            return bool(
-                await custom.config.guild(message.guild).commands.get_raw(
-                    ctx.invoked_with, default=None
-                )
-            )
-        return False
 
     async def handle(self, message):
         if message.guild is None or not self.cog._is_allowed(message.guild.id):
@@ -286,7 +263,7 @@ class TextMentions:
             return await permitted(history_used)
 
         try:
-            if not await permitted() or await self._is_command(message):
+            if not await permitted():
                 return
             self._expire(key, room)
             if private_thread is not None and not room.history:

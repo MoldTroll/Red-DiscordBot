@@ -19,13 +19,13 @@ REPLY = Reply("여기에 있어요. @everyone <@&100000000000000011>", "happy")
 
 
 @pytest.fixture
-async def chat(red, monkeypatch):
+async def chat(red, empty_guild, monkeypatch):
     red.owner_ids.add(7)
     owner = SimpleNamespace(author=discord.Object(id=7), send=AsyncMock())
     await voicechat.setup(red)
     cog = red.get_cog("VoiceChat")
     guild = MagicMock(spec=discord.Guild)
-    guild.id, guild.owner_id, guild.unavailable = 123, 7, False
+    guild.id, guild.owner_id, guild.unavailable = empty_guild.id, 7, False
     guild.me = MagicMock(spec=discord.Member)
     guild.me.id, guild.me.bot = BOT_ID, True
     monkeypatch.setattr(red._connection, "user", guild.me)
@@ -97,7 +97,7 @@ async def chat(red, monkeypatch):
 
 async def test_character_profile_worker_independence_and_shared_reservation(chat):
     cog = chat.cog
-    ask = cog.on_message
+    ask = cog._text.handle
     await ask(chat.message(f"{MENTION} 아직 허용되기 전"))
     chat.respond.assert_not_awaited()
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
@@ -168,7 +168,7 @@ async def test_only_an_explicit_human_question_is_accepted(chat, case):
         msg.guild = None
     elif case == "system":
         msg.type = discord.MessageType.pins_add
-    await chat.cog.on_message(msg)
+    await chat.cog._text.handle(msg)
     chat.respond.assert_not_awaited()
     chat.channel.send.assert_not_awaited()
     assert (await chat.cog.config.budget())["used"] == 0
@@ -185,7 +185,7 @@ async def test_only_delivered_conversation_in_same_channel_or_thread_is_recalled
         (chat.thread, f"<@{OTHER_ID}> 다른 봇 대화"),
         (chat.thread, f"{MENTION} 스레드 후속 질문"),
     ):
-        await cog.on_message(chat.message(content, target=target))
+        await cog._text.handle(chat.message(content, target=target))
     assert chat.respond.await_count == 4
     for call, first in zip(chat.respond.await_args_list[:3], ["부모 채널", "스레드 첫 질문", "이웃 스레드"]):
         assert [turn.text for turn in call.args[1]] == [first]
@@ -241,7 +241,7 @@ async def test_red_policy_and_discord_permissions_precede_paid_request(chat, cas
         }[case]
         setattr(channel.permissions_for.return_value, permission, False)
     try:
-        await cog.on_message(chat.message(f"{MENTION} 확인", target=channel))
+        await cog._text.handle(chat.message(f"{MENTION} 확인", target=channel))
         chat.respond.assert_not_awaited()
         channel.send.assert_not_awaited()
         assert (await cog.config.budget())["used"] == 0
@@ -307,7 +307,7 @@ async def test_private_thread_gateway_sync_removal_and_rejoin(chat, monkeypatch)
 
     def ask(text):
         thread = guild.get_thread(chat.thread.id)
-        return cog.on_message(chat.message(f"{MENTION} {text}", target=thread))
+        return cog._text.handle(chat.message(f"{MENTION} {text}", target=thread))
 
     await cog.allow.callback(cog, chat.owner, guild.id)
     await gateway(state.parse_thread_list_sync, sync)
@@ -391,7 +391,7 @@ async def test_private_thread_requester_departure_without_thread_member_cache(
         dispatch.reset_mock()
 
     def ask(target, text):
-        return cog.on_message(chat.message(f"{MENTION} {text}", target=target))
+        return cog._text.handle(chat.message(f"{MENTION} {text}", target=target))
 
     await cog.allow.callback(cog, chat.owner, guild.id)
     await ask(thread, "기존 질문")
@@ -448,26 +448,16 @@ async def test_private_thread_lookup_only_for_permitted_questions_and_current_me
 
     thread.fetch_member.side_effect = lookup
     question = chat.message(f"{MENTION} 질문", target=thread)
-    await cog.on_message(question)
+    await cog._text.handle(question)
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
     monkeypatch.setattr(cog.bot, "command_prefix", [f"{MENTION} "])
-    await cog.on_message(chat.message(f"{MENTION} voicechat", target=thread))
     await cog.bot.add_to_blacklist([chat.author.id], guild=chat.guild)
     try:
-        await cog.on_message(question)
+        await cog._text.handle(question)
     finally:
         await cog.bot.remove_from_blacklist([chat.author.id], guild=chat.guild)
-    with monkeypatch.context() as changed:
-
-        async def lose_permission(_):
-            thread.permissions_for.return_value.send_messages_in_threads = False
-            return False
-
-        changed.setattr(cog._text, "_is_command", lose_permission)
-        await cog.on_message(question)
-        thread.permissions_for.return_value.send_messages_in_threads = True
     thread.fetch_member.assert_not_awaited()
-    pending = asyncio.create_task(cog.on_message(question))
+    pending = asyncio.create_task(cog._text.handle(question))
     await asyncio.wait_for(entered.wait(), 3)
     await cog.on_thread_membership_change(thread)
     release.set()
@@ -531,7 +521,7 @@ async def test_private_thread_author_checks_without_members_intent(
     thread.fetch_member.side_effect = lookup
     chat.respond.side_effect = generate
     thread.send.side_effect = post
-    pending = asyncio.create_task(cog.on_message(chat.message(f"{MENTION} 질문", target=thread)))
+    pending = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 질문", target=thread)))
     try:
         if stage:
             await asyncio.wait_for(started.wait(), 3)
@@ -563,7 +553,7 @@ async def test_private_thread_author_lookup_rechecks_current_access(chat, monkey
         return chat.author
 
     thread.fetch_member.side_effect = lookup
-    pending = asyncio.create_task(cog.on_message(chat.message(f"{MENTION} 질문", target=thread)))
+    pending = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 질문", target=thread)))
     try:
         await asyncio.wait_for(entered.wait(), 3)
         if change == "discord_permission":
@@ -583,7 +573,7 @@ async def test_private_thread_author_lookup_rechecks_current_access(chat, monkey
 async def test_revoke_and_reallow_discards_pending_reply_and_history(chat):
     cog = chat.cog
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
-    await cog.on_message(chat.message(f"{MENTION} 이전 대화"))
+    await cog._text.handle(chat.message(f"{MENTION} 이전 대화"))
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def delayed(*args):
@@ -592,7 +582,7 @@ async def test_revoke_and_reallow_discards_pending_reply_and_history(chat):
         return REPLY
 
     chat.respond.side_effect = delayed
-    task = asyncio.create_task(cog.on_message(chat.message(f"{MENTION} 처리 중")))
+    task = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 처리 중")))
     try:
         await asyncio.wait_for(entered.wait(), 3)
         await cog.revoke.callback(cog, chat.owner, chat.guild.id)
@@ -602,11 +592,39 @@ async def test_revoke_and_reallow_discards_pending_reply_and_history(chat):
         await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 3)
     assert chat.channel.send.await_count == 1
     chat.respond.side_effect = None
-    await cog.on_message(chat.message(f"{MENTION} 새 대화"))
+    await cog._text.handle(chat.message(f"{MENTION} 새 대화"))
     assert [turn.text for turn in chat.respond.await_args.args[1]] == ["새 대화"]
 
 
-async def test_mention_prefix_command_uses_red_command_dispatch(chat, monkeypatch):
+@pytest.fixture
+async def gateway(chat, monkeypatch):
+    from redbot.core._events import init_events
+
+    bot = chat.cog.bot
+    await bot._async_setup_hook()
+    init_events(bot, bot._cli_flags)
+    bot._red_ready.set()
+    monkeypatch.setattr(bot, "on_command_error", AsyncMock())
+    tasks = []
+
+    def schedule(coro, event, *args, **kwargs):
+        task = asyncio.create_task(coro(*args, **kwargs))
+        tasks.append(task)
+        return task
+
+    monkeypatch.setattr(bot, "_schedule_event", schedule)
+
+    async def receive(msg):
+        bot.dispatch("message", msg)
+        while tasks:
+            batch = tasks.copy()
+            tasks.clear()
+            await asyncio.gather(*batch)
+
+    return receive
+
+
+async def test_mention_prefix_command_uses_red_command_dispatch(chat, gateway, monkeypatch):
     from redbot.core.core_commands import Core
 
     cog, bot = chat.cog, chat.cog.bot
@@ -614,6 +632,7 @@ async def test_mention_prefix_command_uses_red_command_dispatch(chat, monkeypatc
     await bot.add_cog(Core(bot))
     invoke = AsyncMock()
     monkeypatch.setattr(bot, "invoke", invoke)
+    chat.thread.is_private.return_value = True
     try:
         for prefix, content, expected in (
             (f"{MENTION} ", f"{MENTION} voicechat limit", "voicechat"),
@@ -621,22 +640,71 @@ async def test_mention_prefix_command_uses_red_command_dispatch(chat, monkeypatc
             ("!", f"{MENTION} mydata whatdata", "mydata"),
         ):
             monkeypatch.setattr(bot, "command_prefix", [prefix])
-            msg = chat.message(content)
-            await bot.process_commands(msg)
+            await gateway(chat.message(content, target=chat.thread))
             assert invoke.await_args.args[0].command is bot.get_command(expected)
-            await cog.on_message(msg)
         chat.respond.assert_not_awaited()
+        chat.thread.fetch_member.assert_not_awaited()
         assert (await cog.config.budget())["used"] == 0
     finally:
         await bot.remove_cog("Core")
 
 
-async def test_alias_copy_with_missing_target_is_never_a_character_question(chat, monkeypatch):
+@pytest.mark.parametrize("via_alias", [False, True])
+async def test_self_unloading_command_consumes_the_original_message(
+    chat, gateway, monkeypatch, via_alias
+):
+    from redbot.cogs.alias import Alias
+    from redbot.core import commands
+
+    cog, bot = chat.cog, chat.cog.bot
+    removed = "Alias" if via_alias else "Removing"
+    calls = []
+
+    class Removing(commands.Cog):
+        @commands.command()
+        async def detach(self, ctx):
+            calls.append(ctx.message)
+            await ctx.bot.remove_cog(removed)
+
+    await bot.add_cog(Removing())
+    bot.owner_ids.add(chat.author.id)
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    monkeypatch.setattr(bot, "command_prefix", AsyncMock(return_value=[f"{MENTION} "]))
+    process = AsyncMock(wraps=bot.process_commands)
+    parse = AsyncMock(wraps=bot.get_context)
+    monkeypatch.setattr(bot, "process_commands", process)
+    monkeypatch.setattr(bot, "get_context", parse)
+    original = chat.message(f"{MENTION} {'퇴장' if via_alias else 'detach'}")
+    alias = Alias(bot) if via_alias else None
+    try:
+        if alias is not None:
+            await bot.add_cog(alias)
+            ctx = SimpleNamespace(guild=chat.guild, author=chat.author)
+            await alias._aliases.add_alias(ctx, "퇴장", "detach")
+        await gateway(original)
+        assert len(calls) == 1 and bot.get_cog(removed) is None
+        assert process.await_args_list[0].args[0] is original
+        assert [call.args[0] for call in parse.await_args_list if call.args[0] is original] == [
+            original
+        ]
+        chat.respond.assert_not_awaited()
+        assert (await cog.config.budget())["used"] == 0
+        await gateway(chat.message(f"{MENTION} 오늘의 질문"))
+        assert [turn.text for turn in chat.respond.await_args.args[1]] == ["오늘의 질문"]
+    finally:
+        if alias is not None:
+            await alias.config.guild(chat.guild).clear()
+        await bot.remove_cog("Removing")
+        await bot.remove_cog("Alias")
+
+
+async def test_alias_copy_with_missing_target_is_never_a_character_question(
+    chat, gateway, monkeypatch
+):
     from redbot.cogs.alias import Alias
 
     cog, bot = chat.cog, chat.cog.bot
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
-    await bot._async_setup_hook()
     alias = Alias(bot)
     await bot.add_cog(alias)
     original = chat.message(f"{MENTION} 이전별칭")
@@ -648,37 +716,22 @@ async def test_alias_copy_with_missing_target_is_never_a_character_question(chat
         monkeypatch.setattr(bot._connection, "_messages", None)
         invoke = AsyncMock()
         monkeypatch.setattr(bot, "invoke", invoke)
-        tasks = []
-
-        def schedule(coro, event, *args, **kwargs):
-            task = asyncio.create_task(coro(*args, **kwargs))
-            tasks.append(task)
-            return task
-
-        monkeypatch.setattr(bot, "_schedule_event", schedule)
-
-        async def receive(msg):
-            bot.dispatch("message", msg)
-            while tasks:
-                batch = tasks.copy()
-                tasks.clear()
-                await asyncio.gather(*batch)
-
-        await receive(original)
+        await gateway(original)
         first, expanded = [call.args[0].message for call in invoke.await_args_list]
         assert first is original and expanded is not original and expanded.id == original.id
         assert expanded.content == f"{MENTION} help"
         chat.respond.assert_not_awaited()
         assert (await cog.config.budget())["used"] == 0
-        await receive(chat.message(f"{MENTION} 실제 질문"))
+        await gateway(chat.message(f"{MENTION} 실제 질문"))
         assert [turn.text for turn in chat.respond.await_args.args[1]] == ["실제 질문"]
     finally:
+        await alias.config.guild(chat.guild).clear()
         await bot.remove_cog("Alias")
 
 
 @pytest.mark.parametrize("kind", ["Alias", "CustomCommands"])
 async def test_mention_prefix_dynamic_command_has_priority_only_when_active(
-    chat, kind, monkeypatch
+    chat, kind, gateway, monkeypatch
 ):
     from redbot.cogs.alias import Alias
     from redbot.cogs.customcom import CustomCommands
@@ -687,6 +740,7 @@ async def test_mention_prefix_dynamic_command_has_priority_only_when_active(
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
     dynamic = Alias(bot) if kind == "Alias" else CustomCommands(bot)
     await bot.add_cog(dynamic)
+    monkeypatch.setattr(bot, "invoke", AsyncMock())
     try:
         question = chat.message(f"{MENTION} 책추천")
         ctx = SimpleNamespace(guild=chat.guild, author=chat.author, message=question, cog=dynamic)
@@ -694,19 +748,111 @@ async def test_mention_prefix_dynamic_command_has_priority_only_when_active(
             await dynamic._aliases.add_alias(ctx, "책추천", "help")
         else:
             await dynamic.commandobj.create(ctx, "책추천", response="추천 도서")
+            monkeypatch.setattr(dynamic, "cc_command", AsyncMock())
         prefixes = AsyncMock(return_value=[f"{MENTION} ", "!"])
         monkeypatch.setattr(bot, "command_prefix", prefixes)
-        await cog.on_message(question)
+        await gateway(question)
         chat.respond.assert_not_awaited()
         prefixes.return_value = ["!"]
-        await cog.on_message(chat.message(f"{MENTION} 책추천"))
+        await gateway(chat.message(f"{MENTION} 책추천"))
         assert chat.respond.await_count == 1
         prefixes.return_value = [f"{MENTION} "]
         await bot._disabled_cog_cache.disable_cog_in_guild(kind, chat.guild.id)
-        await cog.on_message(chat.message(f"{MENTION} 책추천"))
+        await gateway(chat.message(f"{MENTION} 책추천"))
         assert chat.respond.await_count == 2
     finally:
+        await dynamic.config.guild(chat.guild).clear()
         await bot._disabled_cog_cache.enable_cog_in_guild(kind, chat.guild.id)
+        await bot.remove_cog(kind)
+
+
+async def test_custom_command_cooldown_preserves_the_original_context(chat, gateway, monkeypatch):
+    from redbot.cogs.customcom import CustomCommands
+
+    bot = chat.cog.bot
+    await chat.cog.allow.callback(chat.cog, chat.owner, chat.guild.id)
+    custom = CustomCommands(bot)
+    await bot.add_cog(custom)
+    monkeypatch.setattr(bot, "command_prefix", AsyncMock(return_value=[f"{MENTION} "]))
+    bot.owner_ids.add(chat.author.id)
+    original = chat.message(f"{MENTION} 대기시간")
+    ctx = SimpleNamespace(guild=chat.guild, author=chat.author, message=original, cog=custom)
+    executed = AsyncMock()
+    monkeypatch.setattr(custom, "cc_command", executed)
+    try:
+        await custom.commandobj.create(ctx, "대기시간", response="결과")
+        await custom.commandobj.edit(ctx, "대기시간", cooldowns={"member": 60}, ask_for=False)
+        await gateway(original)
+        await gateway(chat.message(f"{MENTION} 대기시간"))
+        executed.assert_awaited_once()
+        invoked = executed.await_args.args[0]
+        first = bot.on_command_error.await_args_list[0].args[0]
+        assert first.message is original and first.command is None
+        assert invoked.message is original and invoked.command.name == "대기시간"
+        assert invoked.view is not first.view
+        chat.respond.assert_not_awaited()
+    finally:
+        await custom.config.guild(chat.guild).clear()
+        await bot.remove_cog("CustomCommands")
+
+
+async def test_dynamic_handler_error_keeps_other_handlers_and_suppresses_fallback(
+    chat, gateway, caplog
+):
+    bot = chat.cog.bot
+    await chat.cog.allow.callback(chat.cog, chat.owner, chat.guild.id)
+    healthy = AsyncMock(return_value=False)
+
+    async def broken(ctx):
+        raise RuntimeError(ctx.message.content)
+
+    bot.add_listener(broken, "on_red_message_command")
+    bot.add_listener(healthy, "on_red_message_command")
+    try:
+        await gateway(chat.message(f"{MENTION} 테스트용본문"))
+        healthy.assert_awaited_once()
+        chat.respond.assert_not_awaited()
+        assert "RuntimeError" in caplog.text and "테스트용본문" not in caplog.text
+    finally:
+        bot.remove_listener(broken, "on_red_message_command")
+        bot.remove_listener(healthy, "on_red_message_command")
+
+
+@pytest.mark.parametrize("kind", ["Alias", "CustomCommands"])
+async def test_dynamic_command_and_third_party_listener_without_voicechat(
+    chat, gateway, monkeypatch, kind
+):
+    from redbot.cogs.alias import Alias
+    from redbot.cogs.customcom import CustomCommands
+
+    bot = chat.cog.bot
+    await bot.remove_cog("VoiceChat")
+    dynamic = Alias(bot) if kind == "Alias" else CustomCommands(bot)
+    await bot.add_cog(dynamic)
+    legacy = AsyncMock()
+    bot.add_listener(legacy, "on_message_without_command")
+    monkeypatch.setattr(bot, "command_prefix", AsyncMock(return_value=["!"]))
+    monkeypatch.setattr(bot, "invoke", AsyncMock())
+    original = chat.message("!조회")
+    ctx = SimpleNamespace(guild=chat.guild, author=chat.author, message=original, cog=dynamic)
+    try:
+        if kind == "Alias":
+            await dynamic._aliases.add_alias(ctx, "조회", "help")
+            executed = AsyncMock(wraps=dynamic.call_alias)
+            monkeypatch.setattr(dynamic, "call_alias", executed)
+        else:
+            await dynamic.commandobj.create(ctx, "조회", response="결과")
+            executed = AsyncMock()
+            monkeypatch.setattr(dynamic, "cc_command", executed)
+        dispatch = MagicMock(wraps=bot.dispatch)
+        monkeypatch.setattr(bot, "dispatch", dispatch)
+        await gateway(original)
+        executed.assert_awaited_once()
+        legacy.assert_awaited_once_with(original)
+        assert not any(call.args[0] == "unhandled_message" for call in dispatch.call_args_list)
+    finally:
+        await dynamic.config.guild(chat.guild).clear()
+        bot.remove_listener(legacy, "on_message_without_command")
         await bot.remove_cog(kind)
 
 
@@ -715,9 +861,9 @@ async def test_discord_send_failure_spends_reservation_and_does_not_seed_history
     cog = chat.cog
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
     chat.channel.send.side_effect = status(MagicMock(), "테스트 전송 실패")
-    await cog.on_message(chat.message(f"{MENTION} 게시 실패"))
+    await cog._text.handle(chat.message(f"{MENTION} 게시 실패"))
     chat.channel.send.side_effect = None
-    await cog.on_message(chat.message(f"{MENTION} 새 질문"))
+    await cog._text.handle(chat.message(f"{MENTION} 새 질문"))
     assert (await cog.config.budget())["used"] == 2
     assert [turn.text for turn in chat.respond.await_args.args[1]] == ["새 질문"]
 
@@ -733,10 +879,10 @@ async def test_channel_removed_while_engine_busy_blocks_send_and_concurrent_requ
         return REPLY
 
     chat.respond.side_effect = delayed
-    running = asyncio.create_task(cog.on_message(chat.message(f"{MENTION} 첫 요청")))
+    running = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 첫 요청")))
     try:
         await asyncio.wait_for(entered.wait(), 3)
-        await cog.on_message(chat.message(f"{MENTION} 동시 요청"))
+        await cog._text.handle(chat.message(f"{MENTION} 동시 요청"))
         chat.guild.get_channel_or_thread.side_effect = lambda _: None
     finally:
         release.set()
@@ -753,14 +899,14 @@ async def test_channel_capacity_and_expiry_release_history_without_new_message(c
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
     monkeypatch.setattr(text, "MAX_TEXT_CHANNELS", 1)
     monkeypatch.setattr(text, "HISTORY_SECONDS", 0.5)
-    await cog.on_message(chat.message(f"{MENTION} 사라질 질문"))
-    await cog.on_message(chat.message(f"{MENTION} 다른 채널", target=chat.thread))
+    await cog._text.handle(chat.message(f"{MENTION} 사라질 질문"))
+    await cog._text.handle(chat.message(f"{MENTION} 다른 채널", target=chat.thread))
     chat.thread.send.assert_not_awaited()
     chat.respond.assert_awaited_once()
     async with asyncio.timeout(3):
         while cog._text.channels:
             await asyncio.sleep(0.02)
-    await cog.on_message(chat.message(f"{MENTION} 다음 질문", target=chat.thread))
+    await cog._text.handle(chat.message(f"{MENTION} 다음 질문", target=chat.thread))
     assert [turn.text for turn in chat.respond.await_args.args[1]] == ["다음 질문"]
     chat.thread.send.assert_awaited_once()
 
@@ -815,6 +961,65 @@ async def test_invalidation_removes_late_discord_post(chat, action, delete_error
     posted.delete.assert_awaited_once_with()
     chat.channel.send.assert_awaited_once()
     assert not cog._text.channels and not cog._text._active
+
+
+@pytest.mark.parametrize("action", ["unload", "delete"])
+async def test_cancelling_cleanup_still_finishes_late_discord_delete(chat, action):
+    cog = chat.cog
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    await cog._text.handle(chat.message(f"{MENTION} 이전 질문"))
+    accepted, return_post = asyncio.Event(), asyncio.Event()
+    deleting, finish_delete = asyncio.Event(), asyncio.Event()
+    deleted = asyncio.Event()
+    posted = AsyncMock(spec=discord.Message)
+
+    async def send(*args, **kwargs):
+        accepted.set()
+        await return_post.wait()
+        return posted
+
+    async def delete():
+        deleting.set()
+        await finish_delete.wait()
+        deleted.set()
+
+    chat.channel.send.side_effect = send
+    posted.delete.side_effect = delete
+    request = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 처리 중")))
+    await asyncio.wait_for(accepted.wait(), 3)
+    if action == "unload":
+        operation = cog.bot.remove_cog("VoiceChat")
+    else:
+        operation = cog.red_delete_data_for_user(requester="user_strict", user_id=chat.author.id)
+    cleanup = asyncio.create_task(operation)
+    try:
+        async with asyncio.timeout(3):
+            while cog._text.channels:
+                await asyncio.sleep(0)
+        # 첫 취소는 Discord가 아직 게시물 ID를 돌려주지 않은 시점에 도착한다.
+        assert cleanup.cancel()
+        await asyncio.sleep(0)
+        assert not request.done() and not cleanup.done()
+        return_post.set()
+        await asyncio.wait_for(deleting.wait(), 3)
+        # 두 번째 취소는 해당 ID로 발행한 삭제 요청이 진행 중일 때 도착한다.
+        assert cleanup.cancel()
+        await asyncio.sleep(0)
+        assert not request.done() and not cleanup.done()
+    finally:
+        return_post.set()
+        finish_delete.set()
+        await asyncio.wait_for(asyncio.gather(request, cleanup, return_exceptions=True), 3)
+    assert cleanup.cancelled() and request.exception() is None
+    posted.delete.assert_awaited_once_with()
+    assert deleted.is_set() and not cog._text._active and not cog._text.channels
+    if action == "unload":
+        assert cog.bot.get_cog("VoiceChat") is None
+        assert cog._sessions.closed and cog._http.closed
+    else:
+        assert not cog._http.closed and cog.bot.get_cog("VoiceChat") is cog
+        await cog._text.handle(chat.message(f"{MENTION} 삭제 뒤"))
+        assert [turn.text for turn in chat.respond.await_args.args[1]] == ["삭제 뒤"]
 
 
 async def test_lost_discord_post_response_is_not_retried(chat, monkeypatch):
@@ -902,7 +1107,7 @@ async def test_oldest_question_and_reply_are_trimmed_together(chat):
     cog = chat.cog
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
     for i in range(MAX_TURNS):
-        await cog.on_message(chat.message(f"{MENTION} 질문 {i}"))
+        await cog._text.handle(chat.message(f"{MENTION} 질문 {i}"))
     turns = chat.respond.await_args.args[1]
     assert len(turns) <= MAX_TURNS
     assert [turn.text for turn in turns[1::2]] == [REPLY.text] * (len(turns) // 2)
@@ -950,7 +1155,7 @@ async def test_current_channel_and_member_access_after_red_policy_wait(
     monkeypatch.setattr(cog, "_reserve_request", mark_reservation)
     monkeypatch.setattr(cog.bot, "allowed_by_whitelist_blacklist", wait_after_policy)
     chat.respond.side_effect = answer
-    running = asyncio.create_task(cog.on_message(chat.message(f"{MENTION} 질문", target=channel)))
+    running = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 질문", target=channel)))
     try:
         await asyncio.wait_for(entered.wait(), 3)
         if change == "archived":
@@ -974,7 +1179,7 @@ async def test_current_channel_and_member_access_after_red_policy_wait(
 async def test_followup_without_history_permission_sends_only_current_question(chat, denied):
     cog = chat.cog
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
-    await cog.on_message(chat.message(f"{MENTION} 이전 사람의 문장"))
+    await cog._text.handle(chat.message(f"{MENTION} 이전 사람의 문장"))
     question = chat.message(f"{MENTION} 제 질문")
     reader = MagicMock(spec=discord.Member)
     reader.id, reader.guild, reader.bot = 13, chat.guild, False
@@ -995,7 +1200,7 @@ async def test_followup_without_history_permission_sends_only_current_question(c
         return Reply(turns[0].text, "neutral")
 
     chat.respond.side_effect = repeat_first
-    await cog.on_message(question)
+    await cog._text.handle(question)
     assert [turn.text for turn in chat.respond.await_args.args[1]] == ["제 질문"]
     assert chat.channel.send.await_args.args == ("제 질문",)
 
@@ -1006,7 +1211,7 @@ async def test_history_permission_lost_during_final_red_policy_blocks_reply(
 ):
     cog = chat.cog
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
-    await cog.on_message(chat.message(f"{MENTION} 읽기 제한 정보"))
+    await cog._text.handle(chat.message(f"{MENTION} 읽기 제한 정보"))
     permitted = discord.Permissions.all()
     restricted = discord.Permissions.all()
     target = chat.author if lose_access == "reader" else chat.guild.me
@@ -1030,7 +1235,7 @@ async def test_history_permission_lost_during_final_red_policy_blocks_reply(
 
     chat.respond.side_effect = repeat_first
     monkeypatch.setattr(cog.bot, "allowed_by_whitelist_blacklist", pause_after_member_check)
-    running = asyncio.create_task(cog.on_message(chat.message(f"{MENTION} 다시 알려줘")))
+    running = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 다시 알려줘")))
     try:
         await asyncio.wait_for(waiting.wait(), 3)
         restricted.read_message_history = False
@@ -1050,7 +1255,7 @@ async def test_red_policy_uses_replaced_cached_member_roles(chat):
     guild.get_member.side_effect = {BOT_ID: guild.me, changed.id: changed}.get
     await cog.bot.add_to_blacklist([OTHER_ID], guild=guild)
     try:
-        await cog.on_message(chat.message(f"{MENTION} 바뀐 역할"))
+        await cog._text.handle(chat.message(f"{MENTION} 바뀐 역할"))
         chat.respond.assert_not_awaited()
         assert (await cog.config.budget())["used"] == 0
     finally:
@@ -1080,7 +1285,7 @@ async def test_role_blocklist_change_while_policy_waits_stops_gpt(chat, monkeypa
 
     monkeypatch.setattr(cog, "_reserve_request", mark_reservation)
     monkeypatch.setattr(cog.bot, "allowed_by_whitelist_blacklist", delayed_policy)
-    running = asyncio.create_task(cog.on_message(chat.message(f"{MENTION} 역할 변경 도중")))
+    running = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 역할 변경 도중")))
     try:
         await asyncio.wait_for(entered.wait(), 3)
         member = chat.author
@@ -1103,7 +1308,7 @@ async def test_posted_history_reply_is_removed_if_read_access_was_revoked_during
 ):
     cog = chat.cog
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
-    await cog.on_message(chat.message(f"{MENTION} 처음 질문"))
+    await cog._text.handle(chat.message(f"{MENTION} 처음 질문"))
     sent, release = asyncio.Event(), asyncio.Event()
     posted = MagicMock(spec=discord.Message)
     posted.delete = AsyncMock()
@@ -1119,7 +1324,7 @@ async def test_posted_history_reply_is_removed_if_read_access_was_revoked_during
     chat.channel.permissions_for.side_effect = (
         lambda member: restricted if member is target else permitted
     )
-    running = asyncio.create_task(cog.on_message(chat.message(f"{MENTION} 삭제될 답변의 질문")))
+    running = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 삭제될 답변의 질문")))
     try:
         await asyncio.wait_for(sent.wait(), 3)
         restricted.read_message_history = False
@@ -1130,9 +1335,267 @@ async def test_posted_history_reply_is_removed_if_read_access_was_revoked_during
     posted.delete.assert_awaited_once_with()
     restricted.read_message_history = True
     chat.channel.send.side_effect = None
-    await cog.on_message(chat.message(f"{MENTION} 복구 후 질문"))
+    await cog._text.handle(chat.message(f"{MENTION} 복구 후 질문"))
     assert [turn.text for turn in chat.respond.await_args.args[1]] == [
         "처음 질문",
         REPLY.text,
         "복구 후 질문",
     ]
+
+
+def pause_member_policy(chat, monkeypatch, stage, send):
+    waiting, release = asyncio.Event(), asyncio.Event()
+    cached_policy = chat.cog.bot.allowed_by_whitelist_blacklist
+
+    async def delayed_policy(*args, **kwargs):
+        result = await cached_policy(*args, **kwargs)
+        if stage == "engine":
+            reached = (await chat.cog.config.budget())["used"] > 0
+        elif stage == "send":
+            reached = chat.respond.await_count > 0
+        else:
+            reached = send.await_count > 0
+        if reached:
+            waiting.set()
+            await release.wait()
+        return result
+
+    monkeypatch.setattr(chat.cog.bot, "allowed_by_whitelist_blacklist", delayed_policy)
+    return waiting, release
+
+
+@pytest.mark.parametrize("stage", ["engine", "send", "posted"])
+@pytest.mark.parametrize("policy", ["disable", "ignore", "allowlist", "blocklist"])
+async def test_policy_changes_while_checking_member_need_no_command_completion(
+    chat, monkeypatch, stage, policy
+):
+    cog, guild = chat.cog, chat.guild
+    await cog.allow.callback(cog, chat.owner, guild.id)
+    posted = MagicMock(spec=discord.Message)
+    chat.channel.send.return_value = posted
+    waiting, release = pause_member_policy(chat, monkeypatch, stage, chat.channel.send)
+    running = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 정책 변경 도중")))
+    cache = cog.bot._disabled_cog_cache
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        if policy == "disable":
+            assert await cache.disable_cog_in_guild(cog.qualified_name, guild.id)
+        elif policy == "ignore":
+            await cog.bot._ignored_cache.set_ignored_channel(chat.channel, True)
+        elif policy == "allowlist":
+            await cog.bot.add_to_whitelist([OTHER_ID], guild=guild)
+        else:
+            await cog.bot.add_to_blacklist([chat.author.id])
+        release.set()
+        await asyncio.wait_for(running, 3)
+        assert chat.respond.await_count == (0 if stage == "engine" else 1)
+        assert chat.channel.send.await_count == (1 if stage == "posted" else 0)
+        assert posted.delete.await_count == (1 if stage == "posted" else 0)
+        assert not cog._text.channels
+    finally:
+        release.set()
+        await asyncio.wait_for(running, 3)
+        if policy == "disable":
+            await cache.enable_cog_in_guild(cog.qualified_name, guild.id)
+        elif policy == "ignore":
+            await cog.bot._ignored_cache.set_ignored_channel(chat.channel, False)
+        elif policy == "allowlist":
+            await cog.bot.remove_from_whitelist([OTHER_ID], guild=guild)
+        else:
+            await cog.bot.remove_from_blacklist([chat.author.id])
+
+
+@pytest.mark.parametrize("allow_by", ["user", "role"])
+async def test_ignore_exemption_and_guild_allowlist_still_apply(chat, allow_by):
+    cog, guild = chat.cog, chat.guild
+    await cog.allow.callback(cog, chat.owner, guild.id)
+    chat.author._roles = [OTHER_ID]
+    allowed_id = chat.author.id if allow_by == "user" else OTHER_ID
+    chat.channel.permissions_for.return_value.manage_channels = True
+    await cog.bot._ignored_cache.set_ignored_channel(chat.channel, True)
+    await cog.bot.add_to_whitelist([allowed_id], guild=guild)
+    try:
+        await cog._text.handle(chat.message(f"{MENTION} 관리 권한으로 질문"))
+        chat.channel.send.assert_awaited_once()
+    finally:
+        await cog.bot.remove_from_whitelist([allowed_id], guild=guild)
+        await cog.bot._ignored_cache.set_ignored_channel(chat.channel, False)
+
+
+@pytest.mark.parametrize("scope", ["text", "thread"])
+@pytest.mark.parametrize("stage", ["engine", "send", "posted"])
+async def test_gateway_move_to_ignored_category_invalidates_pending_policy(
+    chat, monkeypatch, scope, stage
+):
+    cog, guild = chat.cog, chat.guild
+    await cog.allow.callback(cog, chat.owner, guild.id)
+    state = cog.bot._connection
+    ignored = discord.Object(id=301)
+    data = {
+        "guild_id": str(guild.id),
+        "id": str(chat.channel.id),
+        "name": "도서관",
+        "type": 0,
+        "position": 0,
+        "permission_overwrites": [],
+    }
+    parent = discord.TextChannel(state=state, guild=guild, data=data)
+    guild.get_channel.side_effect = {parent.id: parent, ignored.id: ignored}.get
+    assert parent.category is None
+    monkeypatch.setitem(state._guilds, guild.id, guild)
+    monkeypatch.setattr(state, "dispatch", MagicMock())
+    monkeypatch.setattr(
+        discord.TextChannel, "permissions_for", lambda self, who: chat.channel.permissions_for(who)
+    )
+    send = AsyncMock(return_value=MagicMock(spec=discord.Message))
+    monkeypatch.setattr(discord.TextChannel, "send", send)
+    chat.thread.parent = parent
+    chat.thread.send = send
+    target = parent if scope == "text" else chat.thread
+    guild.get_channel_or_thread.side_effect = {parent.id: parent, chat.thread.id: chat.thread}.get
+    question = chat.message(f"{MENTION} 카테고리 이동", target=target)
+    await cog.bot._ignored_cache.set_ignored_channel(ignored, True)
+    waiting, release = pause_member_policy(chat, monkeypatch, stage, send)
+    running = asyncio.create_task(cog._text.handle(question))
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        revision = cog.bot._message_policy_revision(guild)
+        state.parse_channel_update({**data, "parent_id": str(ignored.id)})
+        assert guild.get_channel(parent.id) is parent and parent.category is ignored
+        assert cog.bot._message_policy_revision(guild) == revision
+        assert not await cog.bot.ignored_channel_or_guild(question)
+        release.set()
+        await asyncio.wait_for(running, 3)
+        assert chat.respond.await_count == (0 if stage == "engine" else 1)
+        assert send.await_count == (1 if stage == "posted" else 0)
+        assert send.return_value.delete.await_count == (1 if stage == "posted" else 0)
+        assert not cog._text.channels
+    finally:
+        release.set()
+        await asyncio.wait_for(running, 3)
+        await cog.bot._ignored_cache.set_ignored_channel(ignored, False)
+
+
+@pytest.mark.parametrize(
+    "bypass", ["owner", "manage_channels", "manage_threads", "manage_guild", "admin_role"]
+)
+async def test_withdrawn_ignore_exemption_during_policy_blocks_character_call(
+    chat, monkeypatch, bypass
+):
+    from redbot.core.core_commands import Core
+
+    cog, guild, thread = chat.cog, chat.guild, chat.thread
+    await cog.allow.callback(cog, chat.owner, guild.id)
+    await cog.bot._ignored_cache.set_ignored_channel(thread, True)
+    perms = thread.permissions_for.return_value
+    question = chat.message(f"{MENTION} 무시 예외 회수", target=thread)
+    role = discord.Object(id=OTHER_ID)
+    ctx = SimpleNamespace(bot=cog.bot, guild=guild, send=AsyncMock())
+    if bypass == "owner":
+        cog.bot.owner_ids.add(chat.author.id)
+    elif bypass == "admin_role":
+        chat.author._roles = [role.id]
+        chat.author.get_role.side_effect = {role.id: role}.get
+        await Core._set_roles_addadminrole.callback(None, ctx, role=role)
+    else:
+        setattr(perms, bypass, True)
+    assert await cog.bot.ignored_channel_or_guild(question)
+    waiting, release = pause_member_policy(chat, monkeypatch, "engine", thread.send)
+    running = asyncio.create_task(cog._text.handle(question))
+    try:
+        await asyncio.wait_for(waiting.wait(), 3)
+        if bypass == "owner":
+            cog.bot.owner_ids.discard(chat.author.id)
+        elif bypass == "admin_role":
+            await Core._set_roles_removeadminrole.callback(None, ctx, role=role)
+        else:
+            setattr(perms, bypass, False)
+        assert not await cog.bot.ignored_channel_or_guild(question)
+        release.set()
+        await asyncio.wait_for(running, 3)
+        chat.respond.assert_not_awaited()
+        thread.send.assert_not_awaited()
+    finally:
+        release.set()
+        await asyncio.wait_for(running, 3)
+        await cog.bot._ignored_cache.set_ignored_channel(thread, False)
+        if bypass == "admin_role":
+            await cog.bot._config.guild(guild).admin_role.clear()
+
+
+async def test_admin_role_removal_in_storage_blocks_new_question(chat, monkeypatch):
+    from redbot.core.core_commands import Core
+
+    cog, guild, role = chat.cog, chat.guild, discord.Object(id=OTHER_ID)
+    ctx = SimpleNamespace(bot=cog.bot, guild=guild, send=AsyncMock())
+    await cog.allow.callback(cog, chat.owner, guild.id)
+    chat.author._roles = [role.id]
+    chat.author.get_role.side_effect = {role.id: role}.get
+    await Core._set_roles_addadminrole.callback(None, ctx, role=role)
+    await cog.bot._ignored_cache.set_ignored_channel(chat.channel, True)
+    admin_role = cog.bot._config.guild(guild).admin_role
+    save = admin_role._driver.set
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_save(identifier, value):
+        if identifier == admin_role.identifier_data:
+            entered.set()
+            await release.wait()
+        await save(identifier, value)
+
+    monkeypatch.setattr(admin_role._driver, "set", slow_save)
+    changing = asyncio.create_task(Core._set_roles_removeadminrole.callback(None, ctx, role=role))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert cog.bot._message_policy_revision(guild) is None
+        await asyncio.wait_for(cog._text.handle(chat.message(f"{MENTION} 저장 도중")), 3)
+        chat.respond.assert_not_awaited()
+        assert (await cog.config.budget())["used"] == 0
+    finally:
+        release.set()
+        await asyncio.wait_for(changing, 3)
+        await cog.bot._ignored_cache.set_ignored_channel(chat.channel, False)
+
+
+@pytest.mark.parametrize("scope", ["text", "thread"])
+async def test_temporary_allowed_category_does_not_override_ignored_destination(
+    chat, monkeypatch, scope
+):
+    cog, parent = chat.cog, chat.channel
+    target = parent if scope == "text" else chat.thread
+    ignored = discord.Object(id=301)
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    await cog.bot._ignored_cache.set_ignored_channel(ignored, True)
+    reserve, is_admin = cog._reserve_request, cog.bot.is_admin
+    member_allowed = cog.bot.allowed_by_whitelist_blacklist
+    moved = False
+
+    async def move_to_ignored_before_policy():
+        result = await reserve()
+        parent.category = ignored
+        return result
+
+    async def move_to_allowed_before_ignore_read(member):
+        nonlocal moved
+        result = await is_admin(member)
+        if parent.category is ignored and not moved:
+            parent.category = None
+            moved = True
+        return result
+
+    async def move_back_after_ignore_read(*args, **kwargs):
+        result = await member_allowed(*args, **kwargs)
+        if moved:
+            parent.category = ignored
+        return result
+
+    monkeypatch.setattr(cog, "_reserve_request", move_to_ignored_before_policy)
+    monkeypatch.setattr(cog.bot, "is_admin", move_to_allowed_before_ignore_read)
+    monkeypatch.setattr(cog.bot, "allowed_by_whitelist_blacklist", move_back_after_ignore_read)
+    try:
+        await cog._text.handle(chat.message(f"{MENTION} 카테고리 왕복", target=target))
+        assert moved
+        chat.respond.assert_not_awaited()
+        target.send.assert_not_awaited()
+    finally:
+        await cog.bot._ignored_cache.set_ignored_channel(ignored, False)
