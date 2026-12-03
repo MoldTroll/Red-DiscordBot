@@ -14,7 +14,7 @@ from redbot.core.utils.chat_formatting import pagify
 
 from .budget import BudgetError, BudgetLedger, budget_directory
 from .budget_admin import budget_report, format_budget
-from .services import ServiceError
+from .services import ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
 from .settings import SettingsError, build_clients, initialize, read_budget_group, read_settings
 
@@ -90,6 +90,7 @@ class VoiceChat(commands.Cog):
                 connector=aiohttp.TCPConnector(limit=8),
                 cookie_jar=aiohttp.DummyCookieJar(),
                 auto_decompress=False,
+                trace_configs=[request_trace_config()],
             )
         except BaseException:
             if self._budget is not None:

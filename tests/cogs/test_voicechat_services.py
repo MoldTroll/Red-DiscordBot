@@ -13,8 +13,10 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
+from redbot.cogs import voicechat
 from redbot.cogs.voicechat import services
 from redbot.cogs.voicechat.services import CharacterEngine, Reply, ServiceError, Turn, WorkerClient
+from redbot.core import data_manager
 
 
 @asynccontextmanager
@@ -334,6 +336,234 @@ async def test_refused_connection_releases_request_and_dollar_reservation(tmp_pa
         assert ledger.reserve("gpt-4.1-mini", 100, 5)
     finally:
         ledger.close()
+
+
+class PausedResolver(aiohttp.abc.AbstractResolver):
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.resume = asyncio.Event()
+
+    async def resolve(self, host, port, family):
+        self.entered.set()
+        await self.resume.wait()
+        return [
+            dict(
+                hostname=host, host="127.0.0.1", port=port, family=socket.AF_INET, proto=0, flags=0
+            )
+        ]
+
+    async def close(self):
+        self.resume.set()
+
+
+@pytest.fixture
+async def network_cog(red, monkeypatch, tmp_path):
+    resolver = PausedResolver()
+    connector = aiohttp.TCPConnector(limit=1, resolver=resolver)
+    monkeypatch.setattr(aiohttp, "TCPConnector", lambda **kwargs: connector)
+    monkeypatch.setattr(data_manager, "config_file", tmp_path / "config.json")
+    monkeypatch.setattr(data_manager, "_instance_name", "red-a")
+    await voicechat.setup(red)
+    cog = red.get_cog("VoiceChat")
+    try:
+        cog._budget.set_limit(1)
+        cog._budget.set_price("gpt-4.1-mini", "1", "1", "1")
+        cog._budget.set_dollar_limit("1")
+        yield cog, resolver
+    finally:
+        resolver.resume.set()
+        await red.remove_cog("VoiceChat")
+        await cog.config.clear_all_globals()
+
+
+def shorten_post_timeout(http, monkeypatch):
+    request = http.request
+
+    def short_deadline(method, url, **kwargs):
+        if method == "POST":
+            kwargs["timeout"] = aiohttp.ClientTimeout(total=0.5)
+        return request(method, url, **kwargs)
+
+    monkeypatch.setattr(http, "request", short_deadline)
+
+
+async def interrupt_at(task, reached, stop):
+    try:
+        await asyncio.wait_for(reached.wait(), 5)
+        if stop == "cancel":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if stop == "cancel" else ServiceError):
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def local_reply():
+    return web.json_response(
+        {
+            **model_response({"text": "안녕", "tone": "neutral"}),
+            **reported_usage(),
+            "model": "gpt-4.1-mini",
+        }
+    )
+
+
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+@pytest.mark.parametrize("stage", ["dns", "queue", "received"])
+async def test_cog_reservation_tracks_actual_http_send(network_cog, monkeypatch, stage, stop):
+    cog, resolver = network_cog
+    http, ledger = cog._http, cog._budget
+    worker_received, post_received = asyncio.Event(), asyncio.Event()
+    resume_server = asyncio.Event()
+    transports = []
+
+    async def handler(request):
+        transports.append((request.method, request.transport))
+        if request.method == "GET":
+            worker_received.set()
+            if stage == "queue":
+                await resume_server.wait()
+            return web.Response()
+        await request.read()
+        post_received.set()
+        await resume_server.wait()
+        return local_reply()
+
+    queued = asyncio.Event()
+    probe = aiohttp.TraceConfig()
+
+    async def entered_queue(session, ctx, params):
+        queued.set()
+
+    probe.on_connection_queued_start.append(entered_queue)
+    probe.freeze()
+    http.trace_configs.append(probe)
+    if stop == "timeout":
+        shorten_post_timeout(http, monkeypatch)
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", handler)
+    async with TestServer(app) as server:
+        url = server.make_url("/")
+        if stage == "dns":
+            url = url.with_host("delayed.invalid")
+        monkeypatch.setattr(services, "_RESPONSES_URL", url / "responses")
+        worker = WorkerClient(http, str(url), "example-worker")
+        engine = CharacterEngine(http, "example-key", "gpt-4.1-mini", budget=ledger)
+        turns = [Turn("가", "12:00", "호출")]
+        worker_task = None
+        try:
+            if stage == "queue":
+                worker_task = asyncio.create_task(worker.health())
+                await asyncio.wait_for(worker_received.wait(), 5)
+            elif stage == "received":
+                # 워커가 연 연결을 풀에서 재사용해도 실제 송신 이후에는 예약을 보류한다.
+                await worker.health()
+            task = asyncio.create_task(engine.respond("캐릭터", turns))
+            reached = {"dns": resolver.entered, "queue": queued, "received": post_received}[stage]
+            await interrupt_at(task, reached, stop)
+        finally:
+            resolver.resume.set()
+            resume_server.set()
+            if worker_task is not None:
+                await worker_task
+
+        totals = ledger.report()["totals"]
+        if stage == "received":
+            assert [method for method, _ in transports] == ["GET", "POST"]
+            assert transports[0][1] is transports[1][1]
+            assert (totals["requests"], totals["unknown_usage"]) == (1, 1)
+            assert float(totals["held_usd"]) > 0
+            with pytest.raises(ServiceError, match="요청 한도"):
+                await engine.respond("캐릭터", turns)
+            assert len(transports) == 2
+        else:
+            assert not post_received.is_set()
+            assert (totals["requests"], totals["unknown_usage"], totals["held_usd"]) == (0, 0, "0")
+            assert await engine.respond("캐릭터", turns) == Reply("안녕", "neutral")
+            assert [method for method, _ in transports].count("POST") == 1
+            totals = ledger.report()["totals"]
+            assert (totals["requests"], totals["unknown_usage"], totals["held_usd"]) == (1, 0, "0")
+
+
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+async def test_cog_refunds_interrupted_tls_handshake(network_cog, monkeypatch, stop):
+    cog, _ = network_cog
+    client_hello, disconnected = asyncio.Event(), asyncio.Event()
+
+    async def pause_tls(reader, writer):
+        try:
+            # TLS ClientHello를 수신한 뒤 응답을 보류해 HTTP 헤더 송신을 막는다.
+            if await reader.readexactly(1) == b"\x16":
+                client_hello.set()
+            await reader.read()
+        finally:
+            writer.close()
+            disconnected.set()
+
+    async with await asyncio.start_server(pause_tls, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        endpoint = services.URL.build(scheme="https", host="127.0.0.1", port=port)
+        monkeypatch.setattr(services, "_RESPONSES_URL", endpoint)
+        if stop == "timeout":
+            shorten_post_timeout(cog._http, monkeypatch)
+        engine = CharacterEngine(cog._http, "example-key", "gpt-4.1-mini", budget=cog._budget)
+        task = asyncio.create_task(engine.respond("캐릭터", [Turn("가", "12:00", "호출")]))
+        await interrupt_at(task, client_hello, stop)
+        await asyncio.wait_for(disconnected.wait(), 5)
+    totals = cog._budget.report()["totals"]
+    assert (totals["requests"], totals["unknown_usage"], totals["held_usd"]) == (0, 0, "0")
+
+
+@pytest.mark.parametrize("decision", ["available", "full", "revoked"])
+async def test_cog_checks_month_and_permission_after_dns(network_cog, monkeypatch, decision):
+    cog, resolver = network_cog
+    ledger = cog._budget
+    month = "2030-12"
+    monkeypatch.setattr(services.budget_store, "utc_month", lambda: month)
+    allowed = True
+    received = []
+
+    async def permitted():
+        return allowed
+
+    async def handler(request):
+        await request.read()
+        received.append(month)
+        return local_reply()
+
+    async with local_service(handler) as (url, _):
+        endpoint = (url / "responses").with_host("delayed.invalid")
+        monkeypatch.setattr(services, "_RESPONSES_URL", endpoint)
+        engine = CharacterEngine(cog._http, "example-key", "gpt-4.1-mini", budget=ledger)
+        task = asyncio.create_task(
+            engine.respond("캐릭터", [Turn("가", "12:00", "호출")], can_send=permitted)
+        )
+        try:
+            await asyncio.wait_for(resolver.entered.wait(), 5)
+            assert ledger.report()["totals"]["requests"] == 1
+            if decision == "revoked":
+                allowed = False
+            else:
+                month = "2031-01"
+                if decision == "full":
+                    ledger.set_limit(0)
+            resolver.resume.set()
+            if decision == "available":
+                assert await task == Reply("안녕", "neutral")
+            else:
+                with pytest.raises(ServiceError, match="한도|permitted"):
+                    await task
+        finally:
+            resolver.resume.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert received == (["2031-01"] if decision == "available" else [])
+    assert ledger.report()["totals"]["requests"] == len(received)
+    month = "2030-12"
+    prior = ledger.report()["totals"]
+    assert (prior["requests"], prior["held_usd"], prior["unknown_usage"]) == (0, "0", 0)
 
 
 @pytest.mark.parametrize("sent", [True, False])

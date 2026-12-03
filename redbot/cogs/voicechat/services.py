@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import wave
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -39,6 +39,49 @@ class ServiceError(Exception):
 
 class _ConnectionNotEstablished(ServiceError):
     """HTTP 요청을 보내기 전에 연결 단계에서 실패했다."""
+
+
+class _ReservationExpired(Exception):
+    """헤더 송신 전에 UTC 월이 바뀌어 새 달의 예약이 필요하다."""
+
+
+@dataclass
+class _RequestProgress:
+    month: str
+    can_send: Callable[[], Awaitable[bool]] | None
+    # 추적이 없는 세션에서는 송신 여부를 확정할 수 없다.
+    definitely_unsent: bool = False
+    waited_for_connection: bool = False
+
+
+def request_trace_config() -> aiohttp.TraceConfig:
+    """헤더 송신 전에 Responses 요청의 예약 월과 연결 대기 중 권한 변경을 확인한다."""
+    trace = aiohttp.TraceConfig()
+
+    async def started(session, ctx, params):
+        if isinstance(ctx.trace_request_ctx, _RequestProgress):
+            ctx.trace_request_ctx.definitely_unsent = True
+
+    async def waiting(session, ctx, params):
+        if isinstance(ctx.trace_request_ctx, _RequestProgress):
+            ctx.trace_request_ctx.waited_for_connection = True
+
+    async def sending_headers(session, ctx, params):
+        progress = ctx.trace_request_ctx
+        if isinstance(progress, _RequestProgress):
+            if progress.waited_for_connection and progress.can_send is not None:
+                if not await progress.can_send():
+                    raise ServiceError("Character request is no longer permitted.")
+            # aiohttp가 헤더를 직렬화하기 직전에 예약 월을 확인한다.
+            if progress.month != budget_store.utc_month():
+                raise _ReservationExpired
+            progress.definitely_unsent = False
+
+    trace.on_request_start.append(started)
+    trace.on_connection_queued_start.append(waiting)
+    trace.on_connection_create_start.append(waiting)
+    trace.on_request_headers_sent.append(sending_headers)
+    return trace
 
 
 @dataclass(frozen=True)
@@ -332,13 +375,13 @@ class CharacterEngine:
                 month = budget_store.utc_month()
                 if not await _account(self.budget.dispatch, ticket, month):
                     continue
-                # 원장 잠금 및 권한 검사 대기 뒤에는 마지막 UTC 월을 확인하고 바로 전송한다.
+                # 원장 잠금이나 권한 검사 중 월이 바뀌면 연결을 열기 전에 다시 예약한다.
                 if can_send is not None and not await can_send():
                     raise ServiceError("Character request is no longer permitted.")
                 if month != budget_store.utc_month():
                     continue
                 ready = True
-                return ticket
+                return ticket, month
             finally:
                 if not ready:
                     await _account(self.budget.release, ticket)
@@ -380,28 +423,32 @@ class CharacterEngine:
         # 텍스트, 지시문, 스키마를 모두 포함한 ASCII JSON 바이트 수에
         # 메시지 프레이밍 여유분을 더해 전송 전 입력 비용을 보수적으로 예약한다.
         max_input = len(json.dumps(payload, ensure_ascii=True)) + 1024
-        ticket = await self._reserve_for_dispatch(max_input, can_send)
-        sent = True
-        usage = (None, None, None, None)
-        try:
-            body = await _request(
-                self.session,
-                "POST",
-                _RESPONSES_URL,
-                self._key,
-                media_type="application/json",
-                max_bytes=128 * 1024,
-                json=payload,
-            )
-            result = _json_object(body)
-            usage = _response_usage(result)
-            return _parse_reply(result)
-        except _ConnectionNotEstablished:
-            sent = False
-            raise
-        finally:
-            if sent:
-                # 불완전 응답·거부도 보고된 사용량을 기록하고 미보고 호출은 예약을 유지한다.
-                await _account(self.budget.finish, ticket, *usage)
-            else:
-                await _account(self.budget.release, ticket)
+        while True:
+            ticket, month = await self._reserve_for_dispatch(max_input, can_send)
+            progress = _RequestProgress(month, can_send)
+            usage = (None, None, None, None)
+            try:
+                body = await _request(
+                    self.session,
+                    "POST",
+                    _RESPONSES_URL,
+                    self._key,
+                    media_type="application/json",
+                    max_bytes=128 * 1024,
+                    json=payload,
+                    trace_request_ctx=progress,
+                )
+                result = _json_object(body)
+                usage = _response_usage(result)
+                return _parse_reply(result)
+            except _ReservationExpired:
+                continue
+            except _ConnectionNotEstablished:
+                progress.definitely_unsent = True
+                raise
+            finally:
+                if progress.definitely_unsent:
+                    await _account(self.budget.release, ticket)
+                else:
+                    # 불완전 응답·거부도 보고된 사용량을 기록하고 미보고 호출은 예약을 유지한다.
+                    await _account(self.budget.finish, ticket, *usage)
