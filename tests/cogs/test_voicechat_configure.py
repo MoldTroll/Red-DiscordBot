@@ -42,10 +42,9 @@ def revision(directory):
     return hashlib.sha256((directory / "voicechat.json").read_bytes()).hexdigest()
 
 
-def apply(directory, patch, expected):
-    return configure.main(
-        ["--directory", str(directory), "apply", "--patch", str(patch), "--expect", expected]
-    )
+def apply(directory, patch, expected, *options):
+    args = ["--directory", str(directory), "apply", "--patch", str(patch), "--expect", expected]
+    return configure.main([*args, *options])
 
 
 def write_patch(directory, changes, name="changes.json"):
@@ -143,6 +142,41 @@ def test_check_and_apply_validate_credential_files(instance, capsys):
     out, err = capsys.readouterr()
     assert not out and err
     assert str(instance) not in err and "mock-private-invalid" not in err
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_text_only_check_and_apply_without_worker_tokens(instance, capsys):
+    for field in ("stt_token_file", "tts_token_file"):
+        (instance / settings.CREDENTIAL_FILES[field]).unlink()
+    args = ["--directory", str(instance), "check"]
+    assert configure.main([*args, "--text-only"]) == 0
+    assert capsys.readouterr().out.strip() == "OK"
+    assert configure.main(args) == 1
+    before = revision(instance)
+    original = json.loads((instance / "voicechat.json").read_bytes())
+    changes = {"model": "example-model", "openai_key_file": "secrets/other.key"}
+    (instance / changes["openai_key_file"]).write_text("example-key", encoding="utf-8")
+    patch = write_patch(instance, changes)
+    assert apply(instance, patch, before, "--text-only") == 0
+    assert json.loads((instance / "voicechat.json").read_bytes()) == {**original, **changes}
+    assert apply(instance, patch, before, "--text-only") == 1
+    assert configure.main([*args, "--text-only"]) == 0
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"model": "invalid model"},
+        {"openai_key_file": "missing.key"},
+        {"model": "example-model", "stt_url": "https://worker.example"},
+        {"tts_token_file": "secrets/other.token"},
+        {"openai_key": "example-key"},
+    ],
+)
+def test_text_only_apply_rejects_invalid_or_unrelated_changes(instance, changes):
+    before = revision(instance)
+    assert apply(instance, write_patch(instance, changes), before, "--text-only") == 1
+    assert revision(instance) == before
 
 
 @pytest.mark.usefixtures("supports_acl_change")

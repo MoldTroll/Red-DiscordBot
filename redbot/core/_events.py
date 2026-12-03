@@ -388,7 +388,7 @@ def init_events(bot, cli_flags):
     async def on_message(message, /):
         await set_contextual_locales_from_guild(bot, message.guild)
 
-        await bot.process_commands(message)
+        await bot._process_gateway_message(message)
         discord_now = message.created_at
         if (
             not bot._checked_time_accuracy
