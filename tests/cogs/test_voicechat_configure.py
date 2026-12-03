@@ -924,6 +924,35 @@ def test_character_apply_rechecks_credential_paths_before_replacement(instance, 
     assert character.read_bytes() == original
 
 
+@pytest.mark.usefixtures("supports_acl_change")
+def test_unavailable_credential_path_does_not_block_character_management(instance, monkeypatch):
+    (instance / "unavailable").write_bytes(b"file")
+    if os.name == "nt":
+        (instance / "character.md.lock").touch()
+    candidate = "unavailable/sub/absent.key"
+    write_patch(instance, {"openai_key_file": candidate}, "voicechat.json")
+    original, before = configure.read_character(instance)
+    assert configure.character_revision(instance) == before
+    after = configure.apply_character(instance, b"updated", before)
+    assert configure.read_character(instance) == (b"updated", after)
+
+    # 식별자를 확인할 권한이 없으면 인증 파일과 다른 파일인지 단정할 수 없다.
+    path_stat = Path.stat
+
+    def denied(path, *args, **kwargs):
+        if path.name == "absent.key":
+            raise PermissionError()
+        return path_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    for read in (configure.read_character, configure.character_revision):
+        with pytest.raises(PermissionError):
+            read(instance)
+    with pytest.raises(PermissionError):
+        configure.apply_character(instance, original, after)
+    assert (instance / "character.md").read_bytes() == b"updated"
+
+
 @pytest.mark.parametrize("field", settings.CREDENTIAL_FILES)
 @requires_character_management
 def test_json_apply_refuses_new_character_credential(instance, field, capsys):

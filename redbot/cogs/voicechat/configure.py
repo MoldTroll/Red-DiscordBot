@@ -222,7 +222,7 @@ def _check_character_credentials(path: Path, metadata: os.stat_result, *, paths=
     for credential in paths:
         try:
             credential_info = credential.stat()
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
         if os.path.samestat(metadata, credential_info):
             raise SettingsError("캐릭터 파일과 인증 파일은 서로 다른 파일을 지정하세요.")

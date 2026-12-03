@@ -161,7 +161,7 @@ def check_lock_credentials(directory: Path, paths: Iterable[Path]):
         if metadata is not None:
             try:
                 info = path.stat()
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 continue
             if os.path.samestat(metadata, info):
                 raise SettingsError("캐릭터 잠금 파일과 인증 파일은 서로 다른 파일을 지정하세요.")
