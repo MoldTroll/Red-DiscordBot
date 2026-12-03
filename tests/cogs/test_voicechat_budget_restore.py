@@ -12,7 +12,7 @@ from uuid import UUID
 
 import pytest
 
-from redbot.cogs.voicechat.budget import BudgetError, BudgetLedger, budget_directory, utc_month
+from redbot.cogs.voicechat.budget import BudgetLedger, budget_directory, utc_month
 from redbot.cogs.voicechat.voicechat import VoiceChat
 from redbot.core import data_manager
 
@@ -120,6 +120,9 @@ def test_red_backup_restored_with_new_name_imports_legacy_only_once(tmp_path, bo
 
 
 def test_missing_or_replaced_ledger_blocks_cog_until_matching_backup_returns(tmp_path, boot):
+    # 앞선 테스트가 확장을 다시 로드해도 프로세스 풀이 부모에서 복원할 현재 예외 형식을 쓴다.
+    from redbot.cogs.voicechat.budget import BudgetError
+
     marker, before = boot("original", "limits")
     assert before["limit"] == 0 and before["dollar_limit"] == "100"
     directory = budget_directory(tmp_path)
@@ -127,14 +130,14 @@ def test_missing_or_replaced_ledger_blocks_cog_until_matching_backup_returns(tmp
     backup = tmp_path / "ledger.backup"
     database.replace(backup)
 
-    with pytest.raises(BudgetError):
+    with pytest.raises(BudgetError, match="원래 DB를 복원하세요"):
         boot("original")
     assert not database.exists()
 
     with closing(BudgetLedger(directory)) as replacement:
         assert replacement.generation != marker["ledger"]
         replacement.set_limit(77)
-    with pytest.raises(BudgetError):
+    with pytest.raises(BudgetError, match="원래 DB를 복원하세요"):
         boot("original")
     with closing(BudgetLedger(directory)) as replacement:
         assert replacement.report()["limit"] == 77
