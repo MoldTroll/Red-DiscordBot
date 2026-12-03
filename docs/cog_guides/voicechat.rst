@@ -20,6 +20,10 @@ Red가 봇 오너로 확인한 사용자는 해당 봇과의 DM에서 성격을 
 VoiceChat이 그 인스턴스의 ``<DATA_PATH>/cogs/VoiceChat/character.md``\ 를 직접 관리하므로
 HostRelay 설정, 대화용 서버 허용, 음성 연결이나 API 키가 필요 없습니다. 파일을 주고받을 때는 GPT 요청을 사용하지 않습니다.
 
+Discord 업로드와 CLI로 변경을 저장하려면 Red 호스트가 Windows 또는 Linux여야 합니다.
+macOS 등 다른 운영체제에서는 다운로드와 버전 조회가 가능하며, 새 내용으로 교체하려 하면 기존 파일이 유지됩니다.
+이런 호스트에서는 기존처럼 SFTP 또는 호스트의 편집기로 해당 인스턴스의 ``character.md``\ 를 수정하세요.
+
 #. 봇에게 DM으로 ``[p]voicechat character`` 또는 ``[p]voicechat character download``\ 를 보냅니다.
    봇이 보낸 ``character-<SHA-256>.md``\ 를 내려받습니다. 파일명에 든 64자리 해시는 편집 전 버전입니다.
 #. 파일명을 유지하고 말투와 성격을 편집합니다. 파일은 BOM을 포함할 수 있는 UTF-8이며 최대 16 KiB입니다.
