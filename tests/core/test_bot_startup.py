@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -72,6 +73,10 @@ async def test_concurrent_voicechat_extension_load_keeps_one_migration_and_live_
     monkeypatch.setattr(data_manager, "_instance_name", "primary")
     await red._async_setup_hook()
     spec = await red._cog_mgr.find_cog("voicechat")
+    # 실제 언로드가 지우는 패키지를 테스트 종료 후 복원해 먼저 수집된 다른 테스트와 격리한다.
+    for name, module in tuple(sys.modules.items()):
+        if name == spec.name or name.startswith(spec.name + "."):
+            monkeypatch.setitem(sys.modules, name, module)
     config = VoiceChat(red).config
     await config.budget.set({"month": utc_month(), "used": 9, "limit": 10})
     entered, resume = asyncio.Event(), asyncio.Event()
@@ -108,4 +113,5 @@ async def test_concurrent_voicechat_extension_load_keeps_one_migration_and_live_
         await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
         if "voicechat" in red.extensions:
             await red.unload_extension("voicechat")
+            assert spec.name not in sys.modules
         await config.clear_all_globals()
