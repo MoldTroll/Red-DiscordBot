@@ -67,7 +67,6 @@ class _Session:
         character,
         services,
         is_allowed,
-        reserve_request,
         can_process,
         previous_voice_state,
     ):
@@ -76,7 +75,6 @@ class _Session:
         self.character = character
         self.services = services
         self.is_allowed = is_allowed
-        self.reserve_request = reserve_request
         self.can_process = can_process
         self.loop = asyncio.get_running_loop()
         self.queue = asyncio.Queue(maxsize=QUEUE_SIZE)
@@ -201,13 +199,19 @@ class _Session:
         return True
 
     async def answer(self):
-        if not await self.reserve_request() or not await self.permitted():
+        if not await self.permitted():
             return
         self.expire_history()
         if not self.history:
             return
+        expires = self.history[0][0] + HISTORY_SECONDS
+
+        async def can_send():
+            # 예산 잠금을 기다리는 동안 권한이 바뀌거나 전달할 기록이 만료될 수 있다.
+            return await self.permitted() and self.loop.time() < expires
+
         reply = await self.services.engine.respond(
-            self.character, [item for _, item in self.history]
+            self.character, [item for _, item in self.history], can_send=can_send
         )
         if not await self.permitted():
             return
@@ -238,10 +242,9 @@ class _Session:
 class SessionManager:
     """서버당 세션을 하나만 허용한다. 뒤늦게 연결된 경우에도 연결을 닫을 때까지 자리를 유지한다."""
 
-    def __init__(self, is_allowed, connect_voice, reserve_request, *, can_process=None):
+    def __init__(self, is_allowed, connect_voice, *, can_process=None):
         self.is_allowed = is_allowed
         self.connect_voice = connect_voice
-        self.reserve_request = reserve_request
         self.can_process = can_process
         self.sessions = {}
         self.closed = False
@@ -275,7 +278,6 @@ class SessionManager:
             character,
             services,
             self.is_allowed,
-            self.reserve_request,
             self.can_process,
             previous_voice_state,
         )

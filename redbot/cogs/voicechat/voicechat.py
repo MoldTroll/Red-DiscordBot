@@ -1,17 +1,22 @@
 import asyncio
 import logging
-from datetime import datetime, timezone
+import re
+import sqlite3
 from typing import Optional
+from uuid import uuid4
 
 import aiohttp
 import discord
 
-from redbot.core import Config, commands
+from redbot.core import Config, commands, data_manager
 from redbot.core.data_manager import cog_data_path
+from redbot.core.utils.chat_formatting import pagify
 
-from .services import ServiceError
+from .budget import BudgetError, BudgetLedger, budget_directory
+from .budget_admin import budget_report, format_budget
+from .services import ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
-from .settings import SettingsError, build_clients, initialize, read_settings
+from .settings import SettingsError, build_clients, initialize, read_budget_group, read_settings
 from .text import TextMentions
 
 
@@ -61,7 +66,7 @@ class VoiceChat(commands.Cog):
         self.bot = bot
         self.config = Config.get_conf(self, identifier=5986147602, force_registration=True)
         self.config.register_global(
-            allowed_guilds=[], budget={"month": "", "used": 0, "limit": 300}
+            allowed_guilds=[], budget={"month": "", "used": 0, "limit": 300}, budget_identity={}
         )
         self._allowed = set()
         self._permissions_lock = asyncio.Lock()
@@ -71,20 +76,65 @@ class VoiceChat(commands.Cog):
         self._sessions = SessionManager(
             self._is_allowed,
             _connect,
-            self._reserve_request,
             can_process=self._can_process,
         )
         self._http = None
+        self._budget = None
 
     async def cog_load(self):
         self.directory = cog_data_path(self)
         await asyncio.to_thread(initialize, self.directory)
         self._allowed.update(await self.config.allowed_guilds())
-        self._http = aiohttp.ClientSession(
-            connector=aiohttp.TCPConnector(limit=8),
-            cookie_jar=aiohttp.DummyCookieJar(),
-            auto_decompress=False,
+        try:
+            async with self.config.budget_identity.get_lock():
+                await _finish_before_cancellation(self._start_budget())
+            self._http = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(limit=8),
+                cookie_jar=aiohttp.DummyCookieJar(),
+                auto_decompress=False,
+                trace_configs=[request_trace_config()],
+            )
+        except BaseException:
+            if self._budget is not None:
+                await _finish_before_cancellation(asyncio.to_thread(self._budget.close))
+            raise
+
+    async def _start_budget(self):
+        group = await asyncio.to_thread(read_budget_group, self.directory)
+        identity = await self.config.budget_identity()
+        if identity == {}:
+            # 처음 이관하는 Red를 이름과 무관하게 구별한다. 원장을 쓰기 전에 백업 대상에 저장한다.
+            identity = {"id": uuid4().hex}
+            await self.config.budget_identity.set(identity)
+        elif not isinstance(identity, dict) or not (
+            set(identity) in ({"id"}, {"id", "ledger"}, {"id", "ledger", "pending"})
+            and all(
+                isinstance(value, str) and re.fullmatch("[a-f0-9]{32}", value)
+                for key, value in identity.items()
+                if key != "pending"
+            )
+            and ("pending" not in identity or identity["pending"] is True)
+        ):
+            raise BudgetError("예산 원장 식별 정보를 확인하세요. 인스턴스와 원장의 같은 백업을 복원하세요.")
+        self._budget = await asyncio.to_thread(
+            BudgetLedger,
+            budget_directory(data_manager.metadata_file().parent),
+            group,
+            expected_generation=identity.get("ledger"),
         )
+        instance = data_manager.instance_name()
+        legacy = await self.config.budget()
+        if "ledger" not in identity:
+            identity.update(ledger=self._budget.generation, pending=True)
+            await self.config.budget_identity.set(identity)
+        if identity.get("pending"):
+            # 예산 이관 후 설정 쓰기가 실패하면 같은 ID로 멱등하게 재시도한다.
+            await asyncio.to_thread(
+                self._budget.prepare_migration, instance, legacy, migration_id=identity["id"]
+            )
+            del identity["pending"]
+            await self.config.budget_identity.set(identity)
+        await asyncio.to_thread(self._budget.start, instance, legacy, migration_id=identity["id"])
 
     def _is_allowed(self, guild_id):
         return not self._closing and guild_id in self._allowed
@@ -103,32 +153,18 @@ class VoiceChat(commands.Cog):
         finally:
             async with self._permissions_lock:
                 self._allowed.clear()
-            if self._http:
-                await self._http.close()
+            try:
+                if self._http:
+                    await self._http.close()
+            finally:
+                if self._budget is not None:
+                    await asyncio.to_thread(self._budget.close)
 
     async def red_delete_data_for_user(self, *, user_id, **kwargs):
         """참여자의 말이나 그 내용을 인용한 답변이 남을 수 있는 텍스트 문맥을 지운다."""
         tasks = self._text.forget(user_id=user_id)
         if tasks:
             await _finish_before_cancellation(asyncio.gather(*tasks, return_exceptions=True))
-
-    async def _reserve_request(self):
-        # 응답 시간 초과나 취소도 사용량에 포함되도록 요청을 보내기 전에 사용 횟수를 올린다.
-        group = self.config.budget
-        async with group.get_lock():
-            budget = await group()
-            month = datetime.now(timezone.utc).strftime("%Y-%m")
-            if month < budget["month"]:
-                return False
-            new_month = month != budget["month"]
-            if new_month:
-                budget.update(month=month, used=0)
-            reserved = budget["used"] < budget["limit"]
-            if reserved:
-                budget["used"] += 1
-            if new_month or reserved:
-                await _finish_before_cancellation(group.set(budget))
-            return reserved
 
     async def _can_process(self, channel):
         guild = channel.guild
@@ -138,7 +174,7 @@ class VoiceChat(commands.Cog):
         return bool(me and me.voice and me.voice.channel == channel)
 
     async def _services(self, settings):
-        return await asyncio.to_thread(build_clients, settings, self._http)
+        return await asyncio.to_thread(build_clients, settings, self._http, budget=self._budget)
 
     async def _require_owner(self, ctx):
         if not await self.bot.is_owner(ctx.author):
@@ -217,20 +253,40 @@ class VoiceChat(commands.Cog):
     @voicechat.command()
     @commands.is_owner()
     async def limit(self, ctx, requests: Optional[int] = None):
-        """이번 UTC 월의 GPT 요청 사용량을 보거나 인스턴스 상한을 바꿉니다."""
+        """이번 UTC 월의 GPT 요청 사용량을 보거나 그룹 전체의 요청 상한을 바꿉니다."""
+        if requests is None:
+            await self._show_budget(ctx, "usage", detailed=False)
+        else:
+            await self._show_budget(ctx, "limit", requests, detailed=False)
+
+    @voicechat.command()
+    @commands.is_owner()
+    async def usage(self, ctx):
+        """공유 그룹의 실행 현황, 월 사용량, 모델 단가와 예산을 봅니다."""
+        await self._show_budget(ctx, "usage")
+
+    @voicechat.command()
+    @commands.is_owner()
+    async def usd(self, ctx, amount: str):
+        """월 달러 상한을 설정합니다. off를 지정하면 달러 상한을 끕니다."""
+        await self._show_budget(ctx, "usd", amount)
+
+    @voicechat.command()
+    @commands.is_owner()
+    async def price(self, ctx, model: str, input_rate: str, cached_rate: str, output_rate: str):
+        """모델의 일반 입력·캐시 입력·출력 백만 토큰당 미국 달러 단가를 설정합니다."""
+        await self._show_budget(ctx, "price", model, input_rate, cached_rate, output_rate)
+
+    async def _show_budget(self, ctx, action, *values, detailed=True):
         await self._require_owner(ctx)
-        if requests is not None and not 0 <= requests <= 20_000:
-            return await ctx.send("월 요청 한도는 0~20000회로 지정하세요.")
-        group = self.config.budget
-        async with group.get_lock():
-            budget = await group()
-            if requests is not None and requests != budget["limit"]:
-                budget["limit"] = requests
-                await _finish_before_cancellation(group.set(budget))
-            month = datetime.now(timezone.utc).strftime("%Y-%m")
-            used = budget["used"] if budget["month"] == month else 0
-            count = budget["limit"]
-        await ctx.send(f"{month} UTC · 이 인스턴스의 GPT 요청 {used}/{count}회")
+        try:
+            report = await asyncio.to_thread(budget_report, self._budget, action, *values)
+        except BudgetError as exc:
+            return await ctx.send(str(exc))
+        except (OSError, sqlite3.Error):
+            return await ctx.send("공유 예산 저장소를 열거나 갱신할 수 없습니다. 파일 접근 권한과 상태를 확인하세요.")
+        for page in pagify(format_budget(report, detailed=detailed)):
+            await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
 
     @voicechat.command()
     @commands.guild_only()

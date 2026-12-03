@@ -1,4 +1,5 @@
 import asyncio
+import json
 from contextlib import nullcontext
 from pathlib import Path
 import subprocess
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
+import pytest
 
 from redbot.core import _downloader, data_manager
 from redbot.core._cli import parse_cli_flags
@@ -38,7 +40,7 @@ async def owner_command(red, name, *args):
 
 
 async def ask(red, cog):
-    from redbot.cogs.voicechat.services import Reply
+    from .test_voicechat_services import model_response, reported_usage
 
     channel = MagicMock(spec=discord.TextChannel)
     guild = channel.guild = MagicMock(spec=discord.Guild)
@@ -71,26 +73,73 @@ async def ask(red, cog):
         return posted
 
     channel.send = AsyncMock(side_effect=post)
-    reply = Reply("반가워요!", "happy")
+    reply = {"text": "반가워요!", "tone": "happy"}
+    response = {**model_response(reply), **reported_usage()}
     with patch(
-        "redbot.cogs.voicechat.settings.CharacterEngine.respond", return_value=reply
-    ) as respond:
+        "redbot.cogs.voicechat.services._request", return_value=json.dumps(response).encode()
+    ) as request:
         red.dispatch("message", msg)
         await asyncio.wait_for(sent.wait(), 5)
         await asyncio.wait_for(asyncio.gather(*cog._text._active), 5)
-        character, turns = respond.await_args.args
-        assert character == "다정한 사서" and [turn.text for turn in turns] == ["안녕?"]
-    assert channel.send.await_args.args == (reply.text,)
+        request.assert_awaited_once()
+        payload = request.await_args.kwargs["json"]
+        assert "다정한 사서" in payload["instructions"]
+        assert [turn["text"] for turn in json.loads(payload["input"])] == ["안녕?"]
+    channel.send.assert_awaited_once()
+    assert channel.send.await_args.args == (reply["text"],)
     posted.delete.assert_not_awaited()
-    assert (await cog.config.budget())["used"] == 1
+    usage = cog._budget.report()["totals"]
+    assert (
+        usage["requests"],
+        usage["input_tokens"],
+        usage["output_tokens"],
+        usage["cached_tokens"],
+    ) == (1, 87, 15, 32)
+
+
+async def use_remaining_voice_request(cog):
+    from redbot.cogs.voicechat import services, settings
+    from .test_voicechat_services import model_response, reported_usage
+
+    for name in ("stt.token", "tts.token"):
+        (cog.directory / "secrets" / name).write_text("example-worker", encoding="ascii")
+    clients = await cog._services(settings.read_settings(cog.directory))
+    turns = [services.Turn("A", "12:00", "음성 질문")]
+    response = {
+        **model_response({"text": "음성 대답", "tone": "neutral"}),
+        **reported_usage(input_tokens=10, output_tokens=4, cached_tokens=3),
+    }
+    with patch.object(services, "_request", return_value=json.dumps(response).encode()) as request:
+        assert (await clients.engine.respond("다정한 사서", turns)).text == "음성 대답"
+        with pytest.raises(services.ServiceError, match="한도"):
+            await clients.engine.respond("다정한 사서", turns)
+        request.assert_awaited_once()
+    report = cog._budget.report()
+    assert report["limit"] == 2
+    for usage in (
+        report["totals"],
+        report["instances"]["example"],
+        report["models"]["test-model-2026-01-01"],
+    ):
+        assert (
+            usage["requests"],
+            usage["input_tokens"],
+            usage["output_tokens"],
+            usage["cached_tokens"],
+        ) == (2, 97, 19, 35)
 
 
 async def boot(directory, stage):
-    data_manager.basic_config = {
-        **data_manager.basic_config_default,
-        "DATA_PATH": str(directory),
-        "STORAGE_TYPE": "JSON",
-    }
+    data_manager.config_file = directory / "config.json"
+    if stage == "new":
+        instance = dict(
+            data_manager.basic_config_default,
+            DATA_PATH=str(directory / "instance"),
+            STORAGE_TYPE="JSON",
+            STORAGE_DETAILS={},
+        )
+        data_manager.config_file.write_text(json.dumps({"example": instance}), encoding="utf-8")
+    data_manager.load_basic_configuration("example")
     red = Red(
         cli_flags=parse_cli_flags(["example"]), intents=discord.Intents.default(), owner_ids={7}
     )
@@ -118,8 +167,9 @@ async def boot(directory, stage):
         elif stage == "restore":
             cog = red.get_cog("VoiceChat")
             assert cog is not None and red.get_command("voicechat").cog is cog
-            assert cog._is_allowed(123) and (await cog.config.budget())["limit"] == 2
+            assert cog._is_allowed(123) and cog._budget.report()["limit"] == 2
             assert await red._config.packages() == ["voicechat"]
+            await use_remaining_voice_request(cog)
             await owner_command(red, "unload", "voicechat")
             assert cog._http.closed and red.get_cog("VoiceChat") is None
             assert await red._config.packages() == []

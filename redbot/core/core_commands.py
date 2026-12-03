@@ -188,8 +188,7 @@ class CoreLogic:
 
         async for spec, name in AsyncIter(pkg_specs, steps=10):
             try:
-                self._cleanup_and_refresh_modules(spec.name)
-                await bot.load_extension(spec)
+                await bot.load_extension(spec, refresh=True)
             except errors.PackageAlreadyLoaded:
                 alreadyloaded_packages.append(name)
             except errors.CogLoadError as e:
@@ -5811,9 +5810,7 @@ class Core(commands.commands._RuleDropper, commands.Cog, CoreLogic):
         if spec is None:
             raise LookupError("No such cog found.")
 
-        self._cleanup_and_refresh_modules(spec.name)
-
-        await self.bot.load_extension(spec)
+        await self.bot.load_extension(spec, refresh=True)
 
     async def rpc_unload(self, request):
         cog_name = request.params[0]

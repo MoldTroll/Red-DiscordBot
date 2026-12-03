@@ -1,16 +1,23 @@
+import asyncio
 import io
 import json
+import socket
+import sqlite3
+import threading
 import wave
-from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from contextlib import asynccontextmanager, contextmanager
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 import pytest
 
+from redbot.cogs import voicechat
 from redbot.cogs.voicechat import services
+from redbot.cogs.voicechat.budget import BudgetError, BudgetLedger
 from redbot.cogs.voicechat.services import CharacterEngine, Reply, ServiceError, Turn, WorkerClient
+from redbot.core import data_manager
 
 
 @asynccontextmanager
@@ -71,6 +78,18 @@ def model_response(reply, *, status="completed", part_type="output_text"):
     }
 
 
+def reported_usage(input_tokens=87, output_tokens=15, cached_tokens=32):
+    return {
+        "model": "test-model-2026-01-01",
+        "service_tier": "default",
+        "usage": {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "input_tokens_details": {"cached_tokens": cached_tokens},
+        },
+    }
+
+
 async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
     turns = [Turn("화자 1", f"12:00:{i:02}", f"전사 {i}") for i in range(25)]
     called = []
@@ -80,6 +99,7 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
         assert request.headers["Authorization"] == "Bearer cloud-secret"
         body = await request.json()
         assert body["model"] == "test-model"
+        assert body["service_tier"] == "default"
         assert body["store"] is False
         assert body["max_output_tokens"] == services.MAX_OUTPUT_TOKENS
         assert "캐릭터 설정 예시" in body["instructions"]
@@ -90,13 +110,23 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
         spec = body["text"]["format"]
         assert spec["type"] == "json_schema" and spec["strict"] is True
         assert set(spec["schema"]["properties"]["tone"]["enum"]) == set(services.TONES)
-        return web.json_response(model_response({"text": "정말?", "tone": "neutral"}))
+        return web.json_response(
+            {**model_response({"text": "정말?", "tone": "neutral"}), **reported_usage()}
+        )
 
     async with local_service(handler) as (url, session):
         monkeypatch.setattr(services, "_RESPONSES_URL", url / "v1" / "responses")
-        engine = CharacterEngine(session, "cloud-secret", "test-model")
+        budget = Mock()
+        engine = CharacterEngine(session, "cloud-secret", "test-model", budget=budget)
         assert await engine.respond("캐릭터 설정 예시", turns) == Reply("정말?", "neutral")
     assert called == [("POST", "/v1/responses")]
+    budget.reserve.assert_called_once()
+    model, max_input, max_output = budget.reserve.call_args.args
+    assert model == "test-model" and max_input >= 87 and max_output == services.MAX_OUTPUT_TOKENS
+    budget.finish.assert_called_once_with(
+        budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32, True, None
+    )
+    budget.release.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -115,14 +145,517 @@ async def test_invalid_model_output_fails_without_retry(monkeypatch, result):
 
     async def handler(request):
         called.append(request.path)
-        return web.json_response(result)
+        return web.json_response({**result, **reported_usage()})
 
     async with local_service(handler) as (url, session):
         monkeypatch.setattr(services, "_RESPONSES_URL", url / "v1" / "responses")
-        engine = CharacterEngine(session, "key", "model")
+        budget = Mock()
+        engine = CharacterEngine(session, "key", "test-model", budget=budget)
         with pytest.raises(ServiceError):
             await engine.respond("테스트 설정", [Turn("A", "12:00", "안녕")])
     assert called == ["/v1/responses"]
+    budget.finish.assert_called_once_with(
+        budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32, True, None
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [
+        ({}, (None, None, None, None)),
+        ({"model": "model", "usage": None}, ("model", None, None, None)),
+        (reported_usage(-1), ("test-model-2026-01-01", None, None, None)),
+        (reported_usage(output_tokens=True), ("test-model-2026-01-01", None, None, None)),
+        (reported_usage(cached_tokens=88), ("test-model-2026-01-01", 87, 15, None)),
+        (reported_usage(cached_tokens=None), ("test-model-2026-01-01", 87, 15, None)),
+        ({"model": "invalid model"}, (None, None, None, None)),
+        ({"model": "sk-private-example"}, (None, None, None, None)),
+    ],
+)
+async def test_unknown_usage_preserves_reply_and_finishes_once(monkeypatch, fields, expected):
+    budget = Mock()
+    result = {**model_response({"text": "대답", "tone": "happy"}), **fields}
+    request = AsyncMock(return_value=json.dumps(result).encode())
+    monkeypatch.setattr(services, "_request", request)
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    assert await engine.respond("캐릭터", [Turn("가", "12:00", "호출")]) == Reply("대답", "happy")
+    request.assert_awaited_once()
+    budget.finish.assert_called_once_with(
+        budget.reserve.return_value, *expected, fields.get("service_tier") == "default", None
+    )
+
+
+async def test_denial_or_invalid_input_never_sends(monkeypatch):
+    request = AsyncMock()
+    monkeypatch.setattr(services, "_request", request)
+    turns = [Turn("가", "12:00", "호출")]
+    budget = Mock()
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    with pytest.raises(ServiceError):
+        await engine.respond("", turns)
+    budget.reserve.assert_not_called()
+    with pytest.raises(ServiceError):
+        await CharacterEngine(None, "key", "model").respond("캐릭터", turns)
+    budget.reserve.side_effect = services.BudgetError("월 한도 초과")
+    with pytest.raises(ServiceError, match="월 한도"):
+        await engine.respond("캐릭터", turns)
+    budget.reserve.side_effect = None
+    with pytest.raises(ServiceError):
+        await engine.respond("캐릭터", turns, can_send=AsyncMock(return_value=False))
+    budget.release.assert_called_once_with(budget.reserve.return_value)
+    budget.finish.assert_not_called()
+    request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("tier", "breakdown", "cost", "hold", "unpriced"),
+    [
+        ("default", {"ttl_30m_tokens": 500, "ttl_12h_tokens": 300}, "0.00306", "0", 0),
+        ("default", None, "0", "0.0051", 0),
+        ("default", {"ttl_30m_tokens": True, "ttl_12h_tokens": 799}, "0", "0.0051", 0),
+        ("priority", {"ttl_30m_tokens": 500, "ttl_12h_tokens": 300}, "0", "0", 1),
+        (None, {"ttl_30m_tokens": 500, "ttl_12h_tokens": 300}, "0", "0", 1),
+    ],
+)
+async def test_standard_tier_write_pricing_uses_reported_ttl(
+    tmp_path, monkeypatch, tier, breakdown, cost, hold, unpriced
+):
+    ledger = BudgetLedger(tmp_path / "budget")
+    ledger.start("example", {"month": "", "used": 0, "limit": 10})
+    try:
+        ledger.set_price("gpt-6.2-sol", "2", "0.10", "10")
+        ledger.set_dollar_limit("100")
+        details = {"cached_tokens": 100, "cache_write_tokens": 800}
+        if breakdown is not None:
+            details["cache_write_tokens_details"] = breakdown
+        result = {
+            **model_response({"text": "대답", "tone": "happy"}),
+            "model": "gpt-6.2-sol-2026-01-01",
+            "usage": {"input_tokens": 1000, "output_tokens": 10, "input_tokens_details": details},
+        }
+        if tier is not None:
+            result["service_tier"] = tier
+        request = AsyncMock(return_value=json.dumps(result).encode())
+        monkeypatch.setattr(services, "_request", request)
+        engine = CharacterEngine(None, "key", "gpt-6.2-sol", budget=ledger)
+        turns = [Turn("가", "12:00", "호출")]
+        assert await engine.respond("캐릭터", turns) == Reply("대답", "happy")
+        totals = ledger.report()["totals"]
+        assert (totals["input_tokens"], totals["cached_tokens"], totals["output_tokens"]) == (
+            1000,
+            100,
+            10,
+        )
+        assert (totals["known_usd"], totals["held_usd"], totals["unpriced"]) == (
+            cost,
+            hold,
+            unpriced,
+        )
+        if unpriced:
+            with pytest.raises(ServiceError, match="usd off"):
+                await engine.respond("캐릭터", turns)
+        request.assert_awaited_once()
+    finally:
+        ledger.close()
+
+
+def test_dollar_admission_covers_expensive_writes_and_unknown_models(tmp_path):
+    ledger = BudgetLedger(tmp_path / "budget")
+    ledger.start("example", {"month": "", "used": 0, "limit": 10})
+    try:
+        ledger.set_price("gpt-6.2-sol", "2", "0.10", "10")
+        ledger.set_price("new-model", "2", "0.10", "10")
+        ledger.set_dollar_limit("0.004")
+        with pytest.raises(BudgetError, match="달러 예산"):
+            ledger.reserve("gpt-6.2-sol", 1000, 0)
+        with pytest.raises(BudgetError, match="과금 방식"):
+            ledger.reserve("new-model", 1, 1)
+        ledger.set_dollar_limit("0.005")
+        ledger.reserve("gpt-6.2-sol", 1000, 0)
+        totals = ledger.report()["totals"]
+        assert (totals["requests"], totals["held_usd"]) == (1, "0.005")
+        ledger.set_dollar_limit(None)
+        ledger.reserve("new-model", 1, 1)
+        assert ledger.report()["totals"]["unpriced"] == 1
+    finally:
+        ledger.close()
+
+
+async def test_cancel_during_reservation_releases_unsent_call(monkeypatch):
+    request = AsyncMock()
+    monkeypatch.setattr(services, "_request", request)
+    entered, resume = threading.Event(), threading.Event()
+
+    def reserve(*args):
+        entered.set()
+        assert resume.wait(5)
+        return "ticket"
+
+    budget = Mock()
+    budget.reserve.side_effect = reserve
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    task = asyncio.create_task(engine.respond("캐릭터", [Turn("가", "12:00", "호출")]))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+    finally:
+        resume.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    budget.release.assert_called_once_with("ticket")
+    budget.finish.assert_not_called()
+    request.assert_not_awaited()
+
+
+async def test_refused_connection_releases_request_and_dollar_reservation(tmp_path, monkeypatch):
+    ledger = BudgetLedger(tmp_path / "budget")
+    ledger.start("example", {"limit": 1, "month": "", "used": 0})
+    try:
+        ledger.set_price("gpt-4.1-mini", "1", "1", "1")
+        ledger.set_dollar_limit("1")
+        with socket.socket() as bound:
+            # 포트를 바인딩하고 listen하지 않아 다른 서버가 포트를 차지할 수 없다.
+            bound.bind(("127.0.0.1", 0))
+            endpoint = services.URL.build(
+                scheme="http", host="127.0.0.1", port=bound.getsockname()[1]
+            )
+            monkeypatch.setattr(services, "_RESPONSES_URL", endpoint)
+            async with aiohttp.ClientSession() as http:
+                engine = CharacterEngine(http, "example-key", "gpt-4.1-mini", budget=ledger)
+                with pytest.raises(ServiceError):
+                    await engine.respond("캐릭터", [Turn("가", "12:00", "호출")])
+        totals = ledger.report()["totals"]
+        assert (totals["requests"], totals["held_usd"], totals["unknown_usage"]) == (0, "0", 0)
+        assert ledger.reserve("gpt-4.1-mini", 100, 5)
+    finally:
+        ledger.close()
+
+
+class PausedResolver(aiohttp.abc.AbstractResolver):
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.resume = asyncio.Event()
+
+    async def resolve(self, host, port, family):
+        self.entered.set()
+        await self.resume.wait()
+        return [
+            dict(
+                hostname=host, host="127.0.0.1", port=port, family=socket.AF_INET, proto=0, flags=0
+            )
+        ]
+
+    async def close(self):
+        self.resume.set()
+
+
+@pytest.fixture
+async def network_cog(red, monkeypatch, tmp_path):
+    resolver = PausedResolver()
+    connector = aiohttp.TCPConnector(limit=1, resolver=resolver)
+    monkeypatch.setattr(aiohttp, "TCPConnector", lambda **kwargs: connector)
+    monkeypatch.setattr(data_manager, "config_file", tmp_path / "config.json")
+    monkeypatch.setattr(data_manager, "_instance_name", "red-a")
+    await voicechat.setup(red)
+    cog = red.get_cog("VoiceChat")
+    try:
+        cog._budget.set_limit(1)
+        cog._budget.set_price("gpt-4.1-mini", "1", "1", "1")
+        cog._budget.set_dollar_limit("1")
+        yield cog, resolver
+    finally:
+        resolver.resume.set()
+        await red.remove_cog("VoiceChat")
+        await cog.config.clear_all_globals()
+
+
+def shorten_post_timeout(http, monkeypatch):
+    request = http.request
+
+    def short_deadline(method, url, **kwargs):
+        if method == "POST":
+            kwargs["timeout"] = aiohttp.ClientTimeout(total=0.5)
+        return request(method, url, **kwargs)
+
+    monkeypatch.setattr(http, "request", short_deadline)
+
+
+async def interrupt_at(task, reached, stop):
+    try:
+        await asyncio.wait_for(reached.wait(), 5)
+        if stop == "cancel":
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if stop == "cancel" else ServiceError):
+            await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+def local_reply():
+    return web.json_response(
+        {
+            **model_response({"text": "안녕", "tone": "neutral"}),
+            **reported_usage(),
+            "model": "gpt-4.1-mini",
+        }
+    )
+
+
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+@pytest.mark.parametrize("stage", ["dns", "queue", "received"])
+async def test_cog_reservation_tracks_actual_http_send(network_cog, monkeypatch, stage, stop):
+    cog, resolver = network_cog
+    http, ledger = cog._http, cog._budget
+    worker_received, post_received = asyncio.Event(), asyncio.Event()
+    resume_server = asyncio.Event()
+    transports = []
+
+    async def handler(request):
+        transports.append((request.method, request.transport))
+        if request.method == "GET":
+            worker_received.set()
+            if stage == "queue":
+                await resume_server.wait()
+            return web.Response()
+        await request.read()
+        post_received.set()
+        await resume_server.wait()
+        return local_reply()
+
+    queued = asyncio.Event()
+    probe = aiohttp.TraceConfig()
+
+    async def entered_queue(session, ctx, params):
+        queued.set()
+
+    probe.on_connection_queued_start.append(entered_queue)
+    probe.freeze()
+    http.trace_configs.append(probe)
+    if stop == "timeout":
+        shorten_post_timeout(http, monkeypatch)
+
+    app = web.Application()
+    app.router.add_route("*", "/{path:.*}", handler)
+    async with TestServer(app) as server:
+        url = server.make_url("/")
+        if stage == "dns":
+            url = url.with_host("delayed.invalid")
+        monkeypatch.setattr(services, "_RESPONSES_URL", url / "responses")
+        worker = WorkerClient(http, str(url), "example-worker")
+        engine = CharacterEngine(http, "example-key", "gpt-4.1-mini", budget=ledger)
+        turns = [Turn("가", "12:00", "호출")]
+        worker_task = None
+        try:
+            if stage == "queue":
+                worker_task = asyncio.create_task(worker.health())
+                await asyncio.wait_for(worker_received.wait(), 5)
+            elif stage == "received":
+                # 워커가 연 연결을 풀에서 재사용해도 실제 송신 이후에는 예약을 보류한다.
+                await worker.health()
+            task = asyncio.create_task(engine.respond("캐릭터", turns))
+            reached = {"dns": resolver.entered, "queue": queued, "received": post_received}[stage]
+            await interrupt_at(task, reached, stop)
+        finally:
+            resolver.resume.set()
+            resume_server.set()
+            if worker_task is not None:
+                await worker_task
+
+        totals = ledger.report()["totals"]
+        if stage == "received":
+            assert [method for method, _ in transports] == ["GET", "POST"]
+            assert transports[0][1] is transports[1][1]
+            assert (totals["requests"], totals["unknown_usage"]) == (1, 1)
+            assert float(totals["held_usd"]) > 0
+            with pytest.raises(ServiceError, match="요청 한도"):
+                await engine.respond("캐릭터", turns)
+            assert len(transports) == 2
+        else:
+            assert not post_received.is_set()
+            assert (totals["requests"], totals["unknown_usage"], totals["held_usd"]) == (0, 0, "0")
+            assert await engine.respond("캐릭터", turns) == Reply("안녕", "neutral")
+            assert [method for method, _ in transports].count("POST") == 1
+            totals = ledger.report()["totals"]
+            assert (totals["requests"], totals["unknown_usage"], totals["held_usd"]) == (1, 0, "0")
+
+
+@pytest.mark.parametrize("stop", ["cancel", "timeout"])
+async def test_cog_refunds_interrupted_tls_handshake(network_cog, monkeypatch, stop):
+    cog, _ = network_cog
+    client_hello, disconnected = asyncio.Event(), asyncio.Event()
+
+    async def pause_tls(reader, writer):
+        try:
+            # TLS ClientHello를 수신한 뒤 응답을 보류해 HTTP 헤더 송신을 막는다.
+            if await reader.readexactly(1) == b"\x16":
+                client_hello.set()
+            await reader.read()
+        finally:
+            writer.close()
+            disconnected.set()
+
+    async with await asyncio.start_server(pause_tls, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        endpoint = services.URL.build(scheme="https", host="127.0.0.1", port=port)
+        monkeypatch.setattr(services, "_RESPONSES_URL", endpoint)
+        if stop == "timeout":
+            shorten_post_timeout(cog._http, monkeypatch)
+        engine = CharacterEngine(cog._http, "example-key", "gpt-4.1-mini", budget=cog._budget)
+        task = asyncio.create_task(engine.respond("캐릭터", [Turn("가", "12:00", "호출")]))
+        await interrupt_at(task, client_hello, stop)
+        await asyncio.wait_for(disconnected.wait(), 5)
+    totals = cog._budget.report()["totals"]
+    assert (totals["requests"], totals["unknown_usage"], totals["held_usd"]) == (0, 0, "0")
+
+
+@pytest.mark.parametrize("decision", ["available", "full", "revoked"])
+async def test_cog_checks_month_and_permission_after_dns(network_cog, monkeypatch, decision):
+    cog, resolver = network_cog
+    ledger = cog._budget
+    month = "2030-12"
+    monkeypatch.setattr(services.budget_store, "utc_month", lambda: month)
+    allowed = True
+    received = []
+
+    async def permitted():
+        return allowed
+
+    async def handler(request):
+        await request.read()
+        received.append(month)
+        return local_reply()
+
+    async with local_service(handler) as (url, _):
+        endpoint = (url / "responses").with_host("delayed.invalid")
+        monkeypatch.setattr(services, "_RESPONSES_URL", endpoint)
+        engine = CharacterEngine(cog._http, "example-key", "gpt-4.1-mini", budget=ledger)
+        task = asyncio.create_task(
+            engine.respond("캐릭터", [Turn("가", "12:00", "호출")], can_send=permitted)
+        )
+        try:
+            await asyncio.wait_for(resolver.entered.wait(), 5)
+            assert ledger.report()["totals"]["requests"] == 1
+            if decision == "revoked":
+                allowed = False
+            else:
+                month = "2031-01"
+                if decision == "full":
+                    ledger.set_limit(0)
+            resolver.resume.set()
+            if decision == "available":
+                assert await task == Reply("안녕", "neutral")
+            else:
+                with pytest.raises(ServiceError, match="한도|permitted"):
+                    await task
+        finally:
+            resolver.resume.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert received == (["2031-01"] if decision == "available" else [])
+    assert ledger.report()["totals"]["requests"] == len(received)
+    month = "2030-12"
+    prior = ledger.report()["totals"]
+    assert (prior["requests"], prior["held_usd"], prior["unknown_usage"]) == (0, "0", 0)
+
+
+@pytest.mark.parametrize("sent", [True, False])
+async def test_known_settlement_retries_after_sqlite_writer_releases(tmp_path, monkeypatch, sent):
+    ledger = BudgetLedger(tmp_path / "budget")
+    ledger.start("example", {"limit": 1, "month": "", "used": 0})
+    connect = sqlite3.connect
+    writer = connect(ledger.path)
+    original_write = ledger._write
+    blocked = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    @contextmanager
+    def observe_contention(**options):
+        try:
+            with original_write(**options) as db:
+                yield db
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                loop.call_soon_threadsafe(blocked.set)
+            raise
+
+    def quick_timeout(*args, **kwargs):
+        return connect(*args, **{**kwargs, "timeout": 0.02})
+
+    async def can_send():
+        if not sent:
+            writer.execute("BEGIN IMMEDIATE")
+        return sent
+
+    async def respond(*args, **kwargs):
+        writer.execute("BEGIN IMMEDIATE")
+        response = {**model_response({"text": "안녕하세요", "tone": "happy"}), **reported_usage()}
+        return json.dumps(response).encode()
+
+    request = AsyncMock(side_effect=respond)
+    monkeypatch.setattr(services, "_request", request)
+    monkeypatch.setattr(ledger, "_write", observe_contention)
+    monkeypatch.setattr(sqlite3, "connect", quick_timeout)
+    engine = CharacterEngine(None, "example-key", "test-model", budget=ledger)
+    task = asyncio.create_task(engine.respond("예시", [Turn("가", "00:00", "호출")], can_send=can_send))
+    try:
+        try:
+            await asyncio.wait_for(blocked.wait(), 3)
+            assert not task.done()
+        finally:
+            writer.close()
+        if sent:
+            assert (await task).text == "안녕하세요"
+        else:
+            with pytest.raises(ServiceError):
+                await task
+        totals = ledger.report()["totals"]
+        assert request.await_count == totals["requests"] == int(sent)
+        assert (totals["input_tokens"], totals["pending"]) == (87 if sent else 0, 0)
+    finally:
+        await asyncio.gather(task, return_exceptions=True)
+        ledger.close()
+
+
+async def test_unavailable_ledger_does_not_send_or_reveal_storage_error(monkeypatch):
+    request, budget = AsyncMock(), Mock()
+    monkeypatch.setattr(services, "_request", request)
+    budget.reserve.side_effect = OSError("private storage path")
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    with pytest.raises(ServiceError, match="공유 예산 저장소") as failure:
+        await engine.respond("캐릭터", [Turn("가", "12:00", "호출")])
+    assert "private storage path" not in str(failure.value)
+    request.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failure", ["cancel", "timeout", "malformed"])
+async def test_lost_response_keeps_unknown_usage_without_retry(monkeypatch, failure):
+    entered = asyncio.Event()
+
+    async def lost_response(*args, **kwargs):
+        entered.set()
+        if failure == "cancel":
+            await asyncio.Future()
+        if failure == "timeout":
+            raise ServiceError("Service connection failed or timed out.")
+        return b"{"
+
+    request = AsyncMock(side_effect=lost_response)
+    monkeypatch.setattr(services, "_request", request)
+    budget = Mock()
+    engine = CharacterEngine(None, "key", "model", budget=budget)
+    task = asyncio.create_task(engine.respond("캐릭터", [Turn("가", "12:00", "호출")]))
+    await entered.wait()
+    if failure == "cancel":
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if failure == "cancel" else ServiceError):
+        await task
+    budget.reserve.assert_called_once()
+    budget.finish.assert_called_once_with(budget.reserve.return_value, None, None, None, None)
+    budget.release.assert_not_called()
+    request.assert_awaited_once()
 
 
 async def test_worker_redirect_and_error_do_not_forward_tokens_or_reveal_bodies():

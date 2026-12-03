@@ -154,11 +154,16 @@ def test_text_only_check_and_apply_without_worker_tokens(instance, capsys):
     assert configure.main(args) == 1
     before = revision(instance)
     original = json.loads((instance / "voicechat.json").read_bytes())
-    changes = {"model": "example-model", "openai_key_file": "secrets/other.key"}
+    changes = {
+        "model": "example-model",
+        "openai_key_file": "secrets/other.key",
+        "budget_group": "separate-account",
+    }
     (instance / changes["openai_key_file"]).write_text("example-key", encoding="utf-8")
     patch = write_patch(instance, changes)
     assert apply(instance, patch, before, "--text-only") == 0
     assert json.loads((instance / "voicechat.json").read_bytes()) == {**original, **changes}
+    assert settings.read_budget_group(instance) == "separate-account"
     assert apply(instance, patch, before, "--text-only") == 1
     assert configure.main([*args, "--text-only"]) == 0
 

@@ -1,3 +1,5 @@
+import asyncio
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -58,3 +60,58 @@ async def test_load_and_unload_audio_extension(red):
         await red.unload_extension("audio")
     assert red.get_command("play") is None
     assert audio.session.closed
+
+
+async def test_concurrent_voicechat_extension_load_keeps_one_migration_and_live_cog(
+    red, tmp_path, monkeypatch
+):
+    from redbot.cogs.voicechat.budget import utc_month
+    from redbot.cogs.voicechat.voicechat import VoiceChat
+    from redbot.core import data_manager, errors
+
+    monkeypatch.setattr(data_manager, "config_file", tmp_path / "config.json")
+    monkeypatch.setattr(data_manager, "_instance_name", "primary")
+    await red._async_setup_hook()
+    spec = await red._cog_mgr.find_cog("voicechat")
+    # 실제 언로드가 지우는 패키지를 테스트 종료 후 복원해 먼저 수집된 다른 테스트와 격리한다.
+    for name, module in tuple(sys.modules.items()):
+        if name == spec.name or name.startswith(spec.name + "."):
+            monkeypatch.setitem(sys.modules, name, module)
+    config = VoiceChat(red).config
+    await config.budget.set({"month": utc_month(), "used": 9, "limit": 10})
+    entered, resume = asyncio.Event(), asyncio.Event()
+    load = VoiceChat.cog_load
+
+    async def loading(cog):
+        entered.set()
+        await resume.wait()
+        await load(cog)
+
+    monkeypatch.setattr(VoiceChat, "cog_load", loading)
+    first = asyncio.create_task(red.load_extension(spec))
+    second = None
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        second = asyncio.create_task(red.load_extension(spec))
+        await asyncio.sleep(0)
+        resume.set()
+        await first
+        with pytest.raises(errors.PackageAlreadyLoaded):
+            await second
+        cog = red.get_cog("VoiceChat")
+        assert red.get_command("voicechat").cog is cog
+        assert "voicechat" in red.extensions
+        report = cog._budget.report()
+        assert (report["totals"]["requests"], report["limit"], report["live"]) == (
+            9,
+            10,
+            ["primary"],
+        )
+        assert (await config.budget_identity())["ledger"] == cog._budget.generation
+    finally:
+        resume.set()
+        await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
+        if "voicechat" in red.extensions:
+            await red.unload_extension("voicechat")
+            assert spec.name not in sys.modules
+        await config.clear_all_globals()

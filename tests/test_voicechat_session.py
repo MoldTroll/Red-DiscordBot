@@ -33,7 +33,6 @@ async def voice_bot(monkeypatch):
         tts=SimpleNamespace(synthesize=AsyncMock(return_value=b"wav")),
     )
     allowed = {1, 2, 3}
-    reserve = AsyncMock(return_value=True)
     can_process = AsyncMock(return_value=True)
     handles = []
 
@@ -44,7 +43,7 @@ async def voice_bot(monkeypatch):
         handles.append(handle)
         return handle
 
-    manager = voice.SessionManager(allowed.__contains__, connect, reserve, can_process=can_process)
+    manager = voice.SessionManager(allowed.__contains__, connect, can_process=can_process)
 
     async def start(target=guild):
         await manager.start(target, ["레드", "R.ed"], "한국어로 대답.", services)
@@ -55,7 +54,6 @@ async def voice_bot(monkeypatch):
         start=start,
         services=services,
         handles=handles,
-        reserve=reserve,
         can_process=can_process,
         allowed=allowed,
         guild=guild,
@@ -100,7 +98,6 @@ async def test_turn_limit_timestamps_pseudonyms_and_duplicate_calls(voice_bot):
     await asyncio.gather(*(first.receive(n, PCM) for n in (1, 2)))
     await until(lambda: h.services.stt.transcribe.await_count == 24)
     first.play_wav.assert_awaited_once_with(b"wav")
-    h.reserve.assert_awaited_once_with()
     h.services.tts.synthesize.assert_awaited_once_with(Reply("그래.", "happy"))
     h.services.engine.respond.assert_awaited_once()
     character, turns = h.services.engine.respond.await_args.args
@@ -138,7 +135,6 @@ async def test_idle_expiry_and_stale_queued_recordings(voice_bot, monkeypatch):
     await until(lambda: h.manager.sessions[1].queue.empty())
     assert h.services.stt.transcribe.await_count == 2
     assert not history
-    h.reserve.assert_not_awaited()
     h.services.engine.respond.assert_not_awaited()
 
 
@@ -165,10 +161,10 @@ async def test_bad_pcm_overload_and_closed_session(voice_bot):
 async def test_quota_denial_and_service_backoff(voice_bot):
     h = voice_bot
     handle = await h.start()
-    h.reserve.return_value = False
+    h.services.engine.respond.side_effect = RuntimeError("Budget exhausted")
     await handle.receive(1, PCM)
-    await until(lambda: h.reserve.await_count == 1)
-    h.services.engine.respond.assert_not_awaited()
+    await until(lambda: h.services.engine.respond.await_count == 1)
+    h.services.tts.synthesize.assert_not_awaited()
     h.services.stt.transcribe.side_effect = RuntimeError("STT offline")
     await handle.receive(1, PCM)
     await until(lambda: h.manager.sessions[1].stt_backoff_until > 0)
@@ -177,21 +173,51 @@ async def test_quota_denial_and_service_backoff(voice_bot):
     assert h.manager.sessions[1].queue.empty()
 
 
-@pytest.mark.parametrize("boundary", ["stt", "reserve", "gpt", "tts"])
+@pytest.mark.parametrize("change", ["revoke", "disable", "move", "expire"])
+async def test_permission_and_retention_checked_after_budget_wait(voice_bot, change):
+    h = voice_bot
+    handle = await h.start()
+    reserved, resume = asyncio.Event(), asyncio.Event()
+    decisions = []
+
+    async def pending(*args, can_send):
+        reserved.set()
+        await resume.wait()
+        decisions.append(await can_send())
+        raise RuntimeError("전송 중단")
+
+    h.services.engine.respond.side_effect = pending
+    await handle.receive(1, PCM)
+    await reserved.wait()
+    if change == "revoke":
+        h.allowed.clear()
+    elif change == "disable":
+        h.can_process.return_value = False
+    elif change == "move":
+        handle.channel = channel(2)
+    else:
+        session = h.manager.sessions[1]
+        session.loop = SimpleNamespace(time=lambda: float("inf"))
+    resume.set()
+    await until(lambda: bool(decisions))
+    assert decisions == [False]
+    h.services.tts.synthesize.assert_not_awaited()
+
+
+@pytest.mark.parametrize("boundary", ["stt", "gpt", "tts"])
 @pytest.mark.parametrize("change", ["revoke", "disable", "move"])
 async def test_permission_checked_after_each_await(voice_bot, boundary, change):
     h = voice_bot
     handle = await h.start()
     steps = {
         "stt": h.services.stt.transcribe,
-        "reserve": h.reserve,
         "gpt": h.services.engine.respond,
         "tts": h.services.tts.synthesize,
         "play": handle.play_wav,
     }
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def delayed(*args):
+    async def delayed(*args, **kwargs):
         entered.set()
         await release.wait()
         return steps[boundary].return_value
@@ -303,7 +329,7 @@ async def test_duplicate_captured_during_slow_answer(voice_bot, monkeypatch):
     handle = await h.start()
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def slow_answer(*args):
+    async def slow_answer(*args, **kwargs):
         entered.set()
         await release.wait()
         return Reply("들었어.", "happy")
@@ -334,7 +360,7 @@ async def test_pcm_released_during_a_long_response(voice_bot, monkeypatch):
     handle = await h.start()
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def slow_answer(*args):
+    async def slow_answer(*args, **kwargs):
         entered.set()
         await release.wait()
         return Reply("좋아.", "happy")

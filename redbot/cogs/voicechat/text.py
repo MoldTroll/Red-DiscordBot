@@ -47,9 +47,9 @@ def _question(message):
     return None
 
 
-def _load_character(directory, http):
+def _load_character(directory, http, budget):
     settings = read_settings(directory)
-    return settings.character, build_engine(settings, http)
+    return settings.character, build_engine(settings, http, budget=budget)
 
 
 async def _is_thread_member(thread, user_id):
@@ -274,11 +274,9 @@ class TextMentions:
                 if not await _is_thread_member(private_thread, bot_id) or not await permitted():
                     return
             character, engine = await asyncio.to_thread(
-                _load_character, self.cog.directory, self.cog._http
+                _load_character, self.cog.directory, self.cog._http, self.cog._budget
             )
-            if not await permitted() or not await self.cog._reserve_request():
-                return
-            if not await requester_permitted():
+            if not await permitted():
                 return
             self._expire(key, room)
             # 답변이 예전 발언을 인용할 수 있어 문맥이 이어진 동안에는 참여 표식도 보존한다.
@@ -290,7 +288,16 @@ class TextMentions:
                 message, uncached_author, history_used=True
             )
             turns = [turn for _, pair in room.history for turn in pair] if history_used else []
-            reply = await engine.respond(character, [*turns, current])
+            earliest_expiry = room.history[0][0] if history_used else expires
+
+            async def can_send():
+                # 원장 잠금을 기다리는 동안 바뀐 권한과 전송할 문맥의 만료를 확인한다.
+                return (
+                    await requester_permitted(history_used)
+                    and asyncio.get_running_loop().time() < earliest_expiry
+                )
+
+            reply = await engine.respond(character, [*turns, current], can_send=can_send)
             if not await requester_permitted(history_used):
                 return
             # POST가 이미 수락됐을 수 있으므로 철회돼도 메시지 ID를 받을 기회를 남긴다.

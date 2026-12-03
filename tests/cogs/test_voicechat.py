@@ -1,23 +1,27 @@
 import asyncio
 import json
+import sqlite3
 import sys
-import threading
+from contextlib import closing
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
 import pytest
 
-from redbot.core import commands
+from redbot.core import commands, data_manager
 
 from redbot.cogs import voicechat
-from redbot.cogs.voicechat import settings
+from redbot.cogs.voicechat import services, settings
+from redbot.cogs.voicechat.budget import BudgetError, utc_month
 from redbot.cogs.voicechat.voicechat import NOTICE, VoiceChat
-from redbot.core._drivers import json as json_driver
 
 
 @pytest.fixture
-async def cog(red):
+async def cog(red, monkeypatch, tmp_path):
+    monkeypatch.setattr(data_manager, "config_file", tmp_path / "config.json")
+    monkeypatch.setattr(data_manager, "_instance_name", "red-a")
     red.owner_ids.add(7)
     await voicechat.setup(red)
     try:
@@ -57,7 +61,7 @@ async def test_owner_check_precedes_override_and_callback(cog, vc_ctx, monkeypat
             await command.callback(cog, ctx, arg)
     ctx.bot.verify_permissions_hooks.assert_not_awaited()
     assert await cog.config.allowed_guilds() == []
-    assert (await cog.config.budget())["limit"] == 300
+    assert cog._budget.report()["limit"] == 300
 
 
 async def test_empty_allowlist_and_persistent_revoke(cog, vc_ctx, monkeypatch):
@@ -271,14 +275,22 @@ async def test_delayed_previous_leave_and_current_voice_change(
 
 async def test_last_request_reserved_once_across_instances_of_cog(cog, vc_ctx):
     await cog.limit.callback(cog, vc_ctx, 1)
-    assert sum(await asyncio.gather(*(cog._reserve_request() for _ in range(8)))) == 1
-    reloaded = VoiceChat(cog.bot)
-    assert not await reloaded._reserve_request()
-    async with cog.config.budget() as budget:
-        budget["month"] = "2000-01"
-    assert await reloaded._reserve_request()
+
+    async def reserve():
+        try:
+            ticket = await asyncio.to_thread(cog._budget.reserve, "model", 10, 5)
+            assert await asyncio.to_thread(cog._budget.dispatch, ticket, utc_month())
+        except BudgetError:
+            return False
+        return True
+
+    assert sum(await asyncio.gather(*(reserve() for _ in range(8)))) == 1
+    await cog.bot.remove_cog("VoiceChat")
+    await voicechat.setup(cog.bot)
+    cog = cog.bot.get_cog("VoiceChat")
+    assert not await reserve()
     await cog.limit.callback(cog, vc_ctx, 0)
-    assert not await cog._reserve_request()
+    assert not await reserve()
 
 
 def test_local_edits_survive_initialization_and_invalid_utf8_fails_closed(tmp_path):
@@ -353,14 +365,34 @@ async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch)
         ("openai.key", "local-gpt"),
     ):
         (token_dir / name).write_text(value + "\n", encoding="utf-8")
-    stt, tts, engine = AsyncMock(), AsyncMock(), AsyncMock()
+    stt, tts = AsyncMock(), AsyncMock()
     stt.transcribe.return_value = "야 레드 말 좀 해봐"
-    engine.respond.return_value = Reply("테스트 캐릭터의 대답", "happy")
+    reply = Reply("테스트 캐릭터의 대답", "happy")
+    response = {
+        "model": "gpt-4.1-mini",
+        "usage": {
+            "input_tokens": 15,
+            "output_tokens": 7,
+            "input_tokens_details": {"cached_tokens": 2},
+        },
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": json.dumps({"text": reply.text, "tone": reply.tone}),
+                    }
+                ],
+            }
+        ],
+    }
+    request = AsyncMock(return_value=json.dumps(response).encode())
+    monkeypatch.setattr(services, "_request", request)
     tts.synthesize.return_value = b"fake-wav"
     workers = MagicMock(side_effect=[stt, tts])
-    make_engine = MagicMock(return_value=engine)
     monkeypatch.setattr(settings, "WorkerClient", workers)
-    monkeypatch.setattr(settings, "CharacterEngine", make_engine)
     played = asyncio.Event()
     handle = SimpleNamespace(
         channel=channel, play_wav=AsyncMock(side_effect=lambda _: played.set()), close=AsyncMock()
@@ -375,18 +407,24 @@ async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch)
         ("http://127.0.0.1:8765", "local-stt"),
         ("http://127.0.0.1:8766", "local-tts"),
     ]
-    assert make_engine.call_args.args[1:] == ("local-gpt", "gpt-4.1-mini")
     stt.health.assert_awaited_once()
     tts.health.assert_awaited_once()
     callback = transport.await_args.args[1]
     await callback(12345, bytes(3200))
     await asyncio.wait_for(played.wait(), 3)
     await cog.stop.callback(cog, vc_ctx)
-    engine.respond.assert_awaited_once()
-    assert engine.respond.await_args.args[1][-1].text == stt.transcribe.return_value
-    tts.synthesize.assert_awaited_once_with(engine.respond.return_value)
+    request.assert_awaited_once()
+    assert request.await_args.args[3] == "local-gpt"
+    assert stt.transcribe.return_value in request.await_args.kwargs["json"]["input"]
+    tts.synthesize.assert_awaited_once_with(reply)
     handle.play_wav.assert_awaited_once_with(b"fake-wav")
-    assert (await cog.config.budget())["used"] == 1
+    totals = cog._budget.report()["totals"]
+    assert (
+        totals["requests"],
+        totals["input_tokens"],
+        totals["output_tokens"],
+        totals["cached_tokens"],
+    ) == (1, 15, 7, 2)
     assert {p.name for p in cog.directory.iterdir()} <= {
         "character.md",
         "secrets",
@@ -397,8 +435,106 @@ async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch)
         content = file.read_text(encoding="utf-8")
         if file.suffix == ".json":
             content = json.dumps(json.loads(content), ensure_ascii=False)
-        for secret in (stt.transcribe.return_value, engine.respond.return_value.text, "local-gpt"):
+        for secret in (stt.transcribe.return_value, reply.text, "local-gpt"):
             assert secret not in content
+
+    for file in cog._budget.directory.glob("usage.sqlite3*"):
+        if file.is_file():
+            content = file.read_bytes()
+            for private in (
+                stt.transcribe.return_value,
+                reply.text,
+                "local-gpt",
+                "local-stt",
+                "local-tts",
+            ):
+                assert private.encode("utf-8") not in content
+
+
+async def test_changed_group_requires_reload_before_using_new_settings(cog):
+    current = dict(settings.DEFAULT_SETTINGS, budget_group="another-account")
+    changed = settings.read_settings(cog.directory, values=current)
+    with pytest.raises(settings.SettingsError, match="다시 로드"):
+        await cog._services(changed)
+
+
+@pytest.mark.parametrize("stop_first", [True, False], ids=["stop-then-unload", "unload"])
+async def test_busy_settlement_allows_voice_shutdown_and_budget_recovery(
+    cog, vc_ctx, monkeypatch, stop_first
+):
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    guild.me.voice = SimpleNamespace(channel=channel)
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    ledger = cog._budget
+    ledger.set_limit(1)
+    ledger.set_price("gpt-4.1-mini", "1", "0.5", "2")
+    ledger.set_dollar_limit("100")
+    handle = SimpleNamespace(channel=channel, close=AsyncMock())
+    connect = AsyncMock(return_value=handle)
+    monkeypatch.setattr(cog._sessions, "connect_voice", connect)
+    clients = SimpleNamespace(
+        stt=AsyncMock(),
+        tts=AsyncMock(),
+        engine=services.CharacterEngine(cog._http, "example-key", "gpt-4.1-mini", budget=ledger),
+    )
+    clients.stt.transcribe.return_value = "야 레드 말 좀 해봐"
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
+    finish, busy = ledger.finish, asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def settle(*args):
+        try:
+            finish(*args)
+        except sqlite3.OperationalError as exc:
+            assert exc.sqlite_errorcode == sqlite3.SQLITE_BUSY
+            loop.call_soon_threadsafe(busy.set)
+            raise
+
+    monkeypatch.setattr(ledger, "finish", settle)
+    with closing(sqlite3.connect(ledger.path)) as writer:
+
+        async def response(*args, **kwargs):
+            writer.execute("BEGIN IMMEDIATE")
+            return b'{"service_tier":"default","model":"gpt-4.1-mini","status":"incomplete","usage":{"input_tokens":10,"output_tokens":2}}'
+
+        request = AsyncMock(side_effect=response)
+        monkeypatch.setattr(services, "_request", request)
+        await cog.start.callback(cog, vc_ctx)
+        await connect.await_args.args[1](12345, bytes(3200))
+        await asyncio.wait_for(busy.wait(), 3)
+
+        async def shutdown():
+            if stop_first:
+                await cog.stop.callback(cog, vc_ctx)
+            await cog.bot.remove_cog("VoiceChat")
+
+        shutdown_task = asyncio.create_task(shutdown())
+        try:
+            # 쓰기 잠금을 계속 잡고 있어도 취소한 세션이 정산 재시도를 마쳐야 한다.
+            done, _ = await asyncio.wait({shutdown_task}, timeout=3)
+        finally:
+            writer.rollback()
+            await shutdown_task
+            await voicechat.setup(cog.bot)
+
+    assert done == {shutdown_task}
+    request.assert_awaited_once()
+    handle.close.assert_awaited_once()
+    clients.tts.synthesize.assert_not_awaited()
+    assert cog._http.closed
+    reloaded = cog.bot.get_cog("VoiceChat")._budget
+    report = reloaded.report()
+    assert report["live"] == ["red-a"]
+    totals = report["totals"]
+    assert (totals["requests"], totals["unknown_usage"], totals["pending"]) == (1, 0, 0)
+    assert (totals["input_tokens"], totals["output_tokens"], totals["unknown_cached"]) == (
+        10,
+        2,
+        1,
+    )
+    assert totals["held_usd"] == "0.000014"
+    with pytest.raises(BudgetError):
+        reloaded.reserve("gpt-4.1-mini", 10, 2)
 
 
 async def test_full_instance_refuses_before_health_or_notice(cog, vc_ctx, monkeypatch):
@@ -523,82 +659,37 @@ def test_oversized_json_number_is_a_settings_error(tmp_path):
         settings.read_settings(tmp_path)
 
 
-@pytest.mark.parametrize("action", ["reserve", "limit"])
-@pytest.mark.parametrize("failure", [OSError, asyncio.CancelledError])
-async def test_budget_read_failure_releases_shared_lock(cog, vc_ctx, monkeypatch, action, failure):
-    lock = cog.config.budget.get_lock()
-    with monkeypatch.context() as patch:
-        patch.setattr(cog.config._driver, "get", AsyncMock(side_effect=failure))
-        operation = (
-            cog._reserve_request() if action == "reserve" else cog.limit.callback(cog, vc_ctx, 5)
-        )
-        with pytest.raises(failure):
-            await operation
-    assert not lock.locked()
-    async with asyncio.timeout(2):
-        await cog.limit.callback(cog, vc_ctx, 1)
-        assert await cog._reserve_request()
-        assert not await cog._reserve_request()
-
-
-@pytest.mark.parametrize("action", ["reserve", "limit"])
-async def test_cancelled_budget_commit_keeps_json_writes_serialized(
-    cog, vc_ctx, monkeypatch, action
-):
-    driver = cog.config._driver
-    if not isinstance(driver, json_driver.JsonDriver):
-        pytest.skip("Red JSON 드라이버의 파일 쓰기를 검증합니다.")
-    loop = asyncio.get_running_loop()
-    saving, following = asyncio.Event(), asyncio.Event()
-    release = threading.Event()
-    snapshots = []
-    save_json = json_driver._save_json
-
-    def slow_save(path, data):
-        snapshot = json.loads(json.dumps(data))
-        snapshots.append(snapshot)
-        if len(snapshots) == 1:
-            loop.call_soon_threadsafe(saving.set)
-            if not release.wait(10):
-                raise TimeoutError
-        save_json(path, snapshot)
-
-    async def allow():
-        following.set()
-        await cog.allow.callback(cog, vc_ctx, vc_ctx.guild.id)
-
-    monkeypatch.setattr(json_driver, "_save_json", slow_save)
-    operation = (
-        cog._reserve_request() if action == "reserve" else cog.limit.callback(cog, vc_ctx, 5)
-    )
-    first = asyncio.create_task(operation)
-    tasks = [first]
-    lock = cog.config.budget.get_lock()
-    try:
-        await asyncio.wait_for(saving.wait(), 3)
-        first.cancel()
+async def test_cancelled_unload_still_releases_live_registration(cog):
+    async with cog._permissions_lock:
+        cleanup = asyncio.create_task(cog.cog_unload())
+        async with asyncio.timeout(3):
+            while not cog._closing:
+                await asyncio.sleep(0)
+        cleanup.cancel()
         await asyncio.sleep(0)
-        first.cancel()
-        second = asyncio.create_task(allow())
-        tasks.append(second)
-        await asyncio.wait_for(following.wait(), 3)
-        assert not first.done()
-        assert not second.done()
-        assert lock.locked()
-        assert len(snapshots) == 1
-    finally:
-        release.set()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        assert not cleanup.done()
+    with pytest.raises(asyncio.CancelledError):
+        await cleanup
+    assert cog._budget.report()["live"] == []
+    assert cog._http.closed
 
-    assert first.cancelled()
-    assert second.exception() is None
-    assert not lock.locked()
-    assert len(snapshots) == 2
-    stored = json.loads(driver.data_path.read_text(encoding="utf-8"))
-    values = stored[driver.unique_cog_identifier]["GLOBAL"]
-    assert values["allowed_guilds"] == [vc_ctx.guild.id]
-    expected = (1, 300) if action == "reserve" else (0, 5)
-    assert (values["budget"]["used"], values["budget"]["limit"]) == expected
+
+async def test_existing_config_is_imported_once_on_first_load(red, tmp_path, monkeypatch):
+    monkeypatch.setattr(data_manager, "config_file", tmp_path / "config.json")
+    monkeypatch.setattr(data_manager, "_instance_name", "migrated-red")
+    previous = VoiceChat(red)
+    await previous.config.budget.set(
+        {"month": datetime.now(timezone.utc).strftime("%Y-%m"), "used": 7, "limit": 8}
+    )
+    for _ in range(2):
+        await voicechat.setup(red)
+        try:
+            budget = red.get_cog("VoiceChat")._budget
+            assert budget.report()["totals"]["requests"] == 7
+            assert budget.report()["limit"] == 8
+        finally:
+            await red.remove_cog("VoiceChat")
+    await previous.config.clear_all_globals()
 
 
 async def test_revoking_another_guild_does_not_wait_for_slow_disconnect(cog, vc_ctx, monkeypatch):

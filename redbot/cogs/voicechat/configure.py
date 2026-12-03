@@ -6,18 +6,24 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import sys
 import tempfile
 
 from filelock import FileLock
 
+from redbot.core import data_manager
+
+from .budget import BudgetError, BudgetLedger, budget_directory
+from .budget_admin import budget_report
 from .services import ServiceError
 from .settings import (
     MAX_FILE_BYTES,
     SettingsError,
     build_clients,
     build_engine,
+    read_budget_group,
     read_bounded_file,
     read_settings,
 )
@@ -160,8 +166,8 @@ def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> s
             raise _RevisionChanged
         current = _object(original)
         changes = _object(read_bounded_file(patch)[0])
-        if text_only and changes.keys() - {"model", "openai_key_file"}:
-            raise SettingsError("텍스트 전용 변경에는 model과 openai_key_file만 지정할 수 있습니다.")
+        if text_only and changes.keys() - {"model", "openai_key_file", "budget_group"}:
+            raise SettingsError("텍스트 전용 변경에는 model, openai_key_file, budget_group을 지정하세요.")
         updated = {**current, **changes}
         _validate(directory, text_only, values=updated)
         if updated == current:
@@ -174,18 +180,48 @@ def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> s
         return hashlib.sha256(data).hexdigest()
 
 
+def _budget_parser(actions):
+    budget = actions.add_parser("budget", help="공유 GPT 월 예산 조회 및 변경")
+    operations = budget.add_subparsers(dest="operation", required=True)
+    operations.add_parser("usage", help="VoiceChat을 로드한 인스턴스 수와 이번 UTC 월의 전체·인스턴스별·모델별 사용량")
+    limit = operations.add_parser("limit", help="그룹 전체 월 요청 상한 변경")
+    limit.add_argument("requests", type=int)
+    usd = operations.add_parser("usd", help="그룹 전체 월 달러 상한 변경")
+    usd.add_argument("amount", help="미국 달러 금액 또는 off")
+    price = operations.add_parser("price", help="백만 토큰당 모델 단가 변경(미국 달러)")
+    price.add_argument("model")
+    price.add_argument("input_rate")
+    price.add_argument("cached_rate")
+    price.add_argument("output_rate")
+
+
+def _budget(args) -> str:
+    group = read_budget_group(args.directory)
+    directory = budget_directory(data_manager.metadata_file().parent)
+    ledger = BudgetLedger(directory, group, require_started=True)
+    values = ()
+    if args.operation == "limit":
+        values = (args.requests,)
+    elif args.operation == "usd":
+        values = (args.amount,)
+    elif args.operation == "price":
+        values = (args.model, args.input_rate, args.cached_rate, args.output_rate)
+    return json.dumps(budget_report(ledger, args.operation, *values))
+
+
 def main(argv=None) -> int:
     parser = _Parser(description="음성 대화 인스턴스의 오프라인 설정 도구", allow_abbrev=False)
     parser.add_argument("--directory", type=Path, required=True, help="음성 대화 Cog 데이터 디렉터리")
     actions = parser.add_subparsers(dest="action", required=True)
     check = actions.add_parser("check", help="설정과 인증 파일 검사", allow_abbrev=False)
     actions.add_parser("revision", help="현재 voicechat.json의 SHA-256 출력")
+    _budget_parser(actions)
     apply = actions.add_parser("apply", help="지정한 버전에 부분 변경 적용", allow_abbrev=False)
     apply.add_argument("--patch", type=Path, required=True, help="변경할 항목을 담은 JSON 파일")
     apply.add_argument("--expect", required=True, help="변경 전 파일의 SHA-256")
     check.add_argument("--text-only", action="store_true", help="음성 워커 없이 캐릭터 엔진 설정만 검사")
     apply.add_argument(
-        "--text-only", action="store_true", help="음성 워커 없이 model과 openai_key_file만 변경"
+        "--text-only", action="store_true", help="음성 워커 없이 model, openai_key_file, budget_group 변경"
     )
     args = parser.parse_args(argv)
     try:
@@ -196,12 +232,17 @@ def main(argv=None) -> int:
         elif args.action == "check":
             _validate(args.directory, args.text_only)
             result = "OK"
+        elif args.action == "budget":
+            result = _budget(args)
         else:
             result = _apply(args.directory, args.patch, args.expect, text_only=args.text_only)
     except _RevisionChanged:
         print("설정이 변경되었습니다. 현재 버전을 확인하고 다시 시도하세요.", file=sys.stderr)
         return 1
-    except (OSError, ValueError, ServiceError, RuntimeError):
+    except BudgetError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except (OSError, ValueError, ServiceError, RuntimeError, sqlite3.Error):
         print("설정 작업에 실패했습니다. 입력 파일, 설정 형식과 접근 권한을 확인하세요.", file=sys.stderr)
         return 1
     print(result)
