@@ -156,12 +156,29 @@ def _read_worker_token(path: Path, label: str, max_bytes: int) -> str:
         raise SettingsError(f"{label}에는 공백 없는 ASCII 토큰 한 줄(최대 {max_bytes}바이트)이 필요합니다.") from None
 
 
+def _check_loaded_group(settings: Settings, budget):
+    if budget is not None and settings.budget_group != budget.group:
+        raise SettingsError("변경한 예산 그룹을 적용하려면 VoiceChat을 다시 로드하세요.")
+
+
+def build_engine(
+    settings: Settings, session: aiohttp.ClientSession | None = None, *, budget=None
+) -> CharacterEngine:
+    """음성 워커의 인증 파일을 열지 않고 인스턴스의 캐릭터 엔진을 준비한다."""
+    _check_loaded_group(settings, budget)
+    return CharacterEngine(
+        session,
+        _read(settings.openai_key_file, "openai_key_file").rstrip("\r\n"),
+        settings.model,
+        budget=budget,
+    )
+
+
 def build_clients(
     settings: Settings, session: aiohttp.ClientSession | None = None, *, budget=None
 ) -> Services:
     """Cog와 오프라인 검사에서 동일한 경로로 인증 파일과 서비스 설정을 검증합니다."""
-    if budget is not None and settings.budget_group != budget.group:
-        raise SettingsError("변경한 예산 그룹을 적용하려면 VoiceChat을 다시 로드하세요.")
+    _check_loaded_group(settings, budget)
     return Services(
         WorkerClient(
             session,
@@ -173,10 +190,5 @@ def build_clients(
             settings.tts_url,
             _read_worker_token(settings.tts_token_file, "tts_token_file", 4096),
         ),
-        CharacterEngine(
-            session,
-            _read(settings.openai_key_file, "openai_key_file").rstrip("\r\n"),
-            settings.model,
-            budget=budget,
-        ),
+        build_engine(settings, session, budget=budget),
     )

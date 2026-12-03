@@ -17,6 +17,7 @@ from .budget_admin import budget_report, format_budget
 from .services import ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
 from .settings import SettingsError, build_clients, initialize, read_budget_group, read_settings
+from .text import TextMentions
 
 
 log = logging.getLogger("red.cogs.voicechat")
@@ -30,9 +31,9 @@ NOTICE = (
 )
 
 
-async def _finish_before_cancel(operation):
-    # 취소를 넘기기 전에 진행 중인 저장이나 자원 정리를 끝낸다.
-    task = asyncio.create_task(operation)
+async def _finish_before_cancellation(operation):
+    # 취소가 반복돼도 이미 시작한 저장·정리가 끝난 뒤 호출자에게 취소를 전달한다.
+    task = asyncio.ensure_future(operation)
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -42,7 +43,7 @@ async def _finish_before_cancel(operation):
             except asyncio.CancelledError:
                 continue
         if not task.cancelled() and (error := task.exception()) is not None:
-            log.error("취소 중인 VoiceChat 작업 실패 (%s)", type(error).__name__)
+            log.error("호출자가 취소된 뒤 작업을 마치지 못했습니다 (%s)", type(error).__name__)
         raise
 
 
@@ -59,7 +60,7 @@ async def _connect(channel, on_utterance):
 
 
 class VoiceChat(commands.Cog):
-    """허용된 서버에서 음성을 전사하고 캐릭터 호출에 답합니다."""
+    """허용된 서버에서 텍스트 멘션과 음성 호출에 캐릭터로 답합니다."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -71,6 +72,7 @@ class VoiceChat(commands.Cog):
         self._permissions_lock = asyncio.Lock()
         self._closing = False
         self._pending = {}
+        self._text = TextMentions(self)
         self._sessions = SessionManager(
             self._is_allowed,
             _connect,
@@ -85,7 +87,7 @@ class VoiceChat(commands.Cog):
         self._allowed.update(await self.config.allowed_guilds())
         try:
             async with self.config.budget_identity.get_lock():
-                await _finish_before_cancel(self._start_budget())
+                await _finish_before_cancellation(self._start_budget())
             self._http = aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(limit=8),
                 cookie_jar=aiohttp.DummyCookieJar(),
@@ -94,7 +96,7 @@ class VoiceChat(commands.Cog):
             )
         except BaseException:
             if self._budget is not None:
-                await _finish_before_cancel(asyncio.to_thread(self._budget.close))
+                await _finish_before_cancellation(asyncio.to_thread(self._budget.close))
             raise
 
     async def _start_budget(self):
@@ -139,12 +141,14 @@ class VoiceChat(commands.Cog):
 
     async def cog_unload(self):
         self._closing = True
+        text_tasks = self._text.forget()
         for cancelled in self._pending.values():
             cancelled.set()
-        await _finish_before_cancel(self._close_resources())
+        await _finish_before_cancellation(self._close_resources(text_tasks))
 
-    async def _close_resources(self):
+    async def _close_resources(self, text_tasks):
         try:
+            await asyncio.gather(*text_tasks, return_exceptions=True)
             await self._sessions.close()
         finally:
             async with self._permissions_lock:
@@ -156,8 +160,11 @@ class VoiceChat(commands.Cog):
                 if self._budget is not None:
                     await asyncio.to_thread(self._budget.close)
 
-    async def red_delete_data_for_user(self, **kwargs):
-        """원장에는 인스턴스별 GPT 사용량을 기록하며 Discord 사용자 정보는 저장하지 않는다."""
+    async def red_delete_data_for_user(self, *, user_id, **kwargs):
+        """참여자의 말이나 그 내용을 인용한 답변이 남을 수 있는 텍스트 문맥을 지운다."""
+        tasks = self._text.forget(user_id=user_id)
+        if tasks:
+            await _finish_before_cancellation(asyncio.gather(*tasks, return_exceptions=True))
 
     async def _can_process(self, channel):
         guild = channel.guild
@@ -186,12 +193,12 @@ class VoiceChat(commands.Cog):
 
     @commands.group()
     async def voicechat(self, ctx):
-        """음성 대화 수신과 인스턴스별 허용 서버를 관리합니다."""
+        """캐릭터 대화 허용 서버, 요청 한도와 음성 연결을 관리합니다."""
 
     @voicechat.command()
     @commands.is_owner()
     async def allow(self, ctx, guild_id: int):
-        """지정한 서버 ID에 수신 시작을 허용합니다."""
+        """지정한 서버에서 텍스트 멘션과 음성 수신 시작을 허용합니다."""
         await self._require_owner(ctx)
         if not 0 < guild_id < 2**64:
             return await ctx.send("유효한 서버 ID를 입력하세요.")
@@ -203,13 +210,13 @@ class VoiceChat(commands.Cog):
                 await self.config.allowed_guilds.set(sorted(self._allowed | {guild_id}))
                 self._allowed.add(guild_id)
 
-            await _finish_before_cancel(save_allowance())
-        await ctx.send(f"서버 {guild_id}에서 음성 대화를 시작할 수 있습니다.")
+            await _finish_before_cancellation(save_allowance())
+        await ctx.send(f"서버 {guild_id}에서 텍스트 멘션과 음성 대화를 허용했습니다.")
 
     @voicechat.command()
     @commands.is_owner()
     async def revoke(self, ctx, guild_id: int):
-        """허용을 회수하고 연결 중이거나 처리 중인 음성 대화를 종료합니다."""
+        """지정한 서버의 허용을 회수하고 텍스트 및 음성 대화를 종료합니다."""
         await self._require_owner(ctx)
         stopping = None
         saved = disconnected = False
@@ -218,10 +225,11 @@ class VoiceChat(commands.Cog):
                 if self._closing:
                     raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
                 self._allowed.discard(guild_id)
+                self._text.forget(guild_id)
                 self._cancel_start(guild_id)
                 stopping = asyncio.create_task(self._sessions.stop(guild_id))
                 try:
-                    await _finish_before_cancel(
+                    await _finish_before_cancellation(
                         self.config.allowed_guilds.set(sorted(self._allowed))
                     )
                     saved = True
@@ -358,6 +366,21 @@ class VoiceChat(commands.Cog):
         await ctx.send("이 서버의 음성 대화 수신을 중지했습니다.")
 
     @commands.Cog.listener()
+    async def on_unhandled_message(self, ctx):
+        await self._text.handle(ctx.message)
+
+    @commands.Cog.listener("on_thread_join")
+    @commands.Cog.listener("on_thread_remove")
+    @commands.Cog.listener("on_thread_delete")
+    async def on_thread_membership_change(self, thread):
+        self._text.forget(thread.guild.id, channel_id=thread.id)
+
+    @commands.Cog.listener()
+    async def on_raw_thread_member_remove(self, payload):
+        # 작성자가 스레드 멤버 캐시에 없을 때도 Discord의 퇴장 이벤트를 처리한다.
+        self._text.thread_members_removed(payload)
+
+    @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         if member != member.guild.me or before.channel == after.channel:
             return
@@ -366,20 +389,24 @@ class VoiceChat(commands.Cog):
 
     @commands.Cog.listener()
     async def on_guild_unavailable(self, guild):
+        self._text.forget(guild.id)
         await self._stop(guild.id)
 
     @commands.Cog.listener()
     async def on_guild_remove(self, guild):
+        self._text.forget(guild.id)
         await self._stop(guild.id)
 
     @commands.Cog.listener()
     async def on_command_completion(self, ctx):
         if ctx.command.qualified_name not in {"command disablecog", "command defaultdisablecog"}:
             return
-        for guild_id in self._occupied_guilds():
+        for guild_id in self._occupied_guilds() | {guild for guild, _ in self._text.channels}:
             if await self.bot.cog_disabled_in_guild_raw(self.qualified_name, guild_id):
+                self._text.forget(guild_id)
                 await self._stop(guild_id)
 
     @commands.Cog.listener()
     async def on_disconnect(self):
+        self._text.forget()
         await asyncio.gather(*(self._stop(guild_id) for guild_id in self._occupied_guilds()))

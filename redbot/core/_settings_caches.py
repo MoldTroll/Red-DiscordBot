@@ -4,6 +4,7 @@ from typing import Dict, List, Optional, Union, Set, Iterable, Tuple, overload
 import asyncio
 from argparse import Namespace
 from collections import defaultdict
+from contextlib import asynccontextmanager
 
 import discord
 
@@ -150,8 +151,18 @@ class I18nManager:
 class IgnoreManager:
     def __init__(self, config: Config):
         self._config: Config = config
+        self.revision = 0
         self._cached_channels: Dict[int, bool] = {}
         self._cached_guilds: Dict[int, bool] = {}
+
+    @staticmethod
+    def message_channel_scope(channel):
+        """메시지의 채널 무시 판정에 쓰는 일반 채널 또는 스레드 부모와 카테고리 ID."""
+        parent = channel.parent if isinstance(channel, discord.Thread) else channel
+        if parent is None:
+            return None
+        category = getattr(parent, "category", None)
+        return parent.id, category.id if category is not None else None
 
     async def get_ignored_channel(
         self,
@@ -177,14 +188,14 @@ class IgnoreManager:
         if cid in self._cached_channels:
             chan_ret = self._cached_channels[cid]
         else:
-            chan_ret = await self._config.channel_from_id(cid).ignored()
-            self._cached_channels[cid] = chan_ret
+            stored = await self._config.channel_from_id(cid).ignored()
+            chan_ret = self._cached_channels.setdefault(cid, stored)
         if cat_id and cat_id in self._cached_channels:
             cat_ret = self._cached_channels[cat_id]
         else:
             if cat_id:
-                cat_ret = await self._config.channel_from_id(cat_id).ignored()
-                self._cached_channels[cat_id] = cat_ret
+                stored = await self._config.channel_from_id(cat_id).ignored()
+                cat_ret = self._cached_channels.setdefault(cat_id, stored)
             else:
                 cat_ret = False
         ret = chan_ret or cat_ret
@@ -204,6 +215,7 @@ class IgnoreManager:
         set_to: bool,
     ):
         cid: int = channel.id
+        self.revision += 1
         self._cached_channels[cid] = set_to
         if set_to:
             await self._config.channel_from_id(cid).ignored.set(set_to)
@@ -218,13 +230,14 @@ class IgnoreManager:
         if gid in self._cached_guilds:
             ret = self._cached_guilds[gid]
         else:
-            ret = await self._config.guild_from_id(gid).ignored()
-            self._cached_guilds[gid] = ret
+            stored = await self._config.guild_from_id(gid).ignored()
+            ret = self._cached_guilds.setdefault(gid, stored)
 
         return ret
 
     async def set_ignored_guild(self, guild: discord.Guild, set_to: bool):
         gid: int = guild.id
+        self.revision += 1
         self._cached_guilds[gid] = set_to
         if set_to:
             await self._config.guild_from_id(gid).ignored.set(set_to)
@@ -235,6 +248,7 @@ class IgnoreManager:
 class WhitelistBlacklistManager:
     def __init__(self, config: Config):
         self._config: Config = config
+        self.revision = 0
         self._cached_whitelist: Dict[Optional[int], Set[int]] = {}
         self._cached_blacklist: Dict[Optional[int], Set[int]] = {}
         # because of discord deletion
@@ -243,8 +257,15 @@ class WhitelistBlacklistManager:
         # blame discord for this.
         self._access_lock = asyncio.Lock()
 
-    async def discord_deleted_user(self, user_id: int):
+    @asynccontextmanager
+    async def _write_lock(self):
         async with self._access_lock:
+            # 조회와 쓰기가 같은 잠금을 사용하므로 변경 도중 시작한 조회는 완료까지 기다린다.
+            self.revision += 1
+            yield
+
+    async def discord_deleted_user(self, user_id: int):
+        async with self._write_lock():
             async for guild_id_or_none, ids in AsyncIter(
                 self._cached_whitelist.items(), steps=100
             ):
@@ -290,7 +311,7 @@ class WhitelistBlacklistManager:
             return ret
 
     async def add_to_whitelist(self, guild: Optional[discord.Guild], role_or_user: Iterable[int]):
-        async with self._access_lock:
+        async with self._write_lock():
             gid: Optional[int] = guild.id if guild else None
             role_or_user = role_or_user or []
             if not all(isinstance(r_or_u, int) for r_or_u in role_or_user):
@@ -313,7 +334,7 @@ class WhitelistBlacklistManager:
                 )
 
     async def clear_whitelist(self, guild: Optional[discord.Guild] = None):
-        async with self._access_lock:
+        async with self._write_lock():
             gid: Optional[int] = guild.id if guild else None
             self._cached_whitelist[gid] = set()
             if gid is None:
@@ -324,7 +345,7 @@ class WhitelistBlacklistManager:
     async def remove_from_whitelist(
         self, guild: Optional[discord.Guild], role_or_user: Iterable[int]
     ):
-        async with self._access_lock:
+        async with self._write_lock():
             gid: Optional[int] = guild.id if guild else None
             role_or_user = role_or_user or []
             if not all(isinstance(r_or_u, int) for r_or_u in role_or_user):
@@ -363,7 +384,7 @@ class WhitelistBlacklistManager:
             return ret
 
     async def add_to_blacklist(self, guild: Optional[discord.Guild], role_or_user: Iterable[int]):
-        async with self._access_lock:
+        async with self._write_lock():
             gid: Optional[int] = guild.id if guild else None
             role_or_user = role_or_user or []
             if not all(isinstance(r_or_u, int) for r_or_u in role_or_user):
@@ -384,7 +405,7 @@ class WhitelistBlacklistManager:
                 )
 
     async def clear_blacklist(self, guild: Optional[discord.Guild] = None):
-        async with self._access_lock:
+        async with self._write_lock():
             gid: Optional[int] = guild.id if guild else None
             self._cached_blacklist[gid] = set()
             if gid is None:
@@ -395,7 +416,7 @@ class WhitelistBlacklistManager:
     async def remove_from_blacklist(
         self, guild: Optional[discord.Guild], role_or_user: Iterable[int]
     ):
-        async with self._access_lock:
+        async with self._write_lock():
             gid: Optional[int] = guild.id if guild else None
             role_or_user = role_or_user or []
             if not all(isinstance(r_or_u, int) for r_or_u in role_or_user):
@@ -436,17 +457,20 @@ class DisabledCogCache:
         bool
         """
 
-        if guild_id in self._disable_map[cog_name]:
-            return self._disable_map[cog_name][guild_id]
-
-        gset = await self._config.custom("COG_DISABLE_SETTINGS", cog_name, guild_id).disabled()
-        if gset is None:
-            gset = await self._config.custom("COG_DISABLE_SETTINGS", cog_name, 0).disabled()
-            if gset is None:
-                gset = False
-
-        self._disable_map[cog_name][guild_id] = gset
-        return gset
+        while True:
+            guilds = self._disable_map[cog_name]
+            if guild_id in guilds:
+                return guilds[guild_id]
+            disabled = await self._config.custom(
+                "COG_DISABLE_SETTINGS", cog_name, guild_id
+            ).disabled()
+            if disabled is None:
+                disabled = await self._config.custom(
+                    "COG_DISABLE_SETTINGS", cog_name, 0
+                ).disabled()
+            # 기본값 변경은 Cog의 맵 전체를 교체하고 길드별 변경은 같은 맵에 즉시 기록한다.
+            if self._disable_map.get(cog_name) is guilds:
+                return guilds.setdefault(guild_id, bool(disabled))
 
     async def default_disable(self, cog_name: str):
         """

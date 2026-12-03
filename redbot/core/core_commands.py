@@ -3413,9 +3413,12 @@ class Core(commands.commands._RuleDropper, commands.Cog, CoreLogic):
         - `<role>` - The role to add as an admin.
         """
         async with ctx.bot._config.guild(ctx.guild).admin_role() as roles:
-            if role.id in roles:
-                return await ctx.send(_("This role is already an admin role."))
-            roles.append(role.id)
+            changed = role.id not in roles
+            if changed:
+                ctx.bot._ignored_cache.revision += 1
+                roles.append(role.id)
+        if not changed:
+            return await ctx.send(_("This role is already an admin role."))
         await ctx.send(_("That role is now considered an admin role."))
 
     @_set_roles.command(name="addmodrole")
@@ -3462,9 +3465,12 @@ class Core(commands.commands._RuleDropper, commands.Cog, CoreLogic):
         - `<role>` - The role to remove from being an admin.
         """
         async with ctx.bot._config.guild(ctx.guild).admin_role() as roles:
-            if role.id not in roles:
-                return await ctx.send(_("That role was not an admin role to begin with."))
-            roles.remove(role.id)
+            changed = role.id in roles
+            if changed:
+                ctx.bot._ignored_cache.revision += 1
+                roles.remove(role.id)
+        if not changed:
+            return await ctx.send(_("That role was not an admin role to begin with."))
         await ctx.send(_("That role is no longer considered an admin role."))
 
     @_set_roles.command(

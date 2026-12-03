@@ -287,6 +287,7 @@ class Red(
 
         self._uptime = None
         self._checked_time_accuracy = None
+        self._gateway_message_objects: Set[int] = set()
 
         self._main_dir = bot_dir
         self._cog_mgr = CogManager()
@@ -855,6 +856,12 @@ class Red(
 
         return True
 
+    def _message_policy_revision(self, guild: discord.Guild) -> Optional[tuple[int, int]]:
+        """무시·허용·차단 정책의 변경을 감지하고, 관리자 역할을 저장 중이면 판정을 보류한다."""
+        if self._config.guild(guild).admin_role.get_lock().locked():
+            return None
+        return self._ignored_cache.revision, self._whiteblacklist_cache.revision
+
     async def message_eligible_as_command(self, message: discord.Message) -> bool:
         """
         Runs through the things which apply globally about commands
@@ -949,8 +956,11 @@ class Red(
             if ctx.channel.type is not discord.ChannelType.private:
                 raise TypeError("Can't check permissions for non-private PartialMessageable.")
             is_private = True
+        scope = None
         if isinstance(ctx, discord.Message):
             perms = ctx.channel.permissions_for(author)
+            if not is_private:
+                scope = self._ignored_cache.message_channel_scope(ctx.channel)
         else:
             # `permissions` attribute will use permissions from the interaction when possible,
             # or `ctx.channel.permissions_for(author)` for non-interaction contexts.
@@ -991,6 +1001,10 @@ class Red(
             channel = ctx.channel
             thread = None
 
+        if isinstance(ctx, discord.Message) and (
+            channel is None or self._ignored_cache.message_channel_scope(ctx.channel) != scope
+        ):
+            return False
         chann_ignored = await self._ignored_cache.get_ignored_channel(channel)
         if chann_ignored:
             return False
@@ -1742,30 +1756,51 @@ class Red(
     async def get_context(self, message, /, *, cls=commands.Context):
         return await super().get_context(message, cls=cls)
 
-    async def process_commands(self, message: discord.Message, /):
-        """
-        Same as base method, but dispatches an additional event for cogs
-        which want to handle normal messages differently to command
-        messages,  without the overhead of additional get_context calls
-        per cog.
-        """
-        if not message.author.bot:
-            ctx = await self.get_context(message)
+    async def _get_command_context(self, message: discord.Message, /) -> commands.Context:
+        """현재 접두사와 멘션으로 항상 호출할 수 있는 명령을 모두 판별한다."""
+        ctx = await self.get_context(message)
+        if not ctx.valid:
+            for mention in (f"<@{self.user.id}> ", f"<@!{self.user.id}> "):
+                if message.content.startswith(mention):
+                    ctx.view.undo()
+                    ctx.view.skip_string(mention)
+                    command = self.all_commands.get(ctx.view.get_word())
+                    if isinstance(command, commands.commands._AlwaysAvailableMixin):
+                        ctx.command = command
+                        ctx.prefix = mention
+                    break
+        return ctx
 
-            # The licenseinfo command must always be available, even in a slash only bot.
-            # To get around not having the message content intent, a mention prefix
-            # will always work for it.
-            if not ctx.valid:
-                for m in (f"<@{self.user.id}> ", f"<@!{self.user.id}> "):
-                    if message.content.startswith(m):
-                        ctx.view.undo()
-                        ctx.view.skip_string(m)
-                        invoker = ctx.view.get_word()
-                        command = self.all_commands.get(invoker, None)
-                        if isinstance(command, commands.commands._AlwaysAvailableMixin):
-                            ctx.command = command
-                            ctx.prefix = m
-                        break
+    async def _process_gateway_message(self, message: discord.Message, /):
+        """게이트웨이 원본을 표시한 뒤 재정의 가능한 공개 명령 처리 경로를 호출한다."""
+        if not (
+            self.extra_events.get("on_unhandled_message")
+            or self._listeners.get("unhandled_message")
+            or hasattr(self, "on_unhandled_message")
+        ):
+            return await self.process_commands(message)
+        # 원본 객체가 살아 있는 호출 동안만 표시한다. 재처리 복사본은 같은 Discord ID를 가질 수 있다.
+        marker = id(message)
+        self._gateway_message_objects.add(marker)
+        try:
+            await self.process_commands(message)
+        finally:
+            self._gateway_message_objects.discard(marker)
+
+    async def process_commands(self, message: discord.Message, /):
+        """등록 명령을 한 번 판별하고 나머지 메시지는 기존 message_without_command로 전달한다.
+
+        동적 명령을 처리하는 Cog의 on_red_message_command(ctx) 리스너는 해당 이름을
+        소비했으면 True를 반환한다. 실행 실패나 쿨다운으로 응답하지 않아도 소비한 것이다.
+        원본 게이트웨이 메시지를 어느 명령도 소비하지 않았을 때만 unhandled_message(ctx)를 보낸다.
+        """
+        marker = id(message)
+        gateway = marker in self._gateway_message_objects
+        self._gateway_message_objects.discard(marker)
+        registered = False
+        if not message.author.bot:
+            ctx = await self._get_command_context(message)
+            registered = ctx.valid
 
             if (
                 ctx.invoked_with
@@ -1782,8 +1817,27 @@ class Red(
         else:
             ctx = None
 
-        if ctx is None or ctx.valid is False:
+        if not registered:
             self.dispatch("message_without_command", message)
+            if ctx is None:
+                return
+            if not gateway:
+                if self.extra_events.get("on_red_message_command"):
+                    self.dispatch("red_message_command", ctx)
+                return
+
+            # 실제 처리기가 명령을 소비하면 실행 중 자신을 언로드했더라도 원본은 처리된 상태다.
+            handlers = self.extra_events.get("on_red_message_command", ())
+            if handlers:
+                results = await asyncio.gather(
+                    *(handler(ctx) for handler in handlers), return_exceptions=True
+                )
+                for result in results:
+                    if isinstance(result, Exception):
+                        log.error("동적 명령 처리 실패 (%s)", type(result).__name__)
+                if any(isinstance(result, BaseException) or result for result in results):
+                    return
+            self.dispatch("unhandled_message", ctx)
 
     @staticmethod
     def list_packages():
