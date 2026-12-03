@@ -14,7 +14,7 @@ from redbot.core import commands, data_manager
 
 from redbot.cogs import voicechat
 from redbot.cogs.voicechat import services, settings
-from redbot.cogs.voicechat.budget import BudgetError
+from redbot.cogs.voicechat.budget import BudgetError, utc_month
 from redbot.cogs.voicechat.voicechat import NOTICE, VoiceChat
 
 
@@ -278,7 +278,8 @@ async def test_last_request_reserved_once_across_instances_of_cog(cog, vc_ctx):
 
     async def reserve():
         try:
-            await asyncio.to_thread(cog._budget.reserve, "model", 10, 5)
+            ticket = await asyncio.to_thread(cog._budget.reserve, "model", 10, 5)
+            assert await asyncio.to_thread(cog._budget.dispatch, ticket, utc_month())
         except BudgetError:
             return False
         return True
@@ -466,7 +467,7 @@ async def test_busy_settlement_allows_voice_shutdown_and_budget_recovery(
     await cog.allow.callback(cog, vc_ctx, guild.id)
     ledger = cog._budget
     ledger.set_limit(1)
-    ledger.set_price("model", "1", "0.5", "2")
+    ledger.set_price("gpt-4.1-mini", "1", "0.5", "2")
     ledger.set_dollar_limit("100")
     handle = SimpleNamespace(channel=channel, close=AsyncMock())
     connect = AsyncMock(return_value=handle)
@@ -474,7 +475,7 @@ async def test_busy_settlement_allows_voice_shutdown_and_budget_recovery(
     clients = SimpleNamespace(
         stt=AsyncMock(),
         tts=AsyncMock(),
-        engine=services.CharacterEngine(cog._http, "example-key", "model", budget=ledger),
+        engine=services.CharacterEngine(cog._http, "example-key", "gpt-4.1-mini", budget=ledger),
     )
     clients.stt.transcribe.return_value = "야 레드 말 좀 해봐"
     monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
@@ -494,7 +495,7 @@ async def test_busy_settlement_allows_voice_shutdown_and_budget_recovery(
 
         async def response(*args, **kwargs):
             writer.execute("BEGIN IMMEDIATE")
-            return b'{"model":"model","status":"incomplete","usage":{"input_tokens":10,"output_tokens":2}}'
+            return b'{"service_tier":"default","model":"gpt-4.1-mini","status":"incomplete","usage":{"input_tokens":10,"output_tokens":2}}'
 
         request = AsyncMock(side_effect=response)
         monkeypatch.setattr(services, "_request", request)
@@ -528,7 +529,7 @@ async def test_busy_settlement_allows_voice_shutdown_and_budget_recovery(
     assert (totals["requests"], totals["unknown_usage"], totals["pending"]) == (1, 1, 0)
     assert totals["held_usd"] != "0"
     with pytest.raises(BudgetError):
-        reloaded.reserve("model", 10, 2)
+        reloaded.reserve("gpt-4.1-mini", 10, 2)
 
 
 async def test_full_instance_refuses_before_health_or_notice(cog, vc_ctx, monkeypatch):

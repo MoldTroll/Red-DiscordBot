@@ -171,7 +171,7 @@ def _apply(directory: Path, patch: Path, expected: str) -> str:
 def _budget_parser(actions):
     budget = actions.add_parser("budget", help="공유 GPT 월 예산 조회 및 변경")
     operations = budget.add_subparsers(dest="operation", required=True)
-    operations.add_parser("usage", help="이번 UTC 월의 전체·인스턴스별·모델별 사용량")
+    operations.add_parser("usage", help="VoiceChat을 로드한 인스턴스 수와 이번 UTC 월의 전체·인스턴스별·모델별 사용량")
     limit = operations.add_parser("limit", help="그룹 전체 월 요청 상한 변경")
     limit.add_argument("requests", type=int)
     usd = operations.add_parser("usd", help="그룹 전체 월 달러 상한 변경")
@@ -186,9 +186,7 @@ def _budget_parser(actions):
 def _budget(args) -> str:
     group = read_budget_group(args.directory)
     directory = budget_directory(data_manager.metadata_file().parent)
-    if not BudgetLedger.initialized(directory, group):
-        raise BudgetError("이 그룹은 초기화되지 않았습니다. 봇 오너가 VoiceChat을 로드해야 합니다.")
-    ledger = BudgetLedger(directory, group)
+    ledger = BudgetLedger(directory, group, require_started=True)
     values = ()
     if args.operation == "limit":
         values = (args.requests,)

@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 
@@ -17,6 +18,7 @@ class BudgetError(ValueError):
 
 
 _RESTORE = "기존 공유 예산 원장을 확인할 수 없습니다. 운영 가이드에 따라 원래 DB를 복원하세요."
+_NOT_STARTED = "이 그룹은 초기화되지 않았습니다. 봇 오너가 VoiceChat을 로드해야 합니다."
 _FINALIZE_TIMEOUT = 0.25
 
 
@@ -75,17 +77,48 @@ def _usd(value):
     return format(Decimal(value).scaleb(-6), "f").rstrip("0").rstrip(".") or "0"
 
 
-def _cost(rates, input_tokens, output_tokens, cached_tokens):
+_PAID_WRITES = frozenset(
+    "gpt-6.2-astra gpt-6.2-sol gpt-6-astra gpt-6.1-sol gpt-6.1-terra gpt-6-luna gpt-6-sol "
+    "gpt-5.6-sol gpt-5.6-terra gpt-5.6-luna".split()
+)
+_ORDINARY_WRITES = frozenset(
+    "gpt-5.5 gpt-5.5-pro gpt-5.4 gpt-5.4-pro gpt-5.4-mini gpt-5.4-nano gpt-5.2 gpt-5.2-pro "
+    "gpt-5.1 gpt-5 gpt-5-mini gpt-5-nano gpt-5-pro gpt-4.1 gpt-4.1-mini gpt-4o gpt-4o-mini "
+    "o3-pro o3".split()
+)
+
+
+def paid_cache_writes(model):
+    # 표준 요금표에서 확인한 텍스트 모델과 해당 모델의 날짜별 스냅샷만 정산한다.
+    base = re.sub(r"-[0-9]{4}-[0-9]{2}-[0-9]{2}$", "", model or "")
+    if base in _PAID_WRITES:
+        return True
+    if base in _ORDINARY_WRITES:
+        return False
+    return None
+
+
+def _cost(rates, input_tokens, output_tokens, cached_tokens, writes=(0, 0)):
     regular, cached, output = rates
-    amount = (
-        (input_tokens - cached_tokens) * regular + cached_tokens * cached + output_tokens * output
+    short, long = writes
+    # 캐시 쓰기는 일반 입력에 포함돼 있다. 총 단가 1.25배·2.5배가 되도록 차액만 더한다.
+    quarters = (
+        4
+        * (
+            (input_tokens - cached_tokens) * regular
+            + cached_tokens * cached
+            + output_tokens * output
+        )
+        + (short + 6 * long) * regular
     )
-    return (amount + 999_999) // 1_000_000
+    return (quarters + 3_999_999) // 4_000_000
 
 
-def _bound(rates, input_tokens, output_tokens):
-    regular, cached, output = rates
-    return _cost((max(regular, cached), 0, output), input_tokens, output_tokens, 0)
+def _bound(rates, input_tokens, output_tokens, paid_writes):
+    return max(
+        _cost(rates, input_tokens, output_tokens, input_tokens),
+        _cost(rates, input_tokens, output_tokens, 0, (0, input_tokens if paid_writes else 0)),
+    )
 
 
 _SCHEMA = """
@@ -143,32 +176,25 @@ class _PresenceLock:
 
 
 class BudgetLedger:
-    @staticmethod
-    def initialized(directory: Path, group="default"):
-        validate_group(group)
-        path = Path(directory) / "usage.sqlite3"
-        if not path.is_file():
-            return False
-        # 잘못 지정한 그룹이나 CLI의 조회만으로 운영 원장이 생기는 일을 막는다.
-        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-            return bool(
-                db.execute("SELECT 1 FROM groups WHERE name=? AND started=1", (group,)).fetchone()
-            )
-
-    def __init__(self, directory: Path, group="default", *, expected_generation=None):
+    def __init__(
+        self, directory: Path, group="default", *, expected_generation=None, require_started=False
+    ):
         self.group = validate_group(group)
         self.directory = Path(directory)
         self.path = self.directory / "usage.sqlite3"
-        if expected_generation is not None:
-            if not _valid_id(expected_generation) or not self.path.is_file():
-                raise BudgetError(_RESTORE)
-        else:
+        allow_create = expected_generation is None and not require_started
+        if expected_generation is not None and not _valid_id(expected_generation):
+            raise BudgetError(_RESTORE)
+        if allow_create:
             try:
                 self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             except PermissionError as exc:
                 raise BudgetError(
                     "Red 설정 경로 아래에 운영 가이드의 예산 디렉터리를 서비스 계정 소유와 0700 권한으로 미리 생성하세요."
                 ) from exc
+        elif not self.path.is_file():
+            raise BudgetError(_NOT_STARTED if require_started else _RESTORE)
+        self._admin_file = self.path.stat() if require_started else None
         if os.name == "posix":
             details = self.directory.lstat()
             if (
@@ -179,12 +205,14 @@ class BudgetLedger:
                 raise BudgetError("예산 디렉터리는 실행 계정만 접근할 수 있어야 합니다.")
         self._run = None
         self._presence = None
-        mode = "rw" if expected_generation is not None else "rwc"
+        self._settlement_lock = Lock()
+        self._settlements = {}
+        mode = "rwc" if allow_create else "rw"
         with closing(self._connect(mode)) as db:
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 if (
-                    expected_generation is None
+                    allow_create
                     and not db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
                 ):
                     # 최초 두 실행의 세대 발급과 스키마 게시도 같은 쓰기 트랜잭션으로 묶는다.
@@ -192,11 +220,23 @@ class BudgetLedger:
                         db.execute(statement)
                     db.execute("INSERT INTO identity VALUES (1, ?)", (uuid4().hex,))
                 self.generation = self._read_generation(db)
-                if expected_generation is not None:
-                    if self.generation != expected_generation:
-                        raise BudgetError(_RESTORE)
-                else:
+                if expected_generation is not None and self.generation != expected_generation:
+                    raise BudgetError(_RESTORE)
+                self._check_started(db)
+                if allow_create:
                     db.execute("INSERT OR IGNORE INTO groups(name) VALUES (?)", (self.group,))
+
+    def _check_started(self, db):
+        if self._admin_file is None:
+            return
+        # 같은 세대의 백업으로 파일 자체를 교체해도 진행 중인 CLI는 변경을 중단한다.
+        if not os.path.samestat(self._admin_file, self.path.stat()):
+            raise BudgetError(_RESTORE)
+        started = db.execute(
+            "SELECT 1 FROM groups WHERE name=? AND started=1", (self.group,)
+        ).fetchone()
+        if started is None:
+            raise BudgetError(_NOT_STARTED)
 
     def _connect(self, mode, timeout=10):
         return sqlite3.connect(
@@ -222,18 +262,46 @@ class BudgetLedger:
                 db.execute("BEGIN IMMEDIATE")
                 if self._read_generation(db) != self.generation:
                     raise BudgetError(_RESTORE)
+                self._check_started(db)
+                # 호출 태스크가 취소돼도 살아 있는 Cog가 수신한 사용량은 다음 거래에서 확정한다.
+                with self._settlement_lock:
+                    pending = self._settlements.copy()
+                for ticket, usage in pending.items():
+                    self._finish(db, ticket, *usage)
                 yield db
+            # 커밋이 실패한 경우 같은 정산을 재시도할 수 있게 원본을 남긴다.
+            with self._settlement_lock:
+                for ticket, usage in pending.items():
+                    if self._settlements.get(ticket) is usage:
+                        del self._settlements[ticket]
 
     def _lock_path(self, run):
         return self.directory / f"live-{run}.lock"
 
     @staticmethod
     def _end_run(db, run):
-        # 종료 전 응답을 받았는지 알 수 없으므로 예약 횟수와 보류 금액을 유지한다.
-        db.execute("UPDATE calls SET state='unknown' WHERE run=? AND state='pending'", (run,))
+        # 전송 표식 전에는 반환하고, 전송 가능 상태까지 간 호출만 보류한다.
+        db.execute("DELETE FROM calls WHERE run=? AND state='reserved'", (run,))
+        db.execute("UPDATE calls SET state='interrupted' WHERE run=? AND state='pending'", (run,))
         db.execute("DELETE FROM live WHERE run=?", (run,))
 
+    def _recover_releases(self, db):
+        # SQLite가 잠겼을 때 확인한 미전송은 다른 인스턴스도 다음 거래에서 회수한다.
+        for path in self.directory.glob(f"{self.generation}-*.refund"):
+            parts = path.stem.split("-")
+            if len(parts) != 3 or not all(_valid_id(v) for v in parts):
+                continue
+            _, run, ticket = parts
+            removed = db.execute(
+                "DELETE FROM calls WHERE ticket=? AND run=? AND state IN ('reserved','pending','interrupted')",
+                (ticket, run),
+            )
+            # 이 거래의 후속 작업이 실패해도 반환 표식은 다음 거래까지 보존한다.
+            if not removed.rowcount:
+                path.unlink(missing_ok=True)
+
     def _reap(self, db):
+        self._recover_releases(db)
         for (run,) in db.execute("SELECT run FROM live WHERE grp=?", (self.group,)).fetchall():
             if run == self._run and self._presence is not None:
                 continue
@@ -325,6 +393,7 @@ class BudgetLedger:
         unregistered = False
         try:
             with self._write(timeout=_FINALIZE_TIMEOUT) as db:
+                self._recover_releases(db)
                 self._end_run(db, self._run)
             unregistered = True
         except sqlite3.OperationalError as exc:
@@ -334,6 +403,8 @@ class BudgetLedger:
         finally:
             self._presence.close()
             self._presence = None
+            with self._settlement_lock:
+                self._settlements.clear()
             # 행이 남았다면 그 행을 회수한 프로세스만 잠금 파일을 지운다.
             if unregistered:
                 self._lock_path(self._run).unlink(missing_ok=True)
@@ -385,6 +456,7 @@ class BudgetLedger:
             instance = db.execute("SELECT instance FROM live WHERE run=?", (self._run,)).fetchone()
             if self._presence is None or not instance:
                 raise BudgetError("예산 원장에 등록된 실행이 없습니다.")
+            self._reap(db)
             month = utc_month()
             group = db.execute("SELECT * FROM groups WHERE name=?", (self.group,)).fetchone()
             if month < group["latest_month"]:
@@ -402,15 +474,18 @@ class BudgetLedger:
             ).fetchone()[0]
             prices = self._rates(db, revision)
             hold = None
-            if model in prices:
+            paid_writes = paid_cache_writes(model)
+            if model in prices and paid_writes is not None:
                 # 별도 단가가 있는 날짜별 모델이 응답할 경우까지 예약한다.
                 hold = max(
-                    _bound(rates, max_input_tokens, max_output_tokens)
+                    _bound(rates, max_input_tokens, max_output_tokens, paid_writes)
                     for name, rates in prices.items()
                     if name == model or self._snapshot(name, model)
                 )
             limit = group["dollar_limit"]
             if limit is not None:
+                if paid_writes is None:
+                    raise BudgetError("이 모델의 표준 캐시 쓰기 과금 방식을 확인할 수 없어 달러 예산으로 예약할 수 없습니다.")
                 if totals[2]:
                     raise BudgetError(
                         "이번 달에 금액을 산정할 수 없는 요청이 있습니다. 다음 UTC 월의 단가를 "
@@ -423,7 +498,7 @@ class BudgetLedger:
             ticket = uuid4().hex
             db.execute(
                 """INSERT INTO calls(ticket,grp,month,instance,run,requested_model,state,revision,hold,
-                                     max_input,max_output) VALUES (?,?,?,?,?,?,'pending',?,?,?,?)""",
+                                     max_input,max_output) VALUES (?,?,?,?,?,?,'reserved',?,?,?,?)""",
                 (
                     ticket,
                     self.group,
@@ -440,61 +515,128 @@ class BudgetLedger:
             db.execute("UPDATE groups SET latest_month=? WHERE name=?", (month, self.group))
             return ticket
 
-    def release(self, ticket):
-        """전송하지 않은 요청의 예약만 반환한다."""
-        with self._write(timeout=_FINALIZE_TIMEOUT) as db:
-            db.execute(
-                "DELETE FROM calls WHERE ticket=? AND run=? AND state='pending'",
-                (ticket, self._run),
-            )
-
-    def finish(
-        self, ticket, model=None, input_tokens=None, output_tokens=None, cached_tokens=None
-    ):
+    def dispatch(self, ticket, month):
+        """허가를 받은 호출에 이번 UTC 월의 전송 표식을 남긴다."""
         with self._write(timeout=_FINALIZE_TIMEOUT) as db:
             row = db.execute(
-                "SELECT * FROM calls WHERE ticket=? AND run=? AND state='pending'",
+                "SELECT month FROM calls WHERE ticket=? AND run=? AND state IN ('reserved','pending')",
                 (ticket, self._run),
             ).fetchone()
-            if row is None:
-                return
-            actual = model if valid_model(model) else None
-            counts = all(_count(v, 2**31 - 1) for v in (input_tokens, output_tokens))
-            if not counts or (
-                cached_tokens is not None and not _count(cached_tokens, input_tokens)
-            ):
-                input_tokens = output_tokens = cached_tokens = None
-                counts = False
-            cost, hold = None, row["hold"]
-            prices = self._rates(db, row["revision"])
-            requested = row["requested_model"]
-            rates = prices.get(actual)
-            if actual and self._snapshot(actual, requested) and rates is None:
-                rates = prices.get(requested)
-            if actual and rates is None:
+            if row is None or self._presence is None:
+                raise BudgetError("유효한 요청 예약이 없습니다.")
+            if row[0] != month or month != utc_month():
+                return False
+            db.execute("UPDATE calls SET state='pending' WHERE ticket=?", (ticket,))
+            return True
+
+    def release(self, ticket):
+        """전송하지 않은 요청의 예약만 반환한다."""
+        if not _valid_id(ticket) or not _valid_id(self._run):
+            raise BudgetError("유효한 요청 예약이 없습니다.")
+        flag = self.directory / f"{self.generation}-{self._run}-{ticket}.refund"
+        try:
+            with self._write(timeout=_FINALIZE_TIMEOUT) as db:
+                db.execute(
+                    "DELETE FROM calls WHERE ticket=? AND run=? AND state IN ('reserved','pending','interrupted')",
+                    (ticket, self._run),
+                )
+        except sqlite3.OperationalError as exc:
+            if is_busy(exc):
+                flag.touch()
+            raise
+        flag.unlink(missing_ok=True)
+
+    def finish(
+        self,
+        ticket,
+        model=None,
+        input_tokens=None,
+        output_tokens=None,
+        cached_tokens=None,
+        standard_tier=None,
+        writes=None,
+    ):
+        usage = (
+            self._run,
+            model,
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            standard_tier,
+            writes,
+        )
+        try:
+            with self._write(timeout=_FINALIZE_TIMEOUT) as db:
+                self._finish(db, ticket, *usage)
+        except sqlite3.OperationalError as exc:
+            if is_busy(exc):
+                with self._settlement_lock:
+                    self._settlements.setdefault(ticket, usage)
+            raise
+
+    def _finish(
+        self,
+        db,
+        ticket,
+        run,
+        model,
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        standard_tier,
+        writes,
+    ):
+        row = db.execute(
+            "SELECT * FROM calls WHERE ticket=? AND run=? AND state='pending'",
+            (ticket, run),
+        ).fetchone()
+        if row is None:
+            return
+        actual = model if valid_model(model) else None
+        counts = all(_count(v, 2**31 - 1) for v in (input_tokens, output_tokens))
+        if not counts or (cached_tokens is not None and not _count(cached_tokens, input_tokens)):
+            input_tokens = output_tokens = cached_tokens = None
+            counts = False
+        cost, hold = None, row["hold"]
+        prices = self._rates(db, row["revision"])
+        requested = row["requested_model"]
+        rates = prices.get(actual)
+        if actual and self._snapshot(actual, requested) and rates is None:
+            rates = prices.get(requested)
+        paid_writes = paid_cache_writes(actual)
+        if standard_tier is not None and (rates is None or paid_writes is None):
+            hold = None
+        elif standard_tier is False or (counts and standard_tier is not True):
+            hold = None
+        elif rates and not counts:
+            hold = _bound(rates, row["max_input"], row["max_output"], paid_writes)
+        elif counts and rates:
+            if paid_writes is False and writes != (0, 0):
                 hold = None
-            elif rates and not counts:
-                hold = _bound(rates, row["max_input"], row["max_output"])
-            if counts and rates:
-                if cached_tokens is None and rates[0] != rates[1] and input_tokens:
-                    hold = _bound(rates, input_tokens, output_tokens)
-                else:
-                    cost = _cost(rates, input_tokens, output_tokens, cached_tokens or 0)
-                    hold = None
-            db.execute(
-                """UPDATE calls SET state=?,model=?,input=?,output=?,cached=?,cost=?,hold=?
-                   WHERE ticket=?""",
-                (
-                    "complete" if counts else "unknown",
-                    actual,
-                    input_tokens,
-                    output_tokens,
-                    cached_tokens,
-                    cost,
-                    hold,
-                    ticket,
-                ),
-            )
+            elif not (
+                isinstance(writes, tuple)
+                and len(writes) == 2
+                and all(_count(n, input_tokens) for n in writes)
+                and sum(writes) + (cached_tokens or 0) <= input_tokens
+            ) or (cached_tokens is None and rates[0] != rates[1] and input_tokens):
+                hold = _bound(rates, input_tokens, output_tokens, paid_writes)
+            else:
+                cost = _cost(rates, input_tokens, output_tokens, cached_tokens or 0, writes)
+                hold = None
+        db.execute(
+            """UPDATE calls SET state=?,model=?,input=?,output=?,cached=?,cost=?,hold=?
+               WHERE ticket=?""",
+            (
+                "complete" if counts else "unknown",
+                actual,
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                cost,
+                hold,
+                ticket,
+            ),
+        )
 
     def report(self):
         with self._write() as db:
@@ -518,7 +660,7 @@ class BudgetLedger:
                    AS unknown_cached,
                    SUM(CASE WHEN cost IS NULL AND hold IS NULL THEN requests ELSE 0 END) AS unpriced,
                    COALESCE(SUM(cost),0) AS known_usd, COALESCE(SUM(hold),0) AS held_usd,
-                   SUM(CASE WHEN state='pending' THEN 1 ELSE 0 END) AS pending
+                   SUM(CASE WHEN state IN ('reserved','pending') THEN 1 ELSE 0 END) AS pending
                    FROM calls WHERE grp=? AND month=? GROUP BY instance,model_name""",
                 (self.group, month),
             )

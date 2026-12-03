@@ -62,7 +62,8 @@ def test_two_backups_with_same_name_and_different_migration_ids(tmp_path):
 def test_busy_close_releases_presence_and_stops_reserving(tmp_path):
     ledger = BudgetLedger(tmp_path / "shared")
     ledger.start("red", {"month": "", "used": 0, "limit": 5})
-    ledger.reserve("model", 10, 5)
+    ticket = ledger.reserve("model", 10, 5)
+    assert ledger.dispatch(ticket, budget.utc_month())
     with closing(ledger._connect("rw")) as writer:
         writer.execute("BEGIN IMMEDIATE")
         started = monotonic()
@@ -83,27 +84,29 @@ def test_dollar_holds_and_rate_snapshot_at_utc_rollover(tmp_path, monkeypatch):
     ledger.start("first", {"month": "", "used": 0, "limit": 10})
     try:
         ledger.set_dollar_limit("0.001")
-        ledger.set_price("sample", "10", "2", "20")
-        first = ledger.reserve("sample", 60, 20)
+        ledger.set_price("gpt-4.1-mini", "10", "2", "20")
+        first = ledger.reserve("gpt-4.1-mini", 60, 20)
         assert ledger.report()["totals"]["held_usd"] == "0.001"
         with pytest.raises(BudgetError):
-            ledger.reserve("sample", 1, 1)
-        ledger.set_price("sample", "20", "4", "40")
-        ledger.finish(first, "sample-2030-01-01", 50, 1, 25)
-        ledger.finish(first, "sample-2030-01-01", 100, 9, 0)
+            ledger.reserve("gpt-4.1-mini", 1, 1)
+        ledger.set_price("gpt-4.1-mini", "20", "4", "40")
+        assert ledger.dispatch(first, month)
+        ledger.finish(first, "gpt-4.1-mini-2030-01-01", 50, 1, 25, True, (0, 0))
+        ledger.finish(first, "gpt-4.1-mini-2030-01-01", 100, 9, 0)
         report = ledger.report()
-        assert report["models"]["sample-2030-01-01"]["cached_tokens"] == 25
+        assert report["models"]["gpt-4.1-mini-2030-01-01"]["cached_tokens"] == 25
         assert report["totals"]["known_usd"] == "0.00032"
-        previous = ledger.reserve("sample", 10, 10)
+        previous = ledger.reserve("gpt-4.1-mini", 10, 10)
         assert ledger.report()["totals"]["held_usd"] == "0.0006"
+        assert ledger.dispatch(previous, month)
         month = "2030-02"
         ledger.finish(previous)
         assert ledger.report()["totals"]["requests"] == 0
-        current = ledger.reserve("sample", 10, 10)
+        current = ledger.reserve("gpt-4.1-mini", 10, 10)
         ledger.release(current)
         month = "2030-01"
         with pytest.raises(BudgetError):
-            ledger.reserve("sample", 1, 1)
+            ledger.reserve("gpt-4.1-mini", 1, 1)
         totals = ledger.report()["totals"]
         assert (totals["requests"], totals["unknown_usage"], totals["held_usd"]) == (
             2,
@@ -123,18 +126,19 @@ def test_unpriced_legacy_usage_blocks_dollars_until_next_month_or_owner_disables
     ledger.start("red-a", {"month": month, "used": 1, "limit": 2})
     try:
         ledger.set_dollar_limit("100")
-        ledger.set_price("sample", "2", "1", "3")
+        ledger.set_price("gpt-4.1-mini", "2", "1", "3")
         with pytest.raises(BudgetError, match="usd off"):
-            ledger.reserve("sample", 2, 1)
+            ledger.reserve("gpt-4.1-mini", 2, 1)
         ledger.set_dollar_limit(None)
-        ticket = ledger.reserve("sample", 2, 1)
-        ledger.finish(ticket, "sample", 1, 1, 0)
+        ticket = ledger.reserve("gpt-4.1-mini", 2, 1)
+        assert ledger.dispatch(ticket, month)
+        ledger.finish(ticket, "gpt-4.1-mini", 1, 1, 0, True, (0, 0))
         with pytest.raises(BudgetError):
-            ledger.reserve("sample", 1, 1)
+            ledger.reserve("gpt-4.1-mini", 1, 1)
         ledger.set_dollar_limit("100")
         month = "2030-02"
         with pytest.raises(BudgetError):
             ledger.reserve("unpriced-model", 1, 1)
-        assert ledger.reserve("sample", 1, 1)
+        assert ledger.reserve("gpt-4.1-mini", 1, 1)
     finally:
         ledger.close()

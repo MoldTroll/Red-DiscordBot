@@ -16,6 +16,7 @@ def budget_report(ledger: BudgetLedger, action: str, *values) -> dict:
     elif action != "usage":
         raise BudgetError("지원하지 않는 예산 명령입니다.")
     report = ledger.report()
+    report["voicechat_loaded_count"] = len(report["live"])
     if report["dollar_limit"] is not None and report["totals"]["unpriced"]:
         report["dollar_notice"] = (
             "이번 달에 금액을 산정할 수 없는 요청이 있어 새 GPT 요청이 차단됩니다. "

@@ -13,7 +13,8 @@ from typing import Any
 import aiohttp
 from yarl import URL
 
-from .budget import BudgetError, is_busy, valid_model
+from . import budget as budget_store
+from .budget import BudgetError, is_busy, paid_cache_writes, valid_model
 
 MAX_PCM_BYTES = 16_000 * 2 * 30
 MAX_TRANSCRIPT_CHARS = 400
@@ -224,20 +225,39 @@ def _parse_reply(result: dict) -> Reply:
     return reply
 
 
+def _cache_writes(details, model):
+    if not isinstance(details, dict):
+        return None
+    if "cache_write_tokens" not in details and "cache_write_tokens_details" not in details:
+        return (0, 0) if paid_cache_writes(model) is False else None
+    total = details.get("cache_write_tokens")
+    if type(total) is not int or not 0 <= total < 2**31:
+        return None
+    breakdown = details.get("cache_write_tokens_details")
+    if breakdown is None:
+        return (0, 0) if total == 0 else None
+    if isinstance(breakdown, dict):
+        writes = (breakdown.get("ttl_30m_tokens"), breakdown.get("ttl_12h_tokens"))
+        if all(type(n) is int and 0 <= n <= total for n in writes) and sum(writes) == total:
+            return writes
+    return None
+
+
 def _response_usage(result: dict) -> tuple:
     model = result.get("model")
     model = model if valid_model(model) else None
+    standard = result.get("service_tier") == "default"
     usage = result.get("usage")
     if not isinstance(usage, dict):
-        return model, None, None, None
+        return model, None, None, None, standard, None
     inputs, outputs = usage.get("input_tokens"), usage.get("output_tokens")
     if any(type(n) is not int or not 0 <= n < 2**31 for n in (inputs, outputs)):
-        return model, None, None, None
-    details = usage.get("input_tokens_details")
+        return model, None, None, None, standard, None
+    details = usage.get("input_tokens_details", {})
     cached = details.get("cached_tokens") if isinstance(details, dict) else None
     if type(cached) is not int or not 0 <= cached <= inputs:
         cached = None
-    return model, inputs, outputs, cached
+    return model, inputs, outputs, cached, standard, _cache_writes(details, model)
 
 
 async def _settle(operation, args, owner):
@@ -250,9 +270,13 @@ async def _settle(operation, args, owner):
         except sqlite3.OperationalError as exc:
             if not is_busy(exc):
                 raise
+            now = loop.time()
             if owner.cancelling():
-                raise asyncio.CancelledError from None
-            if loop.time() >= deadline:
+                # 취소와 첫 경합이 겹쳐도 이미 확인한 반환이나 사용량을 잠시 재시도한다.
+                deadline = min(deadline, now + 1)
+            if now >= deadline:
+                if owner.cancelling():
+                    raise asyncio.CancelledError from None
                 raise
             await asyncio.sleep(0.1)
 
@@ -292,6 +316,33 @@ class CharacterEngine:
         self.model = model
         self.budget = budget
 
+    async def _reserve_for_dispatch(self, max_input, can_send):
+        while True:
+            ticket = await _account(
+                self.budget.reserve,
+                self.model,
+                max_input,
+                MAX_OUTPUT_TOKENS,
+                release_on_cancel=self.budget.release,
+            )
+            ready = False
+            try:
+                if can_send is not None and not await can_send():
+                    raise ServiceError("Character request is no longer permitted.")
+                month = budget_store.utc_month()
+                if not await _account(self.budget.dispatch, ticket, month):
+                    continue
+                # 원장 잠금 및 권한 검사 대기 뒤에는 마지막 UTC 월을 확인하고 바로 전송한다.
+                if can_send is not None and not await can_send():
+                    raise ServiceError("Character request is no longer permitted.")
+                if month != budget_store.utc_month():
+                    continue
+                ready = True
+                return ticket
+            finally:
+                if not ready:
+                    await _account(self.budget.release, ticket)
+
     async def respond(self, character: str, turns: Sequence[Turn], *, can_send=None) -> Reply:
         if not character.strip() or len(character) > MAX_CHARACTER_CHARS:
             raise ServiceError("Invalid character profile length.")
@@ -310,6 +361,7 @@ class CharacterEngine:
         )
         payload = {
             "model": self.model,
+            "service_tier": "default",
             "store": False,
             "max_output_tokens": MAX_OUTPUT_TOKENS,
             "instructions": instructions,
@@ -328,19 +380,10 @@ class CharacterEngine:
         # 텍스트, 지시문, 스키마를 모두 포함한 ASCII JSON 바이트 수에
         # 메시지 프레이밍 여유분을 더해 전송 전 입력 비용을 보수적으로 예약한다.
         max_input = len(json.dumps(payload, ensure_ascii=True)) + 1024
-        ticket = await _account(
-            self.budget.reserve,
-            self.model,
-            max_input,
-            MAX_OUTPUT_TOKENS,
-            release_on_cancel=self.budget.release,
-        )
-        sent = False
+        ticket = await self._reserve_for_dispatch(max_input, can_send)
+        sent = True
         usage = (None, None, None, None)
         try:
-            if can_send is not None and not await can_send():
-                raise ServiceError("Character request is no longer permitted.")
-            sent = True
             body = await _request(
                 self.session,
                 "POST",

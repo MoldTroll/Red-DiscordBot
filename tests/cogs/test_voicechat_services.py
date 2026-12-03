@@ -78,6 +78,7 @@ def model_response(reply, *, status="completed", part_type="output_text"):
 def reported_usage(input_tokens=87, output_tokens=15, cached_tokens=32):
     return {
         "model": "test-model-2026-01-01",
+        "service_tier": "default",
         "usage": {
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
@@ -95,6 +96,7 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
         assert request.headers["Authorization"] == "Bearer cloud-secret"
         body = await request.json()
         assert body["model"] == "test-model"
+        assert body["service_tier"] == "default"
         assert body["store"] is False
         assert body["max_output_tokens"] == services.MAX_OUTPUT_TOKENS
         assert "캐릭터 설정 예시" in body["instructions"]
@@ -119,7 +121,7 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
     model, max_input, max_output = budget.reserve.call_args.args
     assert model == "test-model" and max_input >= 87 and max_output == services.MAX_OUTPUT_TOKENS
     budget.finish.assert_called_once_with(
-        budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32
+        budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32, True, None
     )
     budget.release.assert_not_called()
 
@@ -150,7 +152,7 @@ async def test_invalid_model_output_fails_without_retry(monkeypatch, result):
             await engine.respond("테스트 설정", [Turn("A", "12:00", "안녕")])
     assert called == ["/v1/responses"]
     budget.finish.assert_called_once_with(
-        budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32
+        budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32, True, None
     )
 
 
@@ -175,7 +177,9 @@ async def test_unknown_usage_preserves_reply_and_finishes_once(monkeypatch, fiel
     engine = CharacterEngine(None, "key", "model", budget=budget)
     assert await engine.respond("캐릭터", [Turn("가", "12:00", "호출")]) == Reply("대답", "happy")
     request.assert_awaited_once()
-    budget.finish.assert_called_once_with(budget.reserve.return_value, *expected)
+    budget.finish.assert_called_once_with(
+        budget.reserve.return_value, *expected, fields.get("service_tier") == "default", None
+    )
 
 
 async def test_denial_or_invalid_input_never_sends(monkeypatch):
@@ -198,6 +202,84 @@ async def test_denial_or_invalid_input_never_sends(monkeypatch):
     budget.release.assert_called_once_with(budget.reserve.return_value)
     budget.finish.assert_not_called()
     request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("tier", "breakdown", "cost", "hold", "unpriced"),
+    [
+        ("default", {"ttl_30m_tokens": 500, "ttl_12h_tokens": 300}, "0.00306", "0", 0),
+        ("default", None, "0", "0.0051", 0),
+        ("default", {"ttl_30m_tokens": True, "ttl_12h_tokens": 799}, "0", "0.0051", 0),
+        ("priority", {"ttl_30m_tokens": 500, "ttl_12h_tokens": 300}, "0", "0", 1),
+        (None, {"ttl_30m_tokens": 500, "ttl_12h_tokens": 300}, "0", "0", 1),
+    ],
+)
+async def test_standard_tier_write_pricing_uses_reported_ttl(
+    tmp_path, monkeypatch, tier, breakdown, cost, hold, unpriced
+):
+    from redbot.cogs.voicechat.budget import BudgetLedger
+
+    ledger = BudgetLedger(tmp_path / "budget")
+    ledger.start("example", {"month": "", "used": 0, "limit": 10})
+    try:
+        ledger.set_price("gpt-6.2-sol", "2", "0.10", "10")
+        ledger.set_dollar_limit("100")
+        details = {"cached_tokens": 100, "cache_write_tokens": 800}
+        if breakdown is not None:
+            details["cache_write_tokens_details"] = breakdown
+        result = {
+            **model_response({"text": "대답", "tone": "happy"}),
+            "model": "gpt-6.2-sol-2026-01-01",
+            "usage": {"input_tokens": 1000, "output_tokens": 10, "input_tokens_details": details},
+        }
+        if tier is not None:
+            result["service_tier"] = tier
+        request = AsyncMock(return_value=json.dumps(result).encode())
+        monkeypatch.setattr(services, "_request", request)
+        engine = CharacterEngine(None, "key", "gpt-6.2-sol", budget=ledger)
+        turns = [Turn("가", "12:00", "호출")]
+        assert await engine.respond("캐릭터", turns) == Reply("대답", "happy")
+        totals = ledger.report()["totals"]
+        assert (totals["input_tokens"], totals["cached_tokens"], totals["output_tokens"]) == (
+            1000,
+            100,
+            10,
+        )
+        assert (totals["known_usd"], totals["held_usd"], totals["unpriced"]) == (
+            cost,
+            hold,
+            unpriced,
+        )
+        if unpriced:
+            with pytest.raises(ServiceError, match="usd off"):
+                await engine.respond("캐릭터", turns)
+        request.assert_awaited_once()
+    finally:
+        ledger.close()
+
+
+def test_dollar_admission_covers_expensive_writes_and_unknown_models(tmp_path):
+    from redbot.cogs.voicechat.budget import BudgetError, BudgetLedger
+
+    ledger = BudgetLedger(tmp_path / "budget")
+    ledger.start("example", {"month": "", "used": 0, "limit": 10})
+    try:
+        ledger.set_price("gpt-6.2-sol", "2", "0.10", "10")
+        ledger.set_price("new-model", "2", "0.10", "10")
+        ledger.set_dollar_limit("0.004")
+        with pytest.raises(BudgetError, match="달러 예산"):
+            ledger.reserve("gpt-6.2-sol", 1000, 0)
+        with pytest.raises(BudgetError, match="과금 방식"):
+            ledger.reserve("new-model", 1, 1)
+        ledger.set_dollar_limit("0.005")
+        ledger.reserve("gpt-6.2-sol", 1000, 0)
+        totals = ledger.report()["totals"]
+        assert (totals["requests"], totals["held_usd"]) == (1, "0.005")
+        ledger.set_dollar_limit(None)
+        ledger.reserve("new-model", 1, 1)
+        assert ledger.report()["totals"]["unpriced"] == 1
+    finally:
+        ledger.close()
 
 
 async def test_cancel_during_reservation_releases_unsent_call(monkeypatch):
@@ -234,7 +316,7 @@ async def test_refused_connection_releases_request_and_dollar_reservation(tmp_pa
     ledger = BudgetLedger(tmp_path / "budget")
     ledger.start("example", {"limit": 1, "month": "", "used": 0})
     try:
-        ledger.set_price("model", "1", "1", "1")
+        ledger.set_price("gpt-4.1-mini", "1", "1", "1")
         ledger.set_dollar_limit("1")
         with socket.socket() as bound:
             # 포트를 바인딩하고 listen하지 않아 다른 서버가 포트를 차지할 수 없다.
@@ -244,12 +326,12 @@ async def test_refused_connection_releases_request_and_dollar_reservation(tmp_pa
             )
             monkeypatch.setattr(services, "_RESPONSES_URL", endpoint)
             async with aiohttp.ClientSession() as http:
-                engine = CharacterEngine(http, "example-key", "model", budget=ledger)
+                engine = CharacterEngine(http, "example-key", "gpt-4.1-mini", budget=ledger)
                 with pytest.raises(ServiceError):
                     await engine.respond("캐릭터", [Turn("가", "12:00", "호출")])
         totals = ledger.report()["totals"]
         assert (totals["requests"], totals["held_usd"], totals["unknown_usage"]) == (0, "0", 0)
-        assert ledger.reserve("model", 100, 5)
+        assert ledger.reserve("gpt-4.1-mini", 100, 5)
     finally:
         ledger.close()
 
@@ -280,11 +362,16 @@ async def test_known_settlement_retries_after_sqlite_writer_releases(tmp_path, m
         return connect(*args, **{**kwargs, "timeout": 0.02})
 
     async def can_send():
-        writer.execute("BEGIN IMMEDIATE")
+        if not sent:
+            writer.execute("BEGIN IMMEDIATE")
         return sent
 
-    response = {**model_response({"text": "안녕하세요", "tone": "happy"}), **reported_usage()}
-    request = AsyncMock(return_value=json.dumps(response).encode())
+    async def respond(*args, **kwargs):
+        writer.execute("BEGIN IMMEDIATE")
+        response = {**model_response({"text": "안녕하세요", "tone": "happy"}), **reported_usage()}
+        return json.dumps(response).encode()
+
+    request = AsyncMock(side_effect=respond)
     monkeypatch.setattr(services, "_request", request)
     monkeypatch.setattr(ledger, "_write", observe_contention)
     monkeypatch.setattr(sqlite3, "connect", quick_timeout)

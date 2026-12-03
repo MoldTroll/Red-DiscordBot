@@ -53,7 +53,10 @@ async def _run_red(name, registry, pipe, race):
                         await engine.respond("예시", [services.Turn("A", "00:00", "안녕")])
                 pipe.send(request.await_count)
             elif action == "pending":
-                pipe.send(cog._budget.reserve("test", 50, 10))
+                from redbot.cogs.voicechat.budget import utc_month
+
+                ticket = cog._budget.reserve("test", 50, 10)
+                pipe.send(cog._budget.dispatch(ticket, utc_month()))
             elif action == "last":
                 cog._budget.set_limit(cog._budget.report()["totals"]["requests"] + 1)
                 pipe.send(True)
