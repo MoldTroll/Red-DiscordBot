@@ -439,7 +439,13 @@ internal sealed class SettingsWindow : Window
 
     private void Synthesis(StackPanel card)
     {
-        Choice(card, "TTS_BACKEND", "합성 방식", ["clova", "qwen"], ["CLOVA Voice", "Qwen3-TTS · 로컬 GPU"], _ => { });
+        if (Settings.SupportsQwen)
+            Choice(card, "TTS_BACKEND", "합성 방식", ["clova", "qwen"], ["CLOVA Voice", "Qwen3-TTS · 로컬 GPU"], _ => { });
+        else
+        {
+            Choice(card, "TTS_BACKEND", "합성 방식", ["clova"], ["CLOVA Voice"], _ => { });
+            Hint(card, "Qwen3-TTS를 사용하려면 Local 프로필로 설치하세요.");
+        }
         if (edits["TTS_BACKEND"] == "clova")
         {
             Choice(card, "CLOVA_SPEAKER", "화자", Settings.Speakers);

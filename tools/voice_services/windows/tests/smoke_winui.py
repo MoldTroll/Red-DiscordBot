@@ -102,7 +102,17 @@ class Desktop(Tray):
         cli(1, "--check")
         path = self.directory / "patch.json"
         path.write_text(json.dumps(patch), encoding="utf-8")
+        if self.directory.name == "TTS":
+            profile = self.directory / "voice-profile.txt"
+            profile.write_text("CLOVA", encoding="ascii")
+            cli(1, "--apply", path, "--expect", before)
+            expect(cli(0, "--revision"), before, "CLOVA installation rejects Qwen")
+            profile.write_text("Local", encoding="ascii")
+        self.env["VOICE_HOST"] = "localhost"
         current = cli(0, "--apply", path, "--expect", before)
+        del self.env["VOICE_HOST"]
+        stored = json.loads((self.directory / "voice-settings.json").read_bytes())
+        expect(stored == patch, True, "save only explicit settings")
         expect(current != before, True, "revision changed")
         cli(0, "--check")
         path.write_text('{"VOICE_PORT":"12345"}', encoding="utf-8")

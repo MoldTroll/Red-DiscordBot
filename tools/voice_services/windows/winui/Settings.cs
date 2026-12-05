@@ -21,6 +21,7 @@ internal static class Settings
     private const int SizeLimit = 65536;
     private static bool Stt => Tray.Role == "STT";
     internal static IEnumerable<string> Keys => Defaults(Stt ? "cpu" : "clova").Keys;
+    internal static bool SupportsQwen => !Stt && Profile() == "local";
     private static string ConfigPath => Path.Combine(Tray.DirectoryPath, "voice-settings.json");
 
     private static string Profile()
@@ -114,16 +115,21 @@ internal static class Settings
         }
     }
 
-    internal static Snapshot Read()
+    private static Snapshot Effective(string revision, Dictionary<string, string> stored)
     {
         var values = Defaults(Profile());
         foreach (string key in values.Keys)
             values[key] = Environment.GetEnvironmentVariable(key) ?? values[key];
-        byte[] bytes = ReadConfig();
-        if (bytes.Length != 0) Merge(values, Parse(bytes));
+        Merge(values, stored);
         if (Stt && values["STT_COMPUTE_TYPE"] == "")
             values["STT_COMPUTE_TYPE"] = values["STT_DEVICE"] == "cuda" ? "float16" : "int8";
-        return new Snapshot(Revision(bytes), values);
+        return new Snapshot(revision, values);
+    }
+
+    internal static Snapshot Read()
+    {
+        byte[] bytes = ReadConfig();
+        return Effective(Revision(bytes), bytes.Length == 0 ? new() : Parse(bytes));
     }
 
     internal static Snapshot Apply(string expectedRevision, IReadOnlyDictionary<string, string> patch)
@@ -132,26 +138,23 @@ internal static class Settings
         // 잠금 파일은 프로세스가 중단돼도 핸들이 닫히면 제거된다.
         using var gate = new FileStream(ConfigPath + ".lock", FileMode.CreateNew, FileAccess.Write,
             FileShare.None, 4096, FileOptions.DeleteOnClose);
-        var current = Read();
-        if (current.Revision != expectedRevision) throw new SetupError(conflict);
-        Merge(current.Values, patch);
+        byte[] before = ReadConfig();
+        if (Revision(before) != expectedRevision) throw new SetupError(conflict);
+        var stored = before.Length == 0 ? new Dictionary<string, string>() : Parse(before);
+        foreach (var (key, value) in patch) stored[key] = value;
+        // 작업과 트레이가 서로 다른 환경을 상속할 수 있다. 상속값은 검증에만 사용한다.
+        var current = Effective(expectedRevision, stored);
         Validate(current);
+        if (patch.Count == 0) return current;
         // Qwen은 CLOVA 파일을 읽지 않는다. 저장할 때만 비활성 필드에 원문이 섞이지 않았는지 확인한다.
         if (!Stt && current.Values["TTS_BACKEND"] == "qwen")
         {
             foreach (string field in new[] { "CLOVA_CLIENT_ID_FILE", "CLOVA_CLIENT_SECRET_FILE" })
-                if (current.Values[field] != "" && !File.Exists(LocalPath(field, current.Values[field])))
+                if (stored.TryGetValue(field, out string value) && value != "" && !File.Exists(LocalPath(field, value)))
                     throw new SetupError($"{field}에 파일 경로를 지정하거나 비워 두세요.");
         }
 
-        using var buffer = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
-        {
-            writer.WriteStartObject();
-            foreach (var (key, value) in current.Values) writer.WriteString(key, value);
-            writer.WriteEndObject();
-        }
-        byte[] data = buffer.ToArray();
+        byte[] data = JsonSerializer.SerializeToUtf8Bytes(stored, new JsonSerializerOptions { WriteIndented = true });
         if (data.Length > SizeLimit) throw new SetupError("설정 파일은 64 KiB까지 저장할 수 있습니다.");
 
         string pending = ConfigPath + "." + Guid.NewGuid().ToString("N");
@@ -280,6 +283,7 @@ internal static class Settings
         }
         else if (values["TTS_BACKEND"] == "qwen")
         {
+            if (profile != "local") throw new SetupError("Qwen3-TTS를 사용하려면 Local 프로필로 설치하세요.");
             if (values["HF_HUB_OFFLINE"] is not ("0" or "1"))
                 throw new SetupError("오프라인 모드를 0 또는 1로 지정하세요.");
             if (values["HF_HOME"] != "") LocalPath("HF_HOME", values["HF_HOME"]);

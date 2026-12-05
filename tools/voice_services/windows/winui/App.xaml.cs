@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
@@ -15,7 +15,7 @@ internal static class Tray
     internal const string Role = "TTS", Script = "service_tts.py";
     internal const int DefaultPort = 8766;
 #endif
-    internal static readonly string DirectoryPath = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, ".."));
+    internal static readonly string DirectoryPath = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory));
     internal static readonly bool Scheduled = File.Exists(Path.Combine(DirectoryPath, "scheduled.mode"));
     private static string TaskName => "RedVoice-" + Role;
     private static string EventName => @"Local\" + Controller.Name;
@@ -73,19 +73,44 @@ internal static class Tray
         var result = await Controller.SendAsync(command);
         if (!Scheduled || result.State != "offline" || command is not ("start" or "restart"))
             return result;
-        var info = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "schtasks.exe"))
+        try
         {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            ArgumentList = { "/Run", "/TN", TaskName }
-        };
-        using var process = Process.Start(info);
-        await Task.WhenAll(process.WaitForExitAsync(), process.StandardOutput.BaseStream.CopyToAsync(Stream.Null),
-            process.StandardError.BaseStream.CopyToAsync(Stream.Null));
-        if (process.ExitCode != 0) return new(false, "Windows 예약 작업과 실행 권한을 확인하세요.", "", "error");
-        return new(true, "예약 작업을 시작하고 있습니다.", "", "starting");
+            await Task.Run(StartTask);
+            return await Controller.SendAsync("start");
+        }
+        catch (Exception)
+        {
+            return new(false, "예약 작업의 설치 경로, 계정 및 실행 권한을 확인하세요.", "", "error");
+        }
+    }
+
+    private static void StartTask()
+    {
+        dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true));
+        scheduler.Connect();
+        dynamic task = scheduler.GetFolder(@"\").GetTask(TaskName);
+        dynamic definition = task.Definition;
+        string account = definition.Principal.UserId;
+        var user = account.StartsWith("S-1-", StringComparison.Ordinal)
+            ? new SecurityIdentifier(account)
+            : (SecurityIdentifier)new NTAccount(account).Translate(typeof(SecurityIdentifier));
+        if (user != WindowsIdentity.GetCurrent().User || definition.Principal.RunLevel != 0 ||
+            definition.Actions.Count != 1)
+            throw new UnauthorizedAccessException();
+
+        dynamic action = definition.Actions.Item(1);
+        string program = action.Path;
+        string args = action.Arguments;
+        bool direct = string.Equals(program, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase)
+            && args == "--background";
+        // 기존 부팅 작업은 같은 설치본의 가상환경으로 상위 폴더의 역할별 스크립트를 실행한다.
+        bool wrapped = string.Equals(program, Path.Combine(DirectoryPath, @".venv\Scripts\python.exe"),
+            StringComparison.OrdinalIgnoreCase)
+            && args == "-I -B run-" + Role.ToLowerInvariant() + ".py"
+            && string.Equals((string)action.WorkingDirectory, Path.GetDirectoryName(DirectoryPath),
+                StringComparison.OrdinalIgnoreCase);
+        if (!direct && !wrapped) throw new UnauthorizedAccessException();
+        task.Run(null);
     }
 
     private const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -99,6 +124,10 @@ internal static class Tray
 
     internal static void SetLogin(bool enabled)
     {
+        // 같은 계정의 모든 설치본과 세션이 공유하는 로그인 항목을 직렬로 갱신한다.
+        var appData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        using var gate = new FileStream(Path.Combine(appData, TaskName + ".lock"), FileMode.CreateNew,
+            FileAccess.Write, FileShare.None, 4096, FileOptions.DeleteOnClose);
         using var key = Registry.CurrentUser.CreateSubKey(Run);
         if (key.GetValue(TaskName) != null && !StartsAtLogin())
             throw new SetupError("다른 설치 폴더에서 로그인 자동 시작을 사용 중입니다.");
