@@ -2,7 +2,49 @@
 
 STT(음성 인식)와 TTS(음성 합성)는 각각 별도 EXE, Python 가상환경, 서비스 토큰을 사용합니다. 추론용 Windows PC에 필요한 역할만 설치합니다. 두 역할을 같은 PC에서 실행할 수 있습니다. Red가 실행되는 Linux VM에는 이 트레이를 설치할 필요가 없습니다.
 
-## 빌드와 배포 파일
+## WinUI 3 설정 창과 알림 영역
+
+Windows 10 빌드 19041 이상 또는 해당 빌드 이상의 Windows Server 데스크톱에서 사용합니다. 빌드 PC에는 .NET 10 SDK가 필요합니다. 저장소 루트에서 실행하면 .NET과 Windows App SDK 런타임을 포함한 x64 ZIP 두 개가 생성됩니다.
+
+```powershell
+.\tools\voice_services\windows\Build-VoiceTray.ps1 -WinUI
+```
+- `dist/voice-winui/RedVoiceSTT.zip`에 음성 인식용 마이크 아이콘과 설정 창이 들어 있습니다.
+- `dist/voice-winui/RedVoiceTTS.zip`에 음성 합성용 스피커 아이콘과 설정 창이 들어 있습니다.
+
+필요한 ZIP만 풀고 아래 **역할별 설치** 절차를 따릅니다. 로컬 GPU 합성에는 `Local` 프로필의 CUDA·SoX 준비가 필요합니다. ARM64용 빌드는 `-Architecture arm64`를 지정하고 whisper.cpp용 STT는 `-Role STT -WithWhisperCpp`를 추가합니다. 아키텍처별 산출물을 보관하려면 서로 다른 `-OutputDirectory`를 지정합니다.
+
+설치기가 출력한 `desktop/RedVoiceSTT.exe` 또는 `desktop/RedVoiceTTS.exe`를 엽니다. EXE와 같은 폴더의 파일이 모두 필요합니다.
+
+1. **음성 인식**에서 모델, 연산 장치, 정밀도를 선택합니다. **음성 합성**에서는 CLOVA와 화자·자격 증명 파일 또는 로컬 Qwen3-TTS와 캐시를 선택합니다.
+2. **연결 및 인증**에서 수신 주소와 포트, 봇과 공유하는 해당 역할의 토큰 파일을 지정합니다. 주소나 토큰을 바꾸면 봇 측 설정도 맞춥니다.
+3. **서비스 설정**에서 처리 한도를 설정한 뒤 **저장 후 재시작**을 누릅니다. **저장**만 누르면 다음 워커 시작 때 적용됩니다. **Windows 로그인 시 트레이 실행**은 선택 즉시 현재 사용자에게 적용됩니다.
+4. 창을 닫으면 알림 영역에서 계속 실행됩니다. 아이콘을 클릭하면 설정을 열고, 우클릭하면 시작·중지·재시작·종료 메뉴를 엽니다. 아이콘이 보이지 않으면 작업 표시줄의 숨겨진 아이콘을 확인합니다.
+
+### 부팅 작업에서 실행
+
+로그인 전부터 서비스가 필요한 경우 해당 역할의 설치 루트에 빈 `scheduled.mode` 파일을 만들고, 저장된 설정으로 `--check`가 성공하는지 확인합니다. Windows 작업 스케줄러에서 트레이를 사용할 계정의 일반 권한으로 부팅 시 `desktop/RedVoiceSTT.exe --background`를 실행하는 `RedVoice-STT` 작업을 등록합니다. TTS는 각각 `RedVoiceTTS.exe`, `RedVoice-TTS`를 사용합니다. 로그인 여부에 관계없이 실행하도록 하고 실행 시간 제한을 해제합니다. 같은 역할의 기존 직접 실행 워커는 전환 전에 종료합니다.
+
+부팅 작업 모드에서는 IPv4 loopback과 역할별 기본 포트를 고정합니다. 원격 봇에는 별도로 암호화된 터널 또는 HTTPS 프록시를 구성합니다. 로그인하면 동일한 사용자의 트레이가 백그라운드 작업에 연결됩니다. 트레이를 종료하거나 로그아웃해도 서비스는 계속 실행됩니다. 서비스 중지는 **중지** 메뉴로 요청합니다.
+
+### CLI와 로컬 MCP
+
+설정은 설치 루트의 `voice-settings.json`에 저장합니다. 저장된 값, 실행 환경, 설치 프로필 기본값 순으로 적용합니다. 상대 경로는 설치 루트 기준입니다. 자격 증명은 접근 권한을 제한한 별도 파일에 둡니다. GUI·CLI·MCP는 같은 설정 검증과 파일 잠금, SHA-256 버전 검사를 사용합니다.
+
+위임받은 자동화는 역할별 EXE에서 `--revision`으로 버전을 읽고 `--apply <JSON 파일> --expect <버전>`으로 요청받은 항목만 저장합니다. JSON 예시는 `{"STT_CPU_THREADS":"2"}`입니다. `--check`로 유효성을 검사하고, 적용 시점에 `--restart` 후 `--status`를 확인합니다. 충돌하면 최신 설정을 다시 읽고 수정 항목을 대조합니다. `--settings`는 설정 창을 열고 `--tray`는 알림 영역에서 시작합니다. `--login-on`과 `--login-off`는 현재 설치본의 트레이 자동 시작을 제어합니다.
+
+로컬 MCP 클라이언트의 stdio 명령에 설치한 EXE의 전체 경로를 지정합니다. 각 설치본은 해당 역할만 관리합니다. 기본 인수 `--mcp`로 `voice_status`, `voice_settings`, `voice_validate`를 사용할 수 있습니다. 운영자가 편집·제어를 허용한 경우 `--mcp --write`로 실행합니다. TTS가 다른 PC에 있으면 거기서 별도로 등록합니다.
+
+```powershell
+# 해당 역할의 설치 폴더에서 실행하는 읽기 전용 등록 예시
+codex mcp add redvoice-stt -- (Resolve-Path .\desktop\RedVoiceSTT.exe).Path --mcp
+```
+
+쓰기 모드에서는 `voice_settings`가 반환한 `revision`을 `voice_apply`의 `expected_revision`에 넣고 변경할 문자열 항목만 `patch`로 전달합니다. `voice_validate`로 확인한 뒤 `voice_control`에 `{"action":"restart"}`를 보내고 `voice_status`에서 `ready`와 적용 버전을 확인합니다. `voice_login`은 로그인 자동 시작을 바꿉니다. MCP는 워커의 HTTP 음성 처리와 독립적으로 실행됩니다.
+
+두 EXE와 로컬 HTTP 대역으로 반복 검증하려면 WinUI 빌드 후 저장소 루트에서 `python tools/voice_services/windows/tests/smoke_winui.py`를 실행합니다.
+
+## 기존 .NET Framework 트레이 빌드와 배포 파일
 
 Windows 10 또는 Windows Server 2016 이상의 대화형 데스크톱과 .NET Framework 4.8 이상이 필요합니다. 트레이 빌드는 Windows에 있는 C# 컴파일러를 사용합니다. Python 패키지, 모델, GPU, 클라우드 계정 없이 빌드할 수 있습니다. [Windows용 .NET Framework 설치 안내](https://learn.microsoft.com/en-us/dotnet/framework/install/on-windows-and-server)
 
@@ -81,7 +123,7 @@ Start-Process (Join-Path $destination 'RedVoiceSTT.exe')
 
 트레이는 가상환경의 아키텍처에 맞춰 설치한 어댑터 경로를 워커에 전달합니다. 서비스 토큰, 모델, 런타임 경로를 설정한 세션에서 EXE를 시작하세요. 두 봇이 발화를 동시에 보낼 수 있으면 시작 전에 `$env:STT_MAX_CONCURRENCY = '2'`를 지정합니다. 두 요청을 받아 한 모델에서 차례로 전사합니다. 다른 작업 디렉터리에서 시작·재시작해도 같은 파일을 열도록 예제는 절대 경로를 전달합니다. 트레이 메뉴 또는 `RedVoiceSTT.exe --status`로 준비 상태를 확인하고 인증된 한국어 WAV를 보냅니다. 자동화에서도 동일한 설치 명령과 환경을 구성하고 EXE의 `--start`, `--status`, `--restart`, `--stop`을 사용합니다. 독립 서비스로 실행할 때의 어댑터 지정 방법과 HTTP 점검 예제는 [STT 운영 문서](README-stt.md)에 있습니다.
 
-## 실행과 인증
+## 기존 트레이의 실행과 인증
 
 STT와 TTS는 각자 다른 Bearer 토큰을 사용합니다. 워커 계정만 읽을 수 있는 폴더에 ASCII 텍스트 파일로 준비하고 봇의 해당 역할에도 같은 값을 구성합니다. 각 파일에는 공백 없는 출력 가능 ASCII 값 하나를 넣습니다. 두 트레이 모두 `VOICE_SERVICE_TOKEN_FILE`을 요구합니다. 토큰은 1바이트 이상이며 상한은 STT 8183바이트, TTS 4096바이트입니다. 실행 전에 원문 환경 변수를 해제합니다. CLOVA용 파일은 TTS 워커만 읽습니다. 기본 주소는 loopback이며 기본 포트는 STT `8765`, TTS `8766`입니다.
 
@@ -111,7 +153,7 @@ Start-Process "$env:LOCALAPPDATA\RedVoice\TTS\RedVoiceTTS.exe"
 
 다른 호스트에서 접근할 때는 실행 **전**에 `VOICE_HOST`를 Windows PC의 사설 VPN 인터페이스 IP로 지정하고, 접근을 허용할 봇 호스트로 방화벽 범위를 제한합니다. TLS 역방향 프록시를 사용하는 경우에는 워커를 loopback에 바인딩하고 봇에서 HTTPS 프록시 주소로 연결합니다. `VOICE_PORT`를 바꾸면 봇에서 사용하는 URL의 포트도 함께 바꿉니다. 트레이는 로그인한 Windows 사용자의 알림 영역에서 실행됩니다. 시작프로그램, 방화벽, 서비스 등록은 설치 과정에 포함되지 않습니다.
 
-## 운영
+## 기존 트레이 운영
 
 트레이 메뉴에서 상태를 보고 워커를 시작·중지·재시작하거나 트레이를 종료할 수 있습니다. 실행 중인 워커의 인증된 `GET /health`가 HTTP 200을 반환하면 준비 상태로 표시됩니다. 트레이 메뉴에서 재시작한 워커는 트레이를 처음 실행할 때의 환경을 상속합니다. 비밀 파일은 워커 시작 때마다 다시 읽습니다. 파일 내용만 교체한 경우에는 워커 재시작으로 반영됩니다. 파일 경로나 환경 변수 자체를 바꾼 경우 트레이를 종료하고 새 환경에서 EXE를 다시 실행합니다.
 
@@ -126,7 +168,7 @@ $tray = "$env:LOCALAPPDATA\RedVoice\STT\RedVoiceSTT.exe"
 
 준비 상태가 되지 않으면 토큰, 설치 경로의 `.venv\Scripts\python.exe` 및 역할별 워커 파일, 포트 충돌, 선택한 모델·백엔드 설정 순서로 확인합니다. 트레이는 워커의 표준 출력과 표준 오류를 저장하지 않습니다. 상태와 오류 분류를 보고 문제를 구분할 수 있습니다.
 
-## 모델 없는 실행 확인
+## 기존 트레이의 모델 없는 실행 확인
 
 같은 역할의 트레이가 이미 실행 중이면 중복 실행 검사에서 종료 코드 2가 반환됩니다. 두 트레이를 사용하지 않는 Windows 사용자 세션에서, 저장소 루트의 빌드 명령을 실행한 뒤 아래 검사를 진행합니다. 테스트는 임시 설치 디렉터리와 loopback 포트에서 HTTP 대역을 구동합니다.
 
