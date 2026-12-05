@@ -27,22 +27,47 @@ namespace RedVoiceTray
             this.healthRequest = healthRequest;
         }
 
+#if WINUI
+        internal static Worker Start(Snapshot snapshot)
+        {
+            string dir = Tray.DirectoryPath;
+            var environment = Settings.EnvironmentFor(snapshot);
+            string token = Settings.ServiceToken(snapshot);
+            int port = int.Parse(environment["VOICE_PORT"], System.Globalization.CultureInfo.InvariantCulture);
+            IPAddress bind = Settings.BindAddress(environment["VOICE_HOST"]);
+            return Launch(dir, environment, token, port, bind);
+        }
+#else
         internal static Worker Start()
         {
             string dir = AppDomain.CurrentDomain.BaseDirectory;
-            string python = Path.Combine(dir, @".venv\Scripts\python.exe");
-            string script = Path.Combine(dir, Tray.Script);
-            if (!File.Exists(python) || !File.Exists(script))
-                throw new SetupError("Missing worker or .venv; run the role installer");
             var environment = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
                 environment.Add((string)entry.Key, (string)entry.Value);
-            string token = ServiceToken(dir);
+            if (Environment.GetEnvironmentVariable("VOICE_SERVICE_TOKEN") != null)
+                throw new SetupError("Clear VOICE_SERVICE_TOKEN and use VOICE_SERVICE_TOKEN_FILE");
+#if STT
+            const int limit = 8183;
+#else
+            const int limit = 4096;
+#endif
+            string token = ServiceToken(dir, Environment.GetEnvironmentVariable("VOICE_SERVICE_TOKEN_FILE"), limit);
             string configured = Environment.GetEnvironmentVariable("VOICE_PORT");
             int port = Tray.DefaultPort;
             if (configured != null && (!int.TryParse(configured, out port) || port < 1 || port > 65535))
                 throw new SetupError("Invalid VOICE_PORT");
             IPAddress bind = BindAddress(Environment.GetEnvironmentVariable("VOICE_HOST"));
+            ApplyProfile(dir, environment);
+            return Launch(dir, environment, token, port, bind);
+        }
+#endif
+
+        private static Worker Launch(string dir, IDictionary<string, string> environment, string token, int port, IPAddress bind)
+        {
+            string python = Path.Combine(dir, @".venv\Scripts\python.exe");
+            string script = Path.Combine(dir, Tray.Script);
+            if (!File.Exists(python) || !File.Exists(script))
+                throw new SetupError("Missing worker or .venv; run the role installer");
             IPAddress probe = bind.Equals(IPAddress.Any) ? IPAddress.Loopback :
                 bind.Equals(IPAddress.IPv6Any) ? IPAddress.IPv6Loopback : bind;
             var endpoint = new IPEndPoint(probe, port);
@@ -57,7 +82,6 @@ namespace RedVoiceTray
             string request = "GET /health HTTP/1.1\r\nHost: " + endpoint +
                 "\r\nAuthorization: Bearer " + token + "\r\nConnection: close\r\n\r\n";
             byte[] requestBytes = Encoding.ASCII.GetBytes(request);
-            ApplyProfile(dir, environment);
             var block = new StringBuilder();
             foreach (var pair in environment)
                 block.Append(pair.Key).Append('=').Append(pair.Value).Append('\0');
@@ -83,16 +107,8 @@ namespace RedVoiceTray
             }
         }
 
-        private static string ServiceToken(string directory)
+        internal static string ServiceToken(string directory, string path, int limit)
         {
-#if STT
-            const int limit = 8183;
-#else
-            const int limit = 4096;
-#endif
-            string path = Environment.GetEnvironmentVariable("VOICE_SERVICE_TOKEN_FILE");
-            if (Environment.GetEnvironmentVariable("VOICE_SERVICE_TOKEN") != null)
-                throw new SetupError("Clear VOICE_SERVICE_TOKEN and use VOICE_SERVICE_TOKEN_FILE");
             if (string.IsNullOrEmpty(path)) throw new SetupError("Set VOICE_SERVICE_TOKEN_FILE and relaunch");
             try
             {
@@ -116,7 +132,7 @@ namespace RedVoiceTray
             catch (Exception) { throw new SetupError("Check VOICE_SERVICE_TOKEN_FILE"); }
         }
 
-        private static IPAddress BindAddress(string host)
+        internal static IPAddress BindAddress(string host)
         {
             if (string.IsNullOrEmpty(host) || string.Equals(host, "localhost", StringComparison.OrdinalIgnoreCase))
                 return IPAddress.Loopback;

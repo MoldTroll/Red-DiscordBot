@@ -12,14 +12,30 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$roles = @('STT', 'TTS' | Where-Object {
-    Test-Path -LiteralPath (Join-Path $PSScriptRoot "RedVoice$_.exe") -PathType Leaf
-})
-if ($roles.Count -ne 1) {
+$launchers = @(
+    foreach ($name in 'STT', 'TTS') {
+        foreach ($relative in "RedVoice$name.exe", "desktop/RedVoice$name.exe") {
+            if (Test-Path -LiteralPath (Join-Path $PSScriptRoot $relative) -PathType Leaf) {
+                [pscustomobject]@{ Role = $name; Relative = $relative }
+            }
+        }
+    }
+)
+if ($launchers.Count -ne 1) {
     throw 'Run the installer from a ZIP extracted into its own role-specific directory.'
 }
 
-$role = $roles[0]
+$role = $launchers[0].Role
+$winUI = $launchers[0].Relative.StartsWith('desktop/')
+if ($winUI) {
+    $desktop = Join-Path $PSScriptRoot 'desktop'
+    foreach ($asset in "RedVoice$role.dll", "RedVoice$role.runtimeconfig.json", "RedVoice$role.deps.json",
+        "$role.ico", 'coreclr.dll', 'Microsoft.UI.Xaml.dll', 'App.xbf', "RedVoice$role.pri") {
+        if (-not (Test-Path -LiteralPath (Join-Path $desktop $asset) -PathType Leaf)) {
+            throw "Missing $asset. Extract the complete WinUI ZIP before installing."
+        }
+    }
+}
 $slug = $role.ToLowerInvariant()
 $profiles = if ($role -eq 'STT') { 'CPU', 'CUDA', 'WhisperCppCPU', 'SparkCUDA' } else { 'CLOVA', 'Local' }
 if (-not $WorkerProfile) { $WorkerProfile = $profiles[0] }
@@ -84,8 +100,9 @@ $lock = [IO.FileStream]::new($lockPath, [IO.FileMode]::CreateNew, [IO.FileAccess
     [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
 try {
     $exeName = "RedVoice$role.exe"
-    $destExe = Join-Path $dest $exeName
-    if (Test-Path -LiteralPath $destExe) {
+    $destExe = Join-Path $dest $launchers[0].Relative
+    $destDesktop = Join-Path $dest 'desktop'
+    if ((Test-Path -LiteralPath (Join-Path $dest $exeName)) -or (Test-Path -LiteralPath $destDesktop)) {
         throw 'This role is already installed. Choose a new directory to install another version.'
     }
 
@@ -168,9 +185,23 @@ try {
         }
     }
     Set-Content -LiteralPath (Join-Path $dest 'voice-profile.txt') -Value $WorkerProfile -Encoding ascii
-    $pendingExe = "$destExe.installing"
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $exeName) -Destination $pendingExe -Force
-    [IO.File]::Move($pendingExe, $destExe)
+    if ($winUI) {
+        # 설치가 끝날 때까지 EXE와 런타임이 부분적으로 노출되지 않게 한다.
+        $stage = Join-Path $dest ([IO.Path]::GetRandomFileName())
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        try {
+            Copy-Item -LiteralPath $desktop -Destination $stage -Recurse
+            [IO.Directory]::Move((Join-Path $stage 'desktop'), $destDesktop)
+        } finally {
+            if ((Get-Item -LiteralPath $stage).Parent.FullName -eq (Get-Item -LiteralPath $dest).FullName) {
+                Remove-Item -LiteralPath $stage -Recurse -Force
+            }
+        }
+    } else {
+        $pendingExe = "$destExe.installing"
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $exeName) -Destination $pendingExe -Force
+        [IO.File]::Move($pendingExe, $destExe)
+    }
     Write-Output $destExe
 } finally {
     $lock.Dispose()

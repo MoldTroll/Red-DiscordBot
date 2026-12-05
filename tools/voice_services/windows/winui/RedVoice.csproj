@@ -1,0 +1,33 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <OutputType>WinExe</OutputType>
+    <Role Condition="'$(Role)' == ''">STT</Role>
+    <AssemblyName>RedVoice$(Role)</AssemblyName>
+    <RootNamespace>RedVoiceTray</RootNamespace>
+    <ApplicationIcon>$(Role).ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <Platforms>x64;ARM64</Platforms>
+    <DefineConstants>$(DefineConstants);WINUI;$(Role);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <DebugType>none</DebugType>
+    <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ModelContextProtocol.Core" Version="2.4.1" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.7.0" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
+    <Compile Include="../tray/NativeJob.cs" />
+    <Compile Include="../tray/Worker.cs" />
+    <None Update="$(Role).ico" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <!-- 패키지 없는 배포에서도 앱 리소스 사전과 WinUI 기본 스타일을 읽을 수 있어야 한다. -->
+  <Target Name="PublishAppResources" AfterTargets="Publish">
+    <Copy SourceFiles="$(TargetDir)$(AssemblyName).pri;$(TargetDir)App.xbf" DestinationFolder="$(PublishDir)" />
+  </Target>
+</Project>
