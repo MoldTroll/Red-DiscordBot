@@ -28,6 +28,7 @@ ENV = {
     "CLOVA_CLIENT_SECRET": "test-secret",
 }
 AUTH = {"Authorization": "Bearer test-token"}
+STREAM_AUTH = {**AUTH, "Accept": "application/vnd.redvoice.pcm-v1"}
 UTTERANCE = {"text": "안녕하세요", "tone": "neutral"}
 
 
@@ -327,6 +328,163 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(int(result.headers["Retry-After"]), 0)
         self.assertEqual(len(self.calls), 1)
 
+    async def test_stream_requires_explicit_accept_and_a_local_stream_backend(self):
+        backend = Mock()
+        backend.synthesize.return_value = audio()
+        local = await self.start_worker(replace(self.config, backend="qwen"), backend)
+        for accept in ("*/*", "audio/wav", STREAM_AUTH["Accept"] + ";q=0"):
+            async with local.post(
+                "/synthesize", json=UTTERANCE, headers={**AUTH, "Accept": accept}
+            ) as result:
+                self.assertEqual(result.content_type, "audio/wav")
+                self.assertEqual(await result.read(), audio())
+        backend.stream.assert_not_called()
+        backend.stream = None
+        for client in (local, self.client):
+            async with client.post("/synthesize", json=UTTERANCE, headers=STREAM_AUTH) as result:
+                self.assertEqual(result.content_type, "audio/wav")
+                self.assertEqual(await result.read(), audio())
+
+    async def test_stream_delivers_early_splits_large_blocks_and_shares_auth_and_quota(self):
+        release = threading.Event()
+        first = b"\x01\x80"
+        second = b"\x00\x12" * 32769
+
+        def stream(text, tone):
+            yield first
+            if not release.wait(5):
+                raise TimeoutError
+            yield second
+
+        backend = Mock()
+        backend.stream.side_effect = stream
+        client = await self.start_worker(
+            replace(self.config, backend="qwen", rate_limit=1), backend
+        )
+        async with client.post(
+            "/synthesize", json=UTTERANCE, headers={"Accept": STREAM_AUTH["Accept"]}
+        ) as result:
+            self.assertEqual(result.status, 401)
+        backend.stream.assert_not_called()
+        try:
+            async with client.post("/synthesize", json=UTTERANCE, headers=STREAM_AUTH) as result:
+                self.assertEqual(result.status, 200)
+                self.assertEqual(result.content_type, STREAM_AUTH["Accept"])
+                self.assertEqual(await result.content.readexactly(6), struct.pack(">I", 2) + first)
+                async with client.post("/synthesize", json=UTTERANCE, headers=AUTH) as busy:
+                    self.assertEqual(busy.status, 429)
+                    self.assertEqual(busy.headers["Retry-After"], "1")
+                release.set()
+                self.assertEqual(
+                    await result.content.read(),
+                    struct.pack(">I", 65536)
+                    + second[:-2]
+                    + struct.pack(">I", 2)
+                    + second[-2:]
+                    + bytes(4),
+                )
+        finally:
+            release.set()
+        async with client.post("/synthesize", json=UTTERANCE, headers=AUTH) as limited:
+            self.assertEqual(limited.status, 429)
+        backend.stream.assert_called_once_with(UTTERANCE["text"], UTTERANCE["tone"])
+        backend.synthesize.assert_not_called()
+
+    async def test_stream_rejects_invalid_audio_and_omits_completion_on_late_failure(self):
+        backend = Mock()
+        client = await self.start_worker(replace(self.config, backend="qwen"), backend)
+        for blocks in ([], [b""], [b"x"], ["xy"], [bytes(48000 * 120 + 2)]):
+            backend.stream.return_value = iter(blocks)
+            async with client.post("/synthesize", json=UTTERANCE, headers=STREAM_AUTH) as result:
+                self.assertEqual(result.status, 502)
+                self.assertEqual(await result.json(), {"error": "Synthesis failed"})
+
+        def fails(text, tone):
+            yield b"\x02\x03"
+            raise RuntimeError(text + " private marker")
+
+        backend.stream.side_effect = fails
+        async with client.post("/synthesize", json=UTTERANCE, headers=STREAM_AUTH) as result:
+            self.assertEqual(await result.read(), struct.pack(">I", 2) + b"\x02\x03")
+        # 두 블록과 마지막 길이 표식을 포함하면 16바이트다.
+        backend.stream.side_effect = lambda *_: iter([b"\x02\x03"] * 2)
+        with patch.object(tts, "MAX_AUDIO_BYTES", 15):
+            async with client.post("/synthesize", json=UTTERANCE, headers=STREAM_AUTH) as result:
+                self.assertEqual(await result.read(), struct.pack(">I", 2) + b"\x02\x03")
+
+    async def test_stream_timeout_keeps_slot_until_generator_closes(self):
+        for started in (False, True):
+            with self.subTest(started=started):
+                release, closed = threading.Event(), threading.Event()
+
+                def slow(text, tone):
+                    try:
+                        if started:
+                            yield b"ab"
+                        release.wait(5)
+                        yield b"cd"
+                    finally:
+                        closed.set()
+
+                backend = Mock()
+                backend.stream.side_effect = slow
+                client = await self.start_worker(
+                    replace(self.config, backend="qwen", timeout=1), backend
+                )
+                try:
+                    async with client.post(
+                        "/synthesize", json=UTTERANCE, headers=STREAM_AUTH
+                    ) as result:
+                        if started:
+                            self.assertEqual(await result.read(), struct.pack(">I", 2) + b"ab")
+                        else:
+                            self.assertEqual(result.status, 504)
+                    async with client.post("/synthesize", json=UTTERANCE, headers=AUTH) as busy:
+                        self.assertEqual(busy.status, 429)
+                    self.assertFalse(closed.is_set())
+                finally:
+                    release.set()
+                self.assertTrue(await asyncio.to_thread(closed.wait, 2))
+
+    async def test_stream_disconnect_unblocks_bounded_producer_and_releases_gpu(self):
+        filled, closed = threading.Event(), threading.Event()
+        produced = []
+
+        def stream(text, tone):
+            try:
+                for i in range(100):
+                    produced.append(i)
+                    if i == 3:
+                        filled.set()
+                    yield b"ab"
+            finally:
+                closed.set()
+
+        write = web.StreamResponse.write
+
+        async def stalled(response, data):
+            await write(response, data)
+            await asyncio.Future()
+
+        backend = Mock()
+        backend.stream.side_effect = stream
+        backend.synthesize.return_value = audio()
+        client = await self.start_worker(replace(self.config, backend="qwen"), backend)
+        with patch.object(web.StreamResponse, "write", stalled):
+            async with client.post("/synthesize", json=UTTERANCE, headers=STREAM_AUTH) as result:
+                self.assertEqual(await result.content.readexactly(6), struct.pack(">I", 2) + b"ab")
+                self.assertTrue(await asyncio.to_thread(filled.wait, 2))
+                result.close()
+            self.assertTrue(await asyncio.to_thread(closed.wait, 2))
+        self.assertEqual(produced, [0, 1, 2, 3])
+        async with asyncio.timeout(3):
+            while True:
+                async with client.post("/synthesize", json=UTTERANCE, headers=AUTH) as result:
+                    if result.status != 429:
+                        self.assertEqual(await result.read(), audio())
+                        break
+                await asyncio.sleep(0.01)
+
     async def test_qwen_timeout_keeps_the_single_slot_until_inference_finishes(self):
         release = threading.Event()
         started = threading.Event()
@@ -403,9 +561,146 @@ class LocalModelLoadingTests(unittest.TestCase):
                 tts.QwenBackend().load()
             qwen.Qwen3TTSModel.from_pretrained.assert_not_called()
 
+    def test_fast_mode_uses_the_same_snapshot_and_closes_the_one_block_probe(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in (*tts.QWEN_FILES, "qwen-fast.enabled"):
+            file = folder / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.touch()
+
+        hub, qwen, torch, fast, predictor, talker = (Mock() for _ in range(6))
+        packages = {
+            "huggingface_hub": hub,
+            "qwen_tts": qwen,
+            "torch": torch,
+            "faster_qwen3_tts": fast,
+            "faster_qwen3_tts.predictor_graph": predictor,
+            "faster_qwen3_tts.talker_graph": talker,
+        }
+        hub.constants.HF_HUB_OFFLINE = True
+        hub.snapshot_download.return_value = str(folder)
+        base = qwen.Qwen3TTSModel.from_pretrained.return_value
+        graph_model = fast.FasterQwen3TTS.return_value
+        closed = []
+
+        def probe(**kwargs):
+            graph_model.warmup.assert_called_once_with()
+            try:
+                yield [0.25], 24000, {}
+                self.fail("The startup probe requested a second block")
+            finally:
+                closed.append(True)
+
+        graph_model.generate_custom_voice_streaming.side_effect = probe
+        backend = tts.QwenBackend()
+        self.assertIsNone(backend.stream)
+        with (
+            patch.object(tts, "__file__", str(folder / "service_tts.py")),
+            patch.dict(sys.modules, packages),
+            patch("importlib.metadata.version", return_value="0.3.2") as version,
+            patch.object(backend, "_pcm", return_value=bytes(2)),
+        ):
+            backend.load()
+        version.assert_called_once_with("faster-qwen3-tts")
+        hub.snapshot_download.assert_called_once_with(
+            repo_id=tts.QWEN_REPOSITORY,
+            revision=tts.QWEN_REVISION,
+            allow_patterns=list(tts.QWEN_FILES),
+            local_files_only=True,
+        )
+        qwen.Qwen3TTSModel.from_pretrained.assert_called_once_with(
+            str(folder),
+            use_safetensors=True,
+            local_files_only=True,
+            trust_remote_code=False,
+            device_map="cuda:0",
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
+        )
+        decoder = base.model.talker.code_predictor
+        config = base.model.config.talker_config
+        predictor.PredictorGraph.assert_called_once_with(
+            decoder, decoder.model.config, config.hidden_size, device="cuda:0"
+        )
+        talker.TalkerGraph.assert_called_once_with(
+            base.model.talker.model, config, device="cuda:0", max_seq_len=2048
+        )
+        fast.FasterQwen3TTS.assert_called_once_with(
+            base,
+            predictor.PredictorGraph.return_value,
+            talker.TalkerGraph.return_value,
+            device="cuda:0",
+        )
+        self.assertEqual(closed, [True])
+        self.assertEqual(backend.stream, backend._stream)
+
+    def test_fast_mode_rejects_unverified_package_before_import(self):
+        backend = tts.QwenBackend()
+        with (
+            patch("importlib.metadata.version", return_value="0.0.0"),
+            patch.dict(sys.modules, {"faster_qwen3_tts": None}),
+            self.assertRaisesRegex(RuntimeError, "faster-qwen3-tts 0.3.2"),
+        ):
+            backend._enable_fast()
+        self.assertIsNone(backend.stream)
+
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires the optional local environment")
 class LocalWaveTests(unittest.TestCase):
+    def test_qwen_stream_converts_and_closes_model_generator_on_cancel(self):
+        backend = tts.QwenBackend()
+        backend.model = Mock()
+        closed = []
+
+        def generate(**kwargs):
+            try:
+                yield [-1.2, 0.5, 1.2], 24000, {}
+                self.fail("Generation continued after cancellation")
+            finally:
+                closed.append(True)
+
+        backend.model.generate_custom_voice_streaming.side_effect = generate
+        blocks = backend._stream("합성", "sad")
+        self.assertEqual(next(blocks), struct.pack("<3h", -32768, 16384, 32767))
+        blocks.close()
+        self.assertEqual(closed, [True])
+        backend.model.generate_custom_voice_streaming.assert_called_once_with(
+            text="합성",
+            language="Korean",
+            speaker="Sohee",
+            instruct=tts.QWEN_INSTRUCTIONS["sad"],
+            max_new_tokens=1024,
+            chunk_size=4,
+        )
+
+    def test_qwen_stream_rejects_changed_rate_nonfinite_and_malformed_samples(self):
+        backend = tts.QwenBackend()
+        backend.model = Mock()
+        cases = (
+            ([0.2], 22050),
+            ([float("nan")], 24000),
+            ([float("inf")], 24000),
+            ([], 24000),
+            ([[0.2]], 24000),
+        )
+        for samples, rate in cases:
+            with self.subTest(rate=rate, samples=samples):
+                closed = []
+
+                def generate(**kwargs):
+                    try:
+                        yield [0.25], 24000, {}
+                        yield samples, rate, {}
+                    finally:
+                        closed.append(True)
+
+                backend.model.generate_custom_voice_streaming.side_effect = generate
+                blocks = backend._stream("합성", "neutral")
+                self.assertEqual(next(blocks), struct.pack("<h", 8192))
+                with self.assertRaises(ValueError):
+                    next(blocks)
+                self.assertEqual(closed, [True])
+
     def test_sohee_instructions_and_pcm16_range(self):
         import numpy as np
 

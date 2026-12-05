@@ -68,6 +68,93 @@ async def test_authenticated_workers_exchange_pcm16_in_memory(monkeypatch):
     ]
 
 
+async def test_stream_request_accepts_legacy_wav_without_retry():
+    wav = services._wav(bytes(640))
+    requests = []
+
+    async def handler(request):
+        requests.append((request.headers["Accept"], request.headers["Authorization"]))
+        return web.Response(body=wav, content_type="audio/wav")
+
+    async with local_service(handler) as (url, session):
+        tts = WorkerClient(session, str(url), "mock")
+        async with tts.synthesize_stream(Reply("반갑습니다.", "happy")) as result:
+            assert result == wav
+    assert requests == [(services.PCM_TYPE, "Bearer mock")]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        bytes(4),
+        b"\0\0\0",
+        b"\0\0\0\x01a",
+        (65538).to_bytes(4, "big"),
+        b"\0\0\0\x02a",
+        b"\0\0\0\x02ab",
+        b"\0\0\0\x02ab" + bytes(4) + b"x",
+    ],
+)
+async def test_stream_rejects_invalid_framing(body):
+    async def handler(request):
+        return web.Response(body=body, content_type=services.PCM_TYPE)
+
+    async with local_service(handler) as (url, session):
+        tts = WorkerClient(session, str(url), "mock")
+        with pytest.raises(ServiceError):
+            async with tts.synthesize_stream(Reply("안녕", "sad")) as blocks:
+                async for _ in blocks:
+                    pass
+
+
+@pytest.mark.parametrize("limit", ["MAX_WAV_BYTES", "MAX_WAV_SECONDS"])
+async def test_stream_enforces_cumulative_wire_and_playback_limits(monkeypatch, limit):
+    monkeypatch.setattr(services, limit, 48_002 if limit == "MAX_WAV_BYTES" else 1)
+    block = (24_002).to_bytes(4, "big") + bytes(24_002)
+
+    async def handler(request):
+        return web.Response(body=block * 2 + bytes(4), content_type=services.PCM_TYPE)
+
+    async with local_service(handler) as (url, session):
+        tts = WorkerClient(session, str(url), "mock")
+        with pytest.raises(ServiceError, match="oversized"):
+            async with tts.synthesize_stream(Reply("안녕", "sad")) as blocks:
+                assert len(await anext(blocks)) == 24_002
+                await anext(blocks)
+
+
+async def test_stalled_pcm_stream_times_out_without_repeating_request(monkeypatch):
+    done = asyncio.Event()
+
+    async def handler(request):
+        response = web.StreamResponse(headers={"Content-Type": services.PCM_TYPE})
+        await response.prepare(request)
+        await response.write(b"\0\0\0\x02ab")
+        await done.wait()
+        return response
+
+    async with local_service(handler) as (url, session):
+        original = session.request
+
+        def short_read_timeout(*args, **kwargs):
+            assert kwargs["timeout"].total == 75
+            kwargs["timeout"] = aiohttp.ClientTimeout(total=5, sock_read=0.25)
+            return original(*args, **kwargs)
+
+        request = Mock(side_effect=short_read_timeout)
+        monkeypatch.setattr(session, "request", request)
+        tts = WorkerClient(session, str(url), "mock")
+        try:
+            with pytest.raises(ServiceError, match="timed out"):
+                async with tts.synthesize_stream(Reply("안녕", "neutral")) as blocks:
+                    assert await anext(blocks) == b"ab"
+                    await anext(blocks)
+            request.assert_called_once()
+        finally:
+            done.set()
+
+
 def model_response(reply, *, status="completed", part_type="output_text"):
     return {
         "status": status,

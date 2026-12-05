@@ -1,6 +1,6 @@
 # 한국어 TTS 워커
 
-두 Red 인스턴스가 하나의 워커에 한국어 텍스트와 감정을 보내고, 각각 WAV를 받아 재생할 수 있다. 기본 주소는 `http://127.0.0.1:8766`이다. 아래 명령은 Linux의 저장소 루트에서 실행한다.
+두 Red 인스턴스가 하나의 워커에 한국어 텍스트와 감정을 보내고 WAV 또는 실시간 PCM을 받아 재생할 수 있다. 기본 주소는 `http://127.0.0.1:8766`이다. 아래 명령은 Linux의 저장소 루트에서 실행한다.
 
 ## CLOVA로 시작하기
 
@@ -64,6 +64,24 @@ python tools/voice_services/service_tts.py
 첫 기동 시 모델·프로세서·음성 토크나이저의 구성과 safetensors 가중치를 동일한 공식 리비전에서 워커 계정의 캐시에 받는다. 워커 계정과 운영자만 캐시에 쓸 수 있게 한다. [고정한 공식 파일 목록](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/tree/0c0e3051f131929182e2c023b9537f8b1c68adfe)
 
 캐시 위치를 고정하려면 최초 다운로드 전에 `HF_HOME`을 설정한다. 가중치가 준비된 뒤 같은 캐시에서 `HF_HUB_OFFLINE=1`로 재기동해 오프라인 준비 상태를 확인할 수 있다. 워커는 시작할 때 GPU 0에 BF16과 eager attention으로 모델을 한 번 로드하고 준비가 끝나면 HTTP를 연다. 한국어 Sohee 화자에게 각 감정에 대응하는 고정 지시문을 전달한다. 모델이 반환한 샘플레이트를 사용해 mono PCM16 WAV로 변환한다. [공식 CustomVoice 모델 카드](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice)
+
+### 선택 설치 — CUDA 그래프와 스트리밍
+
+이 버전의 워커와 Red를 함께 쓰면 첫 음성 조각부터 재생할 수 있다. 같은 1.7B 모델·Sohee·감정 지시를 사용한다. 워커는 SDPA와 CUDA 그래프를 사용하고 시작할 때 짧은 고정 입력으로 디코더를 준비한다. 일반 설치보다 시작 시간이 길고 GPU 메모리를 더 사용한다.
+
+위의 Local 의존성 설치를 마친 뒤 워커 가상환경에서 [faster-qwen3-tts 0.3.2](https://pypi.org/project/faster-qwen3-tts/0.3.2/)를 추가한다. Qwen과 Transformers 버전 호환성을 위해 지정 버전을 유지한다. Windows에서는 설치 폴더에서 다음 명령을 실행한다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: --no-deps faster-qwen3-tts==0.3.2
+.\.venv\Scripts\python.exe -m pip check
+New-Item -ItemType File .\qwen-fast.enabled
+```
+
+Linux에서는 같은 가상환경에서 패키지를 설치하고 `service_tts.py` 옆에 빈 `qwen-fast.enabled` 파일을 만든다. 워커를 재시작하고 인증된 상태 확인과 합성 한 건으로 검증한다. 가속 패키지나 GPU가 호환되지 않아 시작에 실패하면 이 파일을 제거하고 재시작해 기본 WAV 모드로 돌아간다.
+
+가속 설치에서 기존 클라이언트도 완성형 WAV 합성의 가속을 사용할 수 있다. 새 Red는 동일한 `POST /synthesize`에 `Accept: application/vnd.redvoice.pcm-v1`을 보낸다. 워커가 같은 미디어 유형으로 응답하면 24 kHz 모노 PCM16LE를 읽으면서 재생한다. 각 블록은 4바이트 빅엔디언 길이와 해당 바이트 수의 PCM으로 구성된다. 블록 길이는 2~65,536의 짝수이며 길이 0과 HTTP 본문 종료가 정상 완료를 나타낸다. 8 MiB·120초 한도는 유지한다. 연결이 일찍 끊기면 재생을 중지한다. 프록시를 거칠 때는 해당 경로의 응답 버퍼링을 꺼야 한다.
+
+지원하지 않는 워커나 CLOVA가 `audio/wav`로 응답하면 같은 요청의 WAV를 재생한다. 오류가 발생해도 자동으로 재요청하지 않는다. 스트리밍은 첫 블록을 보낸 뒤 실패해도 HTTP 상태를 바꿀 수 없으므로 종료 표시까지 확인한다.
 
 ## Windows에서 직접 실행하기
 

@@ -5,15 +5,20 @@ import io
 import logging
 import struct
 import threading
+import time
 import wave
 from operator import attrgetter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 import discord
 import pytest
 
 from redbot.cogs.voicechat import transport
+from redbot.cogs.voicechat.services import PCM_TYPE, Reply, ServiceError, WorkerClient
 
 
 def wav_sample():
@@ -105,6 +110,100 @@ async def test_join_play_then_close(endpoint):
     voice._connection.remove_socket_listener.assert_called_once_with(handle._from_socket)
     assert endpoint.guild.voice_client is None
     assert handle.pump.done() and handle.receiver.worker.done()
+
+
+@pytest.mark.parametrize("ending", ["clean", "truncated", "cancel"])
+async def test_pcm_plays_before_http_ends_and_aborts_on_failure(endpoint, ending, caplog):
+    caplog.set_level(logging.INFO, logger=transport.log.name)
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    voice = handle.client
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    voice.play.side_effect = lambda *args, **kwargs: started.set()
+    requests = []
+
+    async def synthesize(request):
+        requests.append(request.headers["Accept"])
+        assert request.headers["Authorization"] == "Bearer mock"
+        assert await request.json() == {"text": "반가워요!", "tone": "happy"}
+        response = web.StreamResponse(headers={"Content-Type": PCM_TYPE})
+        await response.prepare(request)
+        pcm = struct.pack("<h", 1234) * 1440
+        for chunk in [pcm[:2], pcm[2:]]:
+            header = len(chunk).to_bytes(4, "big")
+            await response.write(header[:1])
+            await response.write(header[1:] + chunk)
+        # 앞부분을 실제로 읽을 때까지 나머지 응답을 보내지 않는다.
+        await resume.wait()
+        if ending == "clean":
+            await response.write(b"\x00\x00\x00\x02" + pcm[:2] + bytes(4))
+        return response
+
+    app = web.Application()
+    app.router.add_post("/synthesize", synthesize)
+    async with TestServer(app) as server, aiohttp.ClientSession() as http:
+        tts = WorkerClient(http, str(server.make_url("/")), "mock")
+
+        async def play():
+            now = time.monotonic()
+            async with tts.synthesize_stream(Reply("반가워요!", "happy")) as blocks:
+                await handle.play_pcm(blocks, AsyncMock(return_value=True), now)
+
+        task = asyncio.create_task(play())
+        try:
+            async with asyncio.timeout(3):
+                await started.wait()
+                source = voice.play.call_args.args[0]
+                after = voice.play.call_args.kwargs["after"]
+                for _ in range(3):
+                    assert await asyncio.to_thread(source.read) == struct.pack("<h", 1234) * 1920
+                assert await asyncio.to_thread(source.read) == bytes(3840)
+                if ending == "cancel":
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                else:
+                    resume.set()
+                    if ending == "truncated":
+                        with pytest.raises(ServiceError, match="Truncated"):
+                            await task
+                    else:
+                        while source.frames.empty():
+                            await asyncio.sleep(0.001)
+                        assert source.read() == struct.pack("<h", 1234) * 4 + bytes(3832)
+                        assert source.read() == b""
+                if ending != "clean":
+                    voice.stop.assert_called_once()
+                after(None)
+                if ending == "clean":
+                    await task
+                    assert "underruns=1" in caplog.text
+                assert caplog.text.count("Voice PCM playback complete") == (ending == "clean")
+                assert "반가워요" not in caplog.text
+        finally:
+            task.cancel()
+            resume.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await handle.close()
+    assert requests == [PCM_TYPE]
+
+
+async def test_play_pcm_rechecks_permission_after_initial_buffer(endpoint):
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    permitted = AsyncMock(return_value=True)
+
+    async def blocks():
+        yield b"\x01\x00"
+        assert not handle.client.play.called
+        permitted.return_value = False
+        yield bytes(2880)
+
+    try:
+        await handle.play_pcm(blocks(), permitted, time.monotonic())
+        permitted.assert_awaited_once()
+        handle.client.play.assert_not_called()
+    finally:
+        await handle.close()
 
 
 async def test_cancel_playback_and_propagate_player_error(endpoint):

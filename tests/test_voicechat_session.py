@@ -1,12 +1,17 @@
 import asyncio
+import logging
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 import pytest
 
 from redbot.cogs.voicechat import session as voice
-from redbot.cogs.voicechat.services import Reply
+from redbot.cogs.voicechat.services import Reply, WorkerClient
 
 
 TRIGGER = "야, 레드 말 좀 해봐!"
@@ -108,6 +113,38 @@ async def test_turn_limit_timestamps_pseudonyms_and_duplicate_calls(voice_bot):
     assert {t.speaker for t in turns}.isdisjoint({"1", "2"})
     assert turns[-1].speaker != h.manager.sessions[2].history[-1][1].speaker
     assert all(datetime.fromisoformat(t.timestamp).utcoffset() == timedelta(0) for t in turns)
+
+
+async def test_oversized_transcript_after_playback_does_not_block_next_turn(voice_bot, caplog):
+    caplog.set_level(logging.INFO, logger=voice.log.name)
+    valid = "가" * 400
+    oversized = "나" * 483
+    # 앞 400자만 잘랐을 때 호출문으로 바뀌는 응답도 통째로 버려야 한다.
+    answers = iter([TRIGGER, oversized, TRIGGER.ljust(400) + "!", valid, TRIGGER])
+
+    async def transcribe(request):
+        return web.json_response({"text": next(answers)})
+
+    app = web.Application()
+    app.router.add_post("/transcribe", transcribe)
+    h = voice_bot
+    async with TestServer(app) as server, aiohttp.ClientSession() as client:
+        h.services.stt = WorkerClient(client, str(server.make_url("/")), "test-token")
+        handle = await h.start()
+        session = h.manager.sessions[1]
+        for i, expected_plays in enumerate((1, 1, 1, 1, 2)):
+            if i == 1:
+                # 첫 답변의 재호출 제한 시간이 지났다고 가정한다.
+                session.next_call = 0
+            await handle.receive(1, PCM)
+            await asyncio.wait_for(session.queue.join(), 3)
+            assert session.stt_backoff_until == 0
+            assert handle.play_wav.await_count == expected_plays
+        assert [turn.text for _, turn in session.history] == [TRIGGER, valid, TRIGGER]
+        assert h.services.engine.respond.await_count == h.services.tts.synthesize.await_count == 2
+    assert caplog.text.count("Voice STT transcript discarded") == 2
+    assert "Voice utterance processing failed" not in caplog.text
+    assert all(text not in caplog.text for text in (TRIGGER, valid, oversized, "test-token"))
 
 
 async def test_idle_expiry_and_stale_queued_recordings(voice_bot, monkeypatch):
@@ -299,6 +336,50 @@ async def test_default_deny_and_disconnect_retry(voice_bot):
     assert await h.manager.stop(1)
     assert h.manager.active_channel(1) is None
     assert not await h.manager.stop(1)
+
+
+@pytest.mark.parametrize("stop", ["disable", "stop", "timeout"])
+async def test_streaming_session_closes_player_and_response(voice_bot, monkeypatch, stop):
+    monkeypatch.setattr(voice, "PLAY_CHECK_INTERVAL", 0.01)
+    if stop == "timeout":
+        monkeypatch.setattr(voice, "PLAY_TIMEOUT", 0.1)
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    entered, stopped, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def stream(reply):
+        try:
+            yield object()
+        finally:
+            closed.set()
+
+    async def play(blocks, permitted, started):
+        assert await permitted()
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    h.services.tts.synthesize_stream = stream
+    handle.play_pcm = play
+    async with asyncio.timeout(3):
+        await handle.receive(1, PCM)
+        await entered.wait()
+        assert session.playing
+        await handle.receive(1, PCM)
+        assert session.queue.empty()
+        if stop == "disable":
+            h.can_process.return_value = False
+        elif stop == "stop":
+            await h.manager.stop(1)
+        await closed.wait()
+        assert stopped.is_set()
+        assert not session.playing
+        h.services.tts.synthesize.assert_not_awaited()
+        handle.play_wav.assert_not_awaited()
 
 
 async def test_playback_echo_and_cancellation(voice_bot):

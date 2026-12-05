@@ -10,13 +10,15 @@ import queue
 import struct
 import time
 import wave
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from importlib.metadata import PackageNotFoundError, version
 
 import discord
 import lavalink
 from discord.voice_state import ConnectionFlowState, VoiceConnectionState
+
+from .services import MAX_PCM_BLOCK, MAX_WAV_SECONDS, PCM_RATE
 
 log = logging.getLogger("red.voicechat.transport")
 _MODE = "aead_xchacha20_poly1305_rtpsize"
@@ -318,6 +320,63 @@ class _WavSource(discord.AudioSource):
             self.wav.close()
 
 
+class _PCMSource(discord.AudioSource):
+    """루프가 20 ms 분량씩 넣고 Discord 스레드가 대기 없이 꺼낸다."""
+
+    frame_size = PCM_RATE * 2 // 50
+
+    def __init__(self):
+        # 긴 음성도 HTTP 시간 제한 안에 받을 수 있도록 원래 24 kHz 모노로 보관한다.
+        self.frames = queue.Queue(maxsize=MAX_WAV_SECONDS * 50 + 1)
+        self.tail = b""
+        self.total = 0
+        self.rate_state = None
+        self.exhausted = False
+        self.first_read = None
+        self.underruns = 0
+
+    def feed(self, data: bytes):
+        self.total += len(data)
+        if (
+            not 0 < len(data) <= MAX_PCM_BLOCK
+            or len(data) % 2
+            or self.total > MAX_WAV_SECONDS * PCM_RATE * 2
+        ):
+            raise ValueError("Invalid or oversized PCM stream")
+        data = self.tail + data
+        end = len(data) - len(data) % self.frame_size
+        for start in range(0, end, self.frame_size):
+            self.frames.put_nowait(data[start : start + self.frame_size])
+        self.tail = data[end:]
+
+    def finish(self):
+        if not self.total:
+            raise ValueError("Empty PCM stream")
+        if self.tail:
+            self.frames.put_nowait(self.tail)
+            self.tail = b""
+        self.frames.put_nowait(b"")
+
+    def read(self):
+        if self.exhausted:
+            return b""
+        try:
+            data = self.frames.get_nowait()
+        except queue.Empty:
+            # 합성이 늦으면 무음으로 연결을 유지한다. 빈 바이트는 재생 종료 신호다.
+            self.underruns += 1
+            return bytes(_FRAME)
+        if not data:
+            self.exhausted = True
+            return b""
+        mono, self.rate_state = audioop.ratecv(data, 2, 1, PCM_RATE, 48_000, self.rate_state)
+        if self.first_read is None:
+            self.first_read = time.monotonic()
+            # 첫 샘플 앞에는 보간할 이전 값이 없어 한 샘플이 부족하다.
+            mono = mono[:2] + mono
+        return audioop.tostereo(mono, 2, 1.0, 1.0).ljust(_FRAME, b"\0")
+
+
 class _VoiceState(VoiceConnectionState):
     async def _voice_connect(self, **kwargs):
         if self._gateway_closed is not None:
@@ -588,6 +647,56 @@ class VoiceHandle:
 
     async def play_wav(self, wav_bytes: bytes) -> None:
         """PCM16 WAV 재생이 끝날 때까지 기다린다. 호출을 취소하면 재생도 중단한다."""
+        await self._play(lambda: _WavSource(wav_bytes))
+
+    async def play_pcm(
+        self,
+        blocks: AsyncIterator[bytes],
+        can_play: Callable[[], Awaitable[bool]],
+        requested_at: float,
+    ) -> None:
+        """60 ms 또는 짧은 발화 전체가 준비되면 수신과 재생을 병행한다."""
+        source = _PCMSource()
+        async for block in blocks:
+            source.feed(block)
+            if source.total >= 3 * source.frame_size:
+                break
+        if not await can_play():
+            return
+
+        async def fill():
+            async for block in blocks:
+                source.feed(block)
+            source.finish()
+            return time.monotonic()
+
+        async def play():
+            if receiver.done():
+                receiver.result()
+            await self._play(lambda: source)
+            if not source.exhausted:
+                raise RuntimeError("PCM playback ended prematurely")
+
+        # HTTP 오류나 Discord 재생 중단 중 어느 쪽이 먼저 발생해도 다른 작업을 회수한다.
+        receiver = asyncio.create_task(fill())
+        tasks = [receiver, asyncio.create_task(play())]
+        try:
+            received, _ = await asyncio.gather(*tasks)
+            log.info(
+                "Voice PCM playback complete first_ms=%.0f received_ms=%.0f audio_ms=%.0f "
+                "underruns=%d",
+                (source.first_read - requested_at) * 1000,
+                (received - requested_at) * 1000,
+                source.total * 1000 / (2 * PCM_RATE),
+                source.underruns,
+            )
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _play(self, make_source: Callable[[], discord.AudioSource]):
         if self.playback is not None:
             raise RuntimeError("VoiceChat is already playing")
         if self.closing or not self._owned() or not self.client.is_connected():
@@ -597,7 +706,7 @@ class VoiceHandle:
         if not self.client._connection.can_encrypt:
             raise RuntimeError("DAVE session is not ready for playback")
         future = self.loop.create_future()
-        source = _WavSource(wav_bytes)
+        source = make_source()
 
         def finished(error):
             # stop()은 종료를 요청할 뿐이다. 스레드의 마지막 송신 뒤에 재생 슬롯을 비운다.

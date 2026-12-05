@@ -10,6 +10,7 @@ import math
 import os
 import stat
 import struct
+import threading
 import time
 import wave
 from collections import deque
@@ -31,6 +32,9 @@ MAX_BODY_BYTES = 8192
 MAX_AUDIO_BYTES = 8 * 1024 * 1024
 MAX_AUDIO_SECONDS = 120
 MAX_TEXT_LENGTH = 200
+PCM_MEDIA_TYPE = "application/vnd.redvoice.pcm-v1"
+PCM_BLOCK_BYTES = 65536
+PCM_RATE = 24000
 
 
 def positive_int(name, default):
@@ -214,6 +218,9 @@ QWEN_FILES = (
 
 
 class QwenBackend:
+    # 선택 설치한 워커에서만 CUDA 그래프를 사용한다. 일반 설치의 HTTP 응답은 WAV다.
+    stream = None
+
     def load(self):
         import torch
         from huggingface_hub import constants, snapshot_download
@@ -228,6 +235,7 @@ class QwenBackend:
         )
         if not all((Path(snapshot) / name).is_file() for name in QWEN_FILES):
             raise RuntimeError("Qwen 캐시가 불완전합니다. 고정 리비전의 파일을 다시 준비하세요.")
+        fast = Path(__file__).with_name("qwen-fast.enabled").is_file()
         self.model = Qwen3TTSModel.from_pretrained(
             snapshot,
             use_safetensors=True,
@@ -235,20 +243,55 @@ class QwenBackend:
             trust_remote_code=False,
             device_map="cuda:0",
             dtype=torch.bfloat16,
-            attn_implementation="eager",
+            attn_implementation="sdpa" if fast else "eager",
         )
+        if fast:
+            self._enable_fast()
 
-    def synthesize(self, text, tone):
-        import numpy as np
+    def _enable_fast(self):
+        from importlib.metadata import version
 
-        waves, rate = self.model.generate_custom_voice(
+        if version("faster-qwen3-tts") != "0.3.2":
+            raise RuntimeError("가속 모드는 faster-qwen3-tts 0.3.2가 필요합니다.")
+        from faster_qwen3_tts import FasterQwen3TTS
+        from faster_qwen3_tts.predictor_graph import PredictorGraph
+        from faster_qwen3_tts.talker_graph import TalkerGraph
+
+        # 별도로 모델을 불러오지 않고 위에서 고정한 safetensors와 로컬 토크나이저를 사용한다.
+        talker = self.model.model.talker
+        predictor = talker.code_predictor
+        config = self.model.model.config.talker_config
+        self.model = FasterQwen3TTS(
+            self.model,
+            PredictorGraph(predictor, predictor.model.config, config.hidden_size, device="cuda:0"),
+            TalkerGraph(talker.model, config, device="cuda:0", max_seq_len=2048),
+            device="cuda:0",
+        )
+        self.model.warmup()
+        # 첫 통화가 디코더 초기화를 기다리지 않도록 짧은 고정 입력으로 한 블록만 준비한다.
+        probe = self._stream("안녕하세요.", "neutral")
+        try:
+            if not next(probe, None):
+                raise RuntimeError("음성 디코더를 준비하지 못했습니다.")
+        finally:
+            probe.close()
+        self.stream = self._stream
+
+    @staticmethod
+    def _prompt(text, tone):
+        return dict(
             text=text,
             language="Korean",
             speaker="Sohee",
             instruct=QWEN_INSTRUCTIONS[tone],
             max_new_tokens=1024,
         )
-        samples = np.asarray(waves[0])
+
+    @staticmethod
+    def _pcm(waveform, rate):
+        import numpy as np
+
+        samples = np.asarray(waveform)
         if (
             samples.ndim != 1
             or not 0 < samples.size <= (MAX_AUDIO_BYTES - 44) // 2
@@ -258,11 +301,90 @@ class QwenBackend:
         ):
             raise ValueError("Invalid model audio")
         frames = np.clip(np.rint(np.clip(samples, -1, 1) * 32768), -32768, 32767).astype("<i2")
-        return pcm16_wav(frames.tobytes(), rate)
+        return frames.tobytes()
+
+    def synthesize(self, text, tone):
+        waves, rate = self.model.generate_custom_voice(**self._prompt(text, tone))
+        return pcm16_wav(self._pcm(waves[0], rate), rate)
+
+    def _stream(self, text, tone):
+        # 코덱 4프레임마다 약 320ms 분량을 생성한다. 요청 취소 시 생성기도 즉시 닫는다.
+        chunks = self.model.generate_custom_voice_streaming(
+            **self._prompt(text, tone), chunk_size=4
+        )
+        try:
+            for samples, rate, _ in chunks:
+                if rate != PCM_RATE:
+                    raise ValueError("Invalid stream sample rate")
+                yield self._pcm(samples, rate)
+        finally:
+            chunks.close()
 
 
 def error(status, message, headers=None):
     return web.json_response({"error": message}, status=status, headers=headers)
+
+
+class _PCMStream:
+    """GPU 스레드에서 생성한 24 kHz 모노 PCM16LE를 길이와 함께 보낸다."""
+
+    def __init__(self):
+        self.loop = asyncio.get_running_loop()
+        self.stopped = threading.Event()
+        # 오디오 두 블록 외에 생성 작업의 종료 통지를 위한 한 칸을 남긴다.
+        self.slots = threading.Semaphore(2)
+        self.blocks = asyncio.Queue(maxsize=3)
+        self.response = web.StreamResponse(headers={"Content-Type": PCM_MEDIA_TYPE})
+
+    def produce(self, stream, text, tone):
+        if self.stopped.is_set():
+            return
+        chunks = iter(stream(text, tone))
+        size = 0
+        wire_size = 4
+        try:
+            while not self.stopped.is_set():
+                try:
+                    pcm = next(chunks)
+                except StopIteration:
+                    break
+                if not isinstance(pcm, bytes) or not pcm or len(pcm) % 2:
+                    raise ValueError("Invalid PCM block")
+                size += len(pcm)
+                count = (len(pcm) + PCM_BLOCK_BYTES - 1) // PCM_BLOCK_BYTES
+                wire_size += len(pcm) + 4 * count
+                if size > PCM_RATE * 2 * MAX_AUDIO_SECONDS or wire_size > MAX_AUDIO_BYTES:
+                    raise ValueError("PCM stream too large")
+                for offset in range(0, len(pcm), PCM_BLOCK_BYTES):
+                    self.slots.acquire()
+                    if self.stopped.is_set():
+                        return
+                    block = pcm[offset : offset + PCM_BLOCK_BYTES]
+                    self.loop.call_soon_threadsafe(self.blocks.put_nowait, block)
+            if not size:
+                raise ValueError("Empty PCM stream")
+        finally:
+            # 모델과 생성기의 정리는 추론을 시작한 스레드에서 끝낸다.
+            close = getattr(chunks, "close", None)
+            if close is not None:
+                close()
+
+    async def send(self, request, work):
+        work.add_done_callback(lambda _: self.blocks.put_nowait(None))
+        try:
+            while (block := await self.blocks.get()) is not None:
+                self.slots.release()
+                # 첫 블록 검증 전의 실패에는 일반 HTTP 오류를 반환할 수 있다.
+                if not self.response.prepared:
+                    await self.response.prepare(request)
+                await self.response.write(struct.pack(">I", len(block)) + block)
+            work.result()
+            await self.response.write_eof(b"\0\0\0\0")
+            return self.response
+        finally:
+            # 연결 종료나 시간 초과 때 대기 중인 생성 스레드도 깨운다.
+            self.stopped.set()
+            self.slots.release()
 
 
 def create_app(config, backend=None):
@@ -280,7 +402,7 @@ def create_app(config, backend=None):
     app = web.Application(
         middlewares=[authenticate],
         client_max_size=MAX_BODY_BYTES,
-        handler_args={"auto_decompress": False},
+        handler_args={"auto_decompress": False, "handler_cancellation": True},
     )
     requests = deque()
     active = None
@@ -350,7 +472,15 @@ def create_app(config, backend=None):
             retry = str(math.ceil(requests[0] + 60 - now))
             return error(429, "Rate limit reached", {"Retry-After": retry})
         requests.append(now)
-        if config.backend == "qwen":
+        stream = None
+        if (
+            config.backend == "qwen"
+            and request.headers.get("Accept", "").lower() == PCM_MEDIA_TYPE
+            and callable(getattr(backend, "stream", None))
+        ):
+            stream = _PCMStream()
+            work = asyncio.to_thread(stream.produce, backend.stream, text, tone)
+        elif config.backend == "qwen":
             work = asyncio.to_thread(backend.synthesize, text, tone)
         else:
             work = backend.synthesize(text, tone)
@@ -358,14 +488,24 @@ def create_app(config, backend=None):
         # HTTP 요청이 끝나도 진행 중인 GPU 작업이 완료될 때까지 슬롯을 유지한다.
         active.add_done_callback(release_slot)
         try:
-            result = await asyncio.wait_for(asyncio.shield(active), timeout=config.timeout)
+            async with asyncio.timeout(config.timeout):
+                if stream is not None:
+                    return await stream.send(request, active)
+                result = await asyncio.shield(active)
+            return web.Response(body=result, content_type="audio/wav")
         except TimeoutError:
-            return error(504, "Synthesis timed out")
+            failure = error(504, "Synthesis timed out")
         except BackendUnavailable:
-            return error(503, "Speech provider temporarily unavailable")
+            failure = error(503, "Speech provider temporarily unavailable")
         except Exception:
-            return error(502, "Synthesis failed")
-        return web.Response(body=result, content_type="audio/wav")
+            failure = error(502, "Synthesis failed")
+        if stream is not None and stream.response.prepared:
+            # 이미 보낸 오디오 뒤에 오류 내용이나 정상 종료 표식을 붙이지 않는다.
+            transport = request.transport
+            if failure.status == 504 and transport and transport.get_write_buffer_size():
+                transport.abort()
+            return stream.response
+        return failure
 
     app.cleanup_ctx.append(resources)
     app.router.add_get("/health", health)
