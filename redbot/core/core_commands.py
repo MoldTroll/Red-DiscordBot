@@ -123,6 +123,10 @@ MAX_PREFIX_LENGTH = 25
 MINIMUM_PREFIX_LENGTH = 1
 
 
+def _format_info_version(version: str) -> str:
+    return re.sub(r"(\+g[0-9a-f]{7})[0-9a-f]+(?=\.|$)", r"\1", version, flags=re.IGNORECASE)
+
+
 class CoreLogic:
     def __init__(self, bot: "Red"):
         self.bot = bot
@@ -431,13 +435,14 @@ class Core(commands.commands._RuleDropper, commands.Cog, CoreLogic):
             latest_version = None
             outdated = None
         else:
-            latest_version = latest.version
+            latest_version = _format_info_version(str(latest.version))
             outdated = latest.is_newer_than(Version(__version__))
 
+        red_version = _format_info_version(__version__)
         if embed_links:
             dpy_version = "[{}]({})".format(discord.__version__, dpy_repo)
             python_version = "[{}.{}.{}]({})".format(*sys.version_info[:3], python_url)
-            red_version = "[{}]({})".format(__version__, version_url)
+            red_version = f"[{red_version}]({version_url})"
 
             about = _(
                 "This bot is an instance of [Red, an open source Discord bot]({}) "
@@ -467,7 +472,7 @@ class Core(commands.commands._RuleDropper, commands.Cog, CoreLogic):
             if outdated in (True, None):
                 if outdated is True:
                     outdated_value = _("Yes, {version} is available.").format(
-                        version=str(latest_version)
+                        version=latest_version
                     )
                 else:
                     outdated_value = _("Checking for updates failed.")
@@ -483,7 +488,6 @@ class Core(commands.commands._RuleDropper, commands.Cog, CoreLogic):
         else:
             python_version = "{}.{}.{}".format(*sys.version_info[:3])
             dpy_version = "{}".format(discord.__version__)
-            red_version = "{}".format(__version__)
 
             about = _(
                 "This bot is an instance of Red, an open source Discord bot (1) "
@@ -527,7 +531,7 @@ class Core(commands.commands._RuleDropper, commands.Cog, CoreLogic):
             if outdated in (True, None):
                 if outdated is True:
                     outdated_value = _("Yes, {version} is available.").format(
-                        version=str(latest_version)
+                        version=latest_version
                     )
                 else:
                     outdated_value = _("Checking for updates failed.")
