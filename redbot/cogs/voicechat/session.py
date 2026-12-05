@@ -39,12 +39,19 @@ def _normalize(text):
     return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
 
 
+def _valid_call_name(name):
+    return isinstance(name, str) and 0 < len(name) <= 32 and bool(_normalize(name))
+
+
+def spoken_names(username, configured_names):
+    fallback, *aliases = configured_names
+    return (username if _valid_call_name(username) else fallback, *aliases)
+
+
 def _call_pattern(names):
-    if not 1 <= len(names) <= 16 or any(
-        not isinstance(name, str) or not name.strip() or len(name) > 32 for name in names
-    ):
+    if not 1 <= len(names) <= 16 or not all(_valid_call_name(name) for name in names):
         raise SessionError("Use 1 to 16 character names of up to 32 characters each.")
-    choices = "|".join(re.escape(_normalize(name)) for name in names)
+    choices = "|".join(re.escape(name) for name in dict.fromkeys(map(_normalize, names)))
     return re.compile(rf"야[ ,]*(?:{choices})[ ,]*말 ?좀 ?해 ?봐[.!?…]*")
 
 

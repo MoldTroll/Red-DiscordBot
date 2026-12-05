@@ -208,8 +208,8 @@ def read_settings(directory: Path, *, values=None) -> Settings:
         character = parse_character(read_bounded_file(directory / "character.md")[0])
     except OSError:
         raise SettingsError("character.md를 읽을 수 없습니다.") from None
-    # 기존 JSON은 유지하고 추가된 경로와 그룹의 기본값만 채운다.
-    raw = {**CREDENTIAL_FILES, "budget_group": "default", **raw}
+    # 기존 JSON은 유지하고 생략된 선택 항목의 기본값만 채운다.
+    raw = {**CREDENTIAL_FILES, "budget_group": "default", "aliases": [], **raw}
     if raw.keys() != DEFAULT_SETTINGS.keys():
         raise SettingsError("voicechat.json 항목을 운영 가이드의 예시와 맞춰 주세요.")
     aliases = raw["aliases"]

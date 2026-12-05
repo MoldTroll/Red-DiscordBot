@@ -768,3 +768,59 @@ async def test_cancelled_permission_command_keeps_saved_and_live_state_in_sync(
         await asyncio.wait_for(change, 3)
     assert cog._is_allowed(guild_id) == (operation == "allow")
     assert await cog.config.allowed_guilds() == ([guild_id] if operation == "allow" else [])
+
+
+@pytest.mark.parametrize(
+    "username,aliases,accepted,rejected",
+    [
+        ("대램지", [], "대램지", ["곤뇽이", "레드"]),
+        ("곤뇽이", [], "곤뇽이", ["대램지", "레드"]),
+        ("곤뇽이", None, "곤뇽이", ["대램지", "레드"]),
+        ("대램지", ["Ｒ.ed", "r.ED"], "R.Ed", ["RxEd", "레드"]),
+        ("대램지", ["레드"], "레드", ["곤뇽이"]),
+        (None, [], "예비이름", ["레드", "대램지"]),
+        (" " * 2, [], "레드", ["곤뇽이"]),
+        ("x" * 33, ["루비"], "루비", ["x" * 33]),
+        ("x" * 33, [], "레드", ["x" * 33]),
+    ],
+)
+async def test_spoken_account_name(cog, vc_ctx, monkeypatch, username, aliases, accepted, rejected):
+    from redbot.cogs.voicechat import session
+    from redbot.cogs.voicechat.services import Reply
+
+    channel = vc_ctx.author.voice.channel
+    vc_ctx.guild.me.voice = SimpleNamespace(channel=channel)
+    vc_ctx.guild.me.nick = "서버별명"
+    await cog.allow.callback(cog, vc_ctx, vc_ctx.guild.id)
+    account = SimpleNamespace(name=username, global_name="표시이름") if username is not None else None
+    monkeypatch.setattr(cog.bot._connection, "user", account)
+    config = cog.directory / "voicechat.json"
+    data = json.loads(config.read_text(encoding="utf-8"))
+    if username is None:
+        data["name"] = "예비이름"
+    if aliases is None:
+        del data["aliases"]
+    else:
+        data["aliases"] = aliases
+    config.write_text(json.dumps(data), encoding="utf-8")
+    clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
+    clients.engine.respond.return_value = Reply("대답", "happy")
+    handle = SimpleNamespace(channel=channel, play_wav=AsyncMock(), close=AsyncMock())
+    connect = AsyncMock(return_value=handle)
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
+    monkeypatch.setattr(cog._sessions, "connect_voice", connect)
+    monkeypatch.setattr(session, "STT_INTERVAL", 0)
+    await cog.start.callback(cog, vc_ctx)
+    receive = connect.await_args.args[1]
+    queue = cog._sessions.sessions[vc_ctx.guild.id].queue
+
+    async def speak(name):
+        clients.stt.transcribe.return_value = f"야 {name} 말 좀 해봐"
+        await receive(12345, bytes(3200))
+        await asyncio.wait_for(queue.join(), 2)
+
+    for name in [*rejected, "서버별명", "표시이름"]:
+        await speak(name)
+        clients.engine.respond.assert_not_awaited()
+    await speak(accepted)
+    handle.play_wav.assert_awaited_once()
