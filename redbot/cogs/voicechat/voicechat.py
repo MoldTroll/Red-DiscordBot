@@ -475,11 +475,20 @@ class VoiceChat(commands.Cog):
             return await ctx.send("character.md를 갱신할 수 없습니다. 파일 상태와 접근 권한을 확인하세요.")
         await ctx.send("캐릭터 파일을 갱신했습니다. 다음 텍스트 멘션과 다음 음성 수신 시작부터 적용됩니다.")
 
-    @voicechat.command()
+    @voicechat.command(ignore_extra=False)
     @commands.is_owner()
-    async def allow(self, ctx, guild_id: int):
-        """지정한 서버에서 텍스트 멘션과 음성 수신 시작을 허용합니다."""
+    async def allow(self, ctx, guild_id: int = None):
+        """서버 전체에서 텍스트 멘션과 음성 수신 시작을 허용합니다.
+
+        서버 ID를 생략하면 현재 서버를 허용합니다. DM에서는 서버 ID가 필요합니다.
+        """
         await self._require_owner(ctx)
+        if guild_id is None:
+            if ctx.guild is None:
+                return await ctx.send(
+                    f"DM에서는 서버 ID가 필요합니다. `{ctx.clean_prefix}voicechat allow <서버 ID>`로 입력하세요."
+                )
+            guild_id = ctx.guild.id
         if not 0 < guild_id < 2**64:
             return await ctx.send("유효한 서버 ID를 입력하세요.")
         async with self._permissions_lock:

@@ -9,6 +9,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock
 
 import discord
 import pytest
+from discord.ext.commands.view import StringView
 
 from redbot.core import Config, commands, data_manager
 
@@ -142,9 +143,40 @@ async def test_owner_check_precedes_override_and_callback(cog, vc_ctx, monkeypat
         assert not await command.requires.verify(ctx)
         with pytest.raises(commands.CheckFailure):
             await command.callback(cog, ctx, arg)
+    with pytest.raises(commands.CheckFailure):
+        await cog.allow.callback(cog, ctx)
     ctx.bot.verify_permissions_hooks.assert_not_awaited()
     assert await cog.config.allowed_guilds() == []
     assert cog._budget.report()["limit"] == 300
+
+
+@pytest.mark.parametrize(
+    ("dm", "argument", "expected"),
+    [(False, "", [123]), (False, "789", [789]), (True, "789", [789]), (True, "", [])],
+)
+async def test_allow_current_or_explicit_guild(cog, vc_ctx, dm, argument, expected):
+    if dm:
+        vc_ctx.guild = None
+    vc_ctx.clean_prefix = "!"
+    vc_ctx.message = SimpleNamespace(attachments=[])
+    vc_ctx.view = StringView(argument)
+    await cog.allow._parse_arguments(vc_ctx)
+    await cog.allow.callback(*vc_ctx.args, **vc_ctx.kwargs)
+    assert await cog.config.allowed_guilds() == expected
+    assert cog._allowed == set(expected)
+    vc_ctx.send.assert_awaited_once()
+    if dm and not argument:
+        assert "!voicechat allow <서버 ID>" in vc_ctx.send.await_args.args[0]
+
+
+@pytest.mark.parametrize("argument", ["abc", "123 abc"])
+async def test_invalid_allow_argument_never_selects_current_guild(cog, vc_ctx, argument):
+    vc_ctx.message = SimpleNamespace(attachments=[])
+    vc_ctx.view = StringView(argument)
+    with pytest.raises(commands.UserInputError):
+        await cog.allow._parse_arguments(vc_ctx)
+    assert await cog.config.allowed_guilds() == []
+    assert not cog._allowed
 
 
 async def test_empty_allowlist_and_persistent_revoke(cog, vc_ctx, monkeypatch):
