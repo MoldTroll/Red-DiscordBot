@@ -35,9 +35,14 @@ async def cog(red, monkeypatch, tmp_path):
 @pytest.fixture
 def vc_ctx(cog, monkeypatch):
     monkeypatch.setattr(cog.bot._connection._intents, "members", True)
-    guild = SimpleNamespace(id=123, voice_client=None, me=SimpleNamespace(id=11, voice=None))
+    monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(id=11, name=None))
+    return voice_context(cog, 123, 456)
+
+
+def voice_context(cog, guild_id, channel_id):
+    guild = SimpleNamespace(id=guild_id, voice_client=None, me=SimpleNamespace(id=11, voice=None))
     channel = MagicMock(spec=discord.VoiceChannel)
-    channel.id = 456
+    channel.id = channel_id
     channel.guild = guild
     channel.send = AsyncMock()
     guild.unavailable = False
@@ -51,7 +56,7 @@ def vc_ctx(cog, monkeypatch):
         voice=SimpleNamespace(channel=channel, mute=False, suppress=False),
     )
     guild.get_member = {7: author}.get
-    monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(id=11, name=None))
+    channel.members = [author]
     return SimpleNamespace(
         guild=guild,
         author=author,

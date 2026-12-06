@@ -17,6 +17,7 @@ from redbot.core import Config, commands, data_manager
 from redbot.core.data_manager import cog_data_path
 from redbot.core.utils.chat_formatting import pagify
 
+from .account_consent import AccountConsent
 from .budget import BudgetError, BudgetLedger, budget_directory
 from .budget_admin import budget_report, format_budget
 from .character_directory import CharacterDirectory
@@ -38,7 +39,8 @@ from .text import TextMentions
 log = logging.getLogger("red.cogs.voicechat")
 
 NOTICE = (
-    "음성 참여는 기본적으로 꺼져 있습니다. 아래 ‘내 음성 참여 설정’에서 직접 동의한 사람의 발화만 STT 서버로 보냅니다. "
+    "음성 참여는 기본적으로 꺼져 있습니다. 이번 대화에 참여하거나 이 봇에 항상 참여하기로 동의한 사람의 발화만 STT 서버로 보냅니다. "
+    "자동 참여는 DM 알림을 보낸 뒤 시작합니다. DM을 받을 수 없으면 아래 ‘내 음성 참여 설정’에서 직접 참여하세요. "
     "최근 2분 안의 전사와 재생을 마친 봇 답변을 합해 최대 20개를 임시 화자 표시·시각과 함께 메모리에 보관합니다. "
     "참여자가 봇 이름을 언급하거나 답을 받은 사람이 후속 시간 안에 말하면 "
     "이 대화와 호출 이름·캐릭터 설정을 OpenAI에 보낼 수 있습니다. "
@@ -51,7 +53,7 @@ async def _finish_before_cancellation(operation):
     # 취소가 반복돼도 이미 시작한 저장·정리가 끝난 뒤 호출자에게 취소를 전달한다.
     task = asyncio.ensure_future(operation)
     try:
-        await asyncio.shield(task)
+        return await asyncio.shield(task)
     except asyncio.CancelledError:
         while not task.done():
             try:
@@ -118,6 +120,8 @@ class VoiceChat(commands.Cog):
             allowed_guilds=[], budget={"month": "", "used": 0, "limit": 300}, budget_identity={}
         )
         self.config.register_guild(audience="owner")
+        self.config.register_user(voice_opt_ins={})
+        self._accounts = AccountConsent(self, _finish_before_cancellation)
         self._allowed = set()
         self._permissions_lock = asyncio.Lock()
         self._character_write_lock = asyncio.Lock()
@@ -144,6 +148,7 @@ class VoiceChat(commands.Cog):
         try:
             await _finish_before_cancellation(asyncio.to_thread(self._initialize_files))
             self._allowed.update(await self.config.allowed_guilds())
+            await self._accounts.load()
             async with self.config.budget_identity.get_lock():
                 await _finish_before_cancellation(self._start_budget())
             self._http = aiohttp.ClientSession(
@@ -215,6 +220,7 @@ class VoiceChat(commands.Cog):
             await asyncio.gather(*text_tasks, return_exceptions=True)
             await self._sessions.close()
         finally:
+            await self._accounts.close()
             async with self._permissions_lock:
                 self._allowed.clear()
             # 새 쓰기는 _closing으로 차단하고, 이미 시작한 파일 교체가 끝날 때까지 기다린다.
@@ -230,11 +236,12 @@ class VoiceChat(commands.Cog):
 
     async def red_delete_data_for_user(self, *, user_id, **kwargs):
         """요청자의 음성 동의를 회수하고 참여한 텍스트 문맥을 지운다."""
-        for session in self._sessions.sessions.values():
-            session.invalidate(user_id)
         tasks = self._text.forget(user_id=user_id)
-        if tasks:
-            await _finish_before_cancellation(asyncio.gather(*tasks, return_exceptions=True))
+        try:
+            await _finish_before_cancellation(self._accounts.delete(user_id))
+        finally:
+            if tasks:
+                await _finish_before_cancellation(asyncio.gather(*tasks, return_exceptions=True))
 
     async def _can_process(self, channel):
         guild = channel.guild
@@ -642,6 +649,9 @@ class VoiceChat(commands.Cog):
                 notice=notice,
             )
             notice = None
+            session = self._sessions.sessions[guild_id]
+            for member in channel.members:
+                self._accounts.schedule(session, member.id)
         except SettingsError as exc:
             return await ctx.send(str(exc))
         except (ServiceError, ValueError):
@@ -662,7 +672,7 @@ class VoiceChat(commands.Cog):
             if notice is not None:
                 notice.stop()
             self._pending.pop(guild_id, None)
-        await ctx.send(f"{channel.mention}에 연결했습니다. 음성 채널 공지에서 직접 참여해 주세요.")
+        await ctx.send(f"{channel.mention}에 연결했습니다. 음성 채널 공지에서 내 참여 상태를 확인해 주세요.")
 
     @voicechat.command()
     @commands.guild_only()
@@ -720,10 +730,13 @@ class VoiceChat(commands.Cog):
                         or after.deaf
                     ):
                         self._interrupt(guild_id)
-                elif member.id in session.versions and (
-                    before.channel != after.channel or after.mute or after.suppress
-                ):
-                    session.invalidate(member.id)
+                else:
+                    if member.id in session.versions and (
+                        before.channel != after.channel or after.mute or after.suppress
+                    ):
+                        session.invalidate(member.id)
+                    if before.channel != after.channel and after.channel == session.channel:
+                        self._accounts.schedule(session, member.id)
             elif event in {"member_update", "member_remove"}:
                 if event == "member_update":
                     before, after = args

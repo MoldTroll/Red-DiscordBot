@@ -107,6 +107,8 @@ class _Session:
         self.present = present
         self.can_participate = can_participate
         self.consents = {}
+        self.paused = set()
+        self.invitations = {}
         self.versions = {}
         self.serial = 0
         self.processing = None
@@ -208,6 +210,7 @@ class _Session:
         if not self.live() or current is None or current[0] != version:
             return False
         if action == "leave":
+            self.paused.add(user_id)
             self.invalidate(user_id)
             return True
         if action not in {"join", "record", "no_record"} or not await self.eligible(user_id):
@@ -218,13 +221,33 @@ class _Session:
         if (action == "join") != (old is None):
             return False
         self.invalidate(user_id)
+        self.paused.discard(user_id)
         self.version(user_id)
         self.consents[user_id] = Consent(user_id, action == "record")
         # 토큰 게시 이전에 시작한 소켓 조회가 게시 뒤에 끝나도 이전 큐에만 쓰게 한다.
         self.handle.forget(user_id)
         return True
 
+    def accept_invitation(self, user_id, version):
+        """알림에 붙인 빠지기 버튼의 세대를 유지하며 기록 없는 참여를 시작한다."""
+        current = self.versions.get(user_id)
+        if (
+            not current
+            or current[0] != version
+            or not current[1]
+            or self.stamp(user_id) != current[1]
+            or user_id in self.consents
+            or user_id in self.paused
+        ):
+            return False
+        self.consents[user_id] = Consent(user_id, False)
+        self.handle.forget(user_id)
+        return True
+
     def invalidate(self, user_id):
+        invitation = self.invitations.pop(user_id, None)
+        if invitation is not None and invitation is not asyncio.current_task():
+            invitation.cancel()
         self.versions.pop(user_id, None)
         token = self.consents.pop(user_id, None)
         if self.handle is not None:
@@ -718,6 +741,10 @@ class _Session:
 
     def discard(self):
         self.stopping = True
+        for invitation in self.invitations.values():
+            invitation.cancel()
+        self.invitations.clear()
+        self.paused.clear()
         self.consents.clear()
         self.incoming.clear()
         self.followups.clear()
