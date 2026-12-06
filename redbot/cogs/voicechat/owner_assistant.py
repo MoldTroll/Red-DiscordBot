@@ -482,7 +482,7 @@ class OwnerAssistant:
             local = question
             output = output_limit_intent(local)
         recent = self._recent(request)
-        length = reply_length_intent(local)
+        length = reply_length_intent(local, in_chat=not dm and local == text)
         linked = None
         if scope is None and recent and recent.key in reply_lengths.KEYS:
             contextual = reply_length_intent(local, recent.key)

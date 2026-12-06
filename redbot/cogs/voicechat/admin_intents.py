@@ -190,7 +190,9 @@ _REPLY_RESET = re.compile(
 )
 
 
-def reply_length_intent(text: str, recent_key: str | None = None) -> Intent | None:
+def reply_length_intent(
+    text: str, recent_key: str | None = None, *, in_chat: bool = False
+) -> Intent | None:
     """글자 수와 출력 토큰은 서로 다른 설정이다. 단위 생략은 문맥이 분명할 때만 허용한다."""
     body = text.strip().rstrip(" .!?。！？~")
     match = _REPLY_REQUEST.fullmatch(body)
@@ -213,6 +215,9 @@ def reply_length_intent(text: str, recent_key: str | None = None) -> Intent | No
     )
     explicit = match["length"] and (purpose or match["answer"] or "글자" in match["length"])
     with_unit = (purpose or match["answer"]) and (amount or (change and change["unit"]))
+    # 서버에서 이번 답변만 더 길게 또는 짧게 해 달라는 말은 일반 대화로 넘긴다.
+    if in_chat and direction and not match["length"] and not re.search(r"앞으로|항상|설정", body):
+        return None
     if not (recent or explicit or direction or with_unit):
         return None
     if not purpose and not explicit and recent_key in _REPLY_PURPOSES:

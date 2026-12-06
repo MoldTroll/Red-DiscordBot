@@ -61,6 +61,25 @@ async def test_output_limit_in_server_only_directs_owner_to_dm(owner_channel, ga
     env.request.assert_not_awaited()
 
 
+async def test_server_distinguishes_one_reply_from_length_settings(
+    owner_channel, gateway, monkeypatch
+):
+    env = owner_channel
+    character = AsyncMock()
+    monkeypatch.setattr(env.cog._text, "handle", character)
+    for text in ("더 길게 답해줘", "답변은 좀 더 짧게 해줘"):
+        message = env.message(f"{MENTION} {text}")
+        await gateway(message)
+        character.assert_awaited_with(message)
+    env.public.assert_not_awaited()
+    for text in ("채팅 답변 길이를 800자로 바꿔줘", "앞으로 더 길게 답해줘"):
+        await gateway(env.message(f"{MENTION} {text}"))
+        reply = private_message(await click(env.public.await_args.kwargs["view"]))
+        assert "DM" in reply.args[0] and "view" not in reply.kwargs
+    assert await env.cog.config.reply_chat() is None
+    env.request.assert_not_awaited()
+
+
 @pytest.mark.parametrize("use_prefix", [False, True])
 async def test_owner_mention_previews_and_saves_current_guild_privately(
     owner_channel, gateway, use_prefix, monkeypatch
