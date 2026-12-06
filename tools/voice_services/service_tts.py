@@ -386,6 +386,12 @@ class QwenBackend:
 class QwenCharacterBackend(QwenBackend):
     def load(self, *, allow_fast=True):
         self.profile = character_module().load_profile(self.speaker)
+        expected = os.environ.get("REDVOICE_CHARACTER_TUNING")
+        if expected is not None and json.loads(expected) != [
+            self.profile["pitch"],
+            self.profile["speed"],
+        ]:
+            raise ValueError("시작 중에 캐릭터 설정이 바뀌었습니다. 다시 시작하세요.")
         self.adjusted = self.profile["pitch"] != 0 or self.profile["speed"] != 1
         self.fast = allow_fast and Path(__file__).with_name("qwen-fast.enabled").is_file()
         self.model = load_qwen_model(QWEN_BASE_REPOSITORY, QWEN_BASE_REVISION, fast=self.fast)

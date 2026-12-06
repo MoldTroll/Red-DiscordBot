@@ -168,7 +168,9 @@ class Desktop(Tray):
         with self.mcp(write=True) as call:
             settings = call("voice_settings")
             expect(settings["values"]["STT_DEVICE"], "vulkan", "CLI and MCP see the same device")
-            expect("STT_COMPUTE_TYPE" in settings["values"], False, "no CTranslate2 type for Vulkan")
+            expect(
+                "STT_COMPUTE_TYPE" in settings["values"], False, "no CTranslate2 type for Vulkan"
+            )
             for key in ("STT_MODEL", "STT_ALTERNATE_MODEL", "STT_WHISPER_CPP_DIR"):
                 expect(settings["paths"][key] is True, True, "MCP hides model paths")
                 expect(key in settings["values"], False, "MCP omits private path values")
@@ -201,9 +203,14 @@ class Desktop(Tray):
             ):
                 custom = {"STT_DEVICE": device, "STT_COMPUTE_TYPE": precision}
                 for patch in (custom, native, cpu):
-                    current = call("voice_apply", expected_revision=current, patch=patch)["revision"]
+                    current = call("voice_apply", expected_revision=current, patch=patch)[
+                        "revision"
+                    ]
                 expect(call("voice_settings")["values"]["STT_COMPUTE_TYPE"], restored, "CPU type")
-            for patch in ({"STT_DEVICE": "cuda", "STT_COMPUTE_TYPE": "float16"}, {"STT_DEVICE": "cpu"}):
+            for patch in (
+                {"STT_DEVICE": "cuda", "STT_COMPUTE_TYPE": "float16"},
+                {"STT_DEVICE": "cpu"},
+            ):
                 current = call("voice_apply", expected_revision=current, patch=patch)["revision"]
             expect(call("voice_settings")["values"]["STT_COMPUTE_TYPE"], "int8", "CUDA to CPU")
             call("voice_apply", expected_revision=current, patch=native)
@@ -212,7 +219,9 @@ class Desktop(Tray):
             legacy["STT_COMPUTE_TYPE"] = "invalid"
             config.write_text(json.dumps(legacy), encoding="utf-8")
             call("voice_apply", expected_revision=cli(0, "--revision"), patch=cpu)
-            expect(call("voice_settings")["values"]["STT_COMPUTE_TYPE"], "int8", "repair legacy type")
+            expect(
+                call("voice_settings")["values"]["STT_COMPUTE_TYPE"], "int8", "repair legacy type"
+            )
         cli(0, "--check")
         saved = json.loads(config.read_bytes())
         expect(saved["STT_MODEL"], "model", "CPU model restored")
@@ -282,8 +291,16 @@ class Desktop(Tray):
                         tool = next(tool for tool in tools if tool["name"] == "voice_apply")
                         fields = tool["inputSchema"]["properties"]["patch"]["properties"]
                         expect("vulkan" in fields["STT_DEVICE"]["enum"], True, "MCP Vulkan schema")
-                        expect("Vulkan0" in fields["STT_DEVICE"]["description"], True, "Vulkan GPU index")
-                        expect("invalid" in fields["STT_COMPUTE_TYPE"]["enum"], False, "precision enum")
+                        expect(
+                            "Vulkan0" in fields["STT_DEVICE"]["description"],
+                            True,
+                            "Vulkan GPU index",
+                        )
+                        expect(
+                            "invalid" in fields["STT_COMPUTE_TYPE"]["enum"],
+                            False,
+                            "precision enum",
+                        )
                     elif (self.directory / "voice-profile.txt").read_text().strip() == "Local":
                         expected.update(
                             ("voice_characters", "voice_design", "voice_preview", "voice_adjust")
@@ -350,18 +367,38 @@ class Desktop(Tray):
         self.check_private(path.read_bytes())
 
     def exercise_characters(self):
+        # 연결을 닫으면 생성 프로세스와 잠금이 해제되어 다음 연결에서 작업할 수 있어야 한다.
+        helper = self.directory / "voice_character.py"
+        helper.write_text(
+            "import os, time\nfrom pathlib import Path\n"
+            "Path('generating.tmp').write_text(str(os.getpid()))\n"
+            "Path('generating.tmp').rename('generating.pid')\ntime.sleep(120)\n",
+            encoding="utf-8",
+        )
+        with ExitStack() as processes:
+            with self.mcp(write=True) as call:
+                job = call("voice_design", description="소년", text="안녕.")
+                pid = self.directory / "generating.pid"
+                until(pid.exists, "character generation started")
+                exited = processes.enter_context(watch_processes([int(pid.read_text())]))
+                expect(call("voice_preview", id=job["id"])["state"], "generating", "pending job")
+                call("voice_design", error=True, description="소년", text="안녕.")
+            until(exited, "generation stopped after disconnect")
+            until(lambda: not (self.directory / ".character.lock").exists(), "generation unlocked")
+
         # GPU와 SoX 없이도 실제 프로필 저장·검증과 튜닝값 전달을 검사한다.
         source = Path(__file__).resolve().parents[2] / "voice_character.py"
         script = source.read_text(encoding="utf-8").replace(
             "    sys.exit(main())",
-            '    _design = lambda p: _header(48000) + bytes([1, 0]) * 24000\n'
-            '    _sox = lambda: None\n'
-            '    adjust_audio = lambda wav, profile: wav\n'
+            "    _design = lambda p: _header(48000) + bytes([1, 0]) * 24000\n"
+            "    _sox = lambda: None\n"
+            "    adjust_audio = lambda wav, profile: wav\n"
             '    assert sys.flags.isolated and "VOICE_SERVICE_TOKEN_FILE" not in os.environ\n'
             "    sys.exit(main())",
         )
-        (self.directory / "voice_character.py").write_text(script, encoding="utf-8")
+        helper.write_text(script, encoding="utf-8")
         with self.mcp(write=True) as call:
+
             def preview(job):
                 def check():
                     result = call("voice_preview", id=job["id"])
@@ -383,8 +420,12 @@ class Desktop(Tray):
             expect(len(call("voice_characters", offset=0)["characters"]), 2, "character list")
             expect(call("voice_settings")["revision"], before, "preview leaves worker alone")
             patch = {"TTS_BACKEND": "qwen-character", "TTS_QWEN_CHARACTER": second["id"]}
-            call("voice_apply", error=True, expected_revision=before,
-                 patch={**patch, "TTS_QWEN_CHARACTER": "0" * 32})
+            call(
+                "voice_apply",
+                error=True,
+                expected_revision=before,
+                patch={**patch, "TTS_QWEN_CHARACTER": "0" * 32},
+            )
             revision = call("voice_apply", expected_revision=before, patch=patch)["revision"]
             values = call("voice_settings")["values"]
             expect(values["TTS_QWEN_CHARACTER"], second["id"], "selected character")

@@ -818,6 +818,18 @@ class LocalModelLoadingTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires the optional local environment")
 class LocalWaveTests(unittest.TestCase):
+    def test_character_refuses_changed_tuning_before_loading_model(self):
+        module = Mock()
+        module.load_profile.return_value = {"pitch": -1, "speed": 1}
+        with (
+            patch.object(tts, "character_module", return_value=module),
+            patch.object(tts, "load_qwen_model") as load,
+            patch.dict(os.environ, REDVOICE_CHARACTER_TUNING="[-1,0.95]"),
+        ):
+            with self.assertRaisesRegex(ValueError, "캐릭터 설정"):
+                tts.QwenCharacterBackend("a" * 32).load()
+            load.assert_not_called()
+
     def test_character_reuses_unmodified_reference_and_prompt(self):
         import numpy as np
 
@@ -831,6 +843,7 @@ class LocalWaveTests(unittest.TestCase):
         }
         backend = tts.QwenCharacterBackend("a" * 32)
         with (
+            patch.dict(os.environ, REDVOICE_CHARACTER_TUNING="[0,1]"),
             patch.object(tts, "character_module", return_value=module),
             patch.object(tts, "load_qwen_model", return_value=model) as load,
         ):

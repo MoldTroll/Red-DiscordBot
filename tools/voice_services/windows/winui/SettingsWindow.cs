@@ -272,7 +272,8 @@ internal sealed partial class SettingsWindow : Window
         detail.Text = current?.State == "ready" && latest != null
             ? current.Revision == latest.Revision
                 ? latest.Values["VOICE_HOST"] + " · " + latest.Values["VOICE_PORT"]
-                : "저장한 설정은 재시작 후 적용됩니다."
+                : SpeechInput ? "실행 중인 설정과 이 창의 설정이 다릅니다. 다시 읽기로 확인하세요."
+                    : "저장한 설정은 재시작 후 적용됩니다."
             : current?.Message ?? "";
 #if TTS
         UpdateVoices();

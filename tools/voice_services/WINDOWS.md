@@ -42,6 +42,8 @@ CLI의 `--apply` 파일과 MCP의 `voice_apply.patch`에는 아래와 같이 엔
 
 ### 새 버전 알림과 업데이트
 
+**캐릭터 기능이 없는 WinUI TTS를 처음 갱신할 때**는 Local·Piper·CLOVA 모두 수동 교체가 필요합니다. 이전 업데이터는 `voice_character.py`가 들어 있는 ZIP을 거부합니다. 설정을 저장하고 MCP 연결, 워커와 트레이를 종료하세요. 기존 앱과 워커를 백업한 뒤 같은 아키텍처의 ZIP에서 `desktop` 폴더와 `service_tts.py`를 교체합니다. Local은 설치 루트에 `voice_character.py`도 추가합니다. `characters`, 설정, 인증 파일, 가상환경과 모델은 유지하세요. 트레이를 다시 시작해 워커 상태를 확인한 뒤 MCP를 다시 연결하세요.
+
 **0.1.0 CPU 전용 설치에서 Vulkan을 추가할 때**는 0.1.1 x64 확장 ZIP을 별도 폴더에 풀고 새 설치 경로에 `-Profile CPU`로 설치하세요. 기존 설치의 `voice-settings.json`을 새 설치 루트에 복사하고 모델과 토큰 파일의 상대 경로·접근 권한을 확인합니다. 설정을 검사한 후 기존 워커를 중지하고 트레이와 부팅 작업의 실행 경로를 새 설치본으로 변경하세요. 위의 [전환 절차](#cpu와-radeon-vulkan-전환)에 따라 Vulkan 런타임과 GGML 모델도 준비합니다. 0.1.0 트레이의 **지금 업데이트**는 기존 프로필을 유지하며 CPU 전용 설치에 네이티브 어댑터를 추가하지 않습니다.
 
 WinUI 트레이는 시작할 때와 6시간마다 [MoldTroll/Red-DiscordBot의 공개 릴리스](https://github.com/MoldTroll/Red-DiscordBot/releases)를 확인합니다. STT·TTS 역할과 앱 아키텍처가 맞는 새 정식 버전이 있으면 Windows 알림과 **업데이트** 메뉴에 표시합니다. 같은 실행 중에는 동일한 버전의 알림을 반복하지 않습니다. 알림이 차단된 경우에도 트레이 아이콘을 우클릭하거나 설정 창의 **업데이트**를 여세요. 이 화면에서 자동 확인을 끄거나 **업데이트 확인**을 눌러 수동으로 조회할 수 있습니다.

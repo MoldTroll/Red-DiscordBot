@@ -255,14 +255,10 @@ internal static class Controller
             try
             {
                 var snapshot = Settings.Read();
-#if TTS
-                // 실행 중에 새 설정을 저장해도 이 워커를 시작할 때의 목소리를 표시한다.
-                var voice = VoiceSummary.From(snapshot.Values);
-#endif
                 worker = Worker.Start(snapshot);
                 status = new(false, "워커를 시작하고 있습니다.", snapshot.Revision, "starting");
 #if TTS
-                status = status with { Voice = voice };
+                status = status with { Voice = worker.Voice };
 #endif
                 nextProbe = 0;
             }
