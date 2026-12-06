@@ -26,6 +26,25 @@ MAX_TEXT_MINUTES = 60
 SECONDS_PER_MINUTE = 60
 TEXT_REQUEST_SECONDS = 120
 DISCORD_TIMEOUT = 30
+PROGRESS_DELAY = 0.25
+PROGRESS_INTERVAL = 0.8
+_STAGES = {
+    "prepare": "💬 질문을 확인하고 있어.",
+    "respond": "✍️ 답변을 작성하고 있어.",
+    "choose": "🔨 사용할 도구를 확인하고 있어.",
+    "tool": "🔨 도구를 실행하고 있어.",
+    "official": "🔎 게임 공식 공지를 확인하고 있어.",
+    "search": "🔍 웹에서 자료를 검색하고 있어.",
+    "summarize": "📝 자료를 읽고 답변을 정리하고 있어.",
+}
+_FAILURES = {
+    "budget": "사용 한도를 확인할 수 없거나 남은 예산이 부족해. 봇 오너가 확인해 줘.",
+    "rate_limit": "지금은 AI 서비스의 사용 한도에 걸렸어. 잠시 뒤에 다시 물어봐 줘.",
+    "output_limit": "답변을 끝내기 전에 출력 한도에 도달했어. 범위를 좁혀 다시 물어봐 줘.",
+    "timeout": "답변을 기다리는 시간이 너무 길어졌어. 잠시 뒤에 다시 물어봐 줘.",
+    "refusal": "이 질문에는 답변을 제공하기 어려워.",
+    "settings": "캐릭터 설정을 읽을 수 없어. 봇 오너가 확인해 줘.",
+}
 _ADDRESS = re.compile(r"<@([!&]?)([0-9]+)>\s+")
 _EXTRA_MENTION = re.compile(r"<@[!&]?[0-9]+>")
 
@@ -139,6 +158,73 @@ async def _delete_invalid_reply(posted):
         pass
     except (discord.HTTPException, TimeoutError) as exc:
         log.warning("무효화된 캐릭터 답변의 Discord 삭제 실패 (%s)", type(exc).__name__)
+
+
+class _MentionReply:
+    """진행 표시와 최종 답변을 같은 메시지에 순서대로 쓴다."""
+
+    def __init__(self, channel, permitted):
+        self.channel = channel
+        self.permitted = permitted
+        self.posted = None
+        self.stage = None
+        self.worker = None
+        self.changed = asyncio.Event()
+        self.stopped = asyncio.Event()
+
+    def progress(self, stage):
+        if stage not in _STAGES or self.stage == stage:
+            return
+        self.stage = stage
+        self.changed.set()
+        if self.worker is None:
+            self.worker = asyncio.create_task(self._updates())
+
+    async def write(self, content):
+        async with asyncio.timeout(DISCORD_TIMEOUT):
+            if self.posted is None:
+                self.posted = await self.channel.send(
+                    content, allowed_mentions=discord.AllowedMentions.none(), silent=True
+                )
+            else:
+                await self.posted.edit(
+                    content=content, allowed_mentions=discord.AllowedMentions.none()
+                )
+
+    async def _updates(self):
+        loop = asyncio.get_running_loop()
+        next_update = loop.time() + PROGRESS_DELAY
+        while not self.stopped.is_set():
+            await self.changed.wait()
+            # 짧은 단계는 최신 단계로 합친다. 최종 답변은 이 간격을 기다리지 않는다.
+            if loop.time() < next_update:
+                try:
+                    async with asyncio.timeout_at(next_update):
+                        await self.stopped.wait()
+                except TimeoutError:
+                    pass
+            if self.stopped.is_set() or not await self.permitted() or self.stopped.is_set():
+                return
+            self.changed.clear()
+            try:
+                await self.write("-# " + _STAGES[self.stage])
+            except discord.HTTPException as exc:
+                if self.posted is None or isinstance(exc, (discord.Forbidden, discord.NotFound)):
+                    raise
+                # 중간 수정만 실패했다면 이미 아는 메시지에 최종 답변을 쓸 수 있다.
+                log.warning("캐릭터 진행 표시 수정 실패 (%s)", type(exc).__name__)
+                return
+            next_update = loop.time() + PROGRESS_INTERVAL
+
+    async def stop(self):
+        if self.worker is not None:
+            from .voicechat import _finish_before_cancellation
+
+            self.stopped.set()
+            self.changed.set()
+            # 이미 수락된 POST의 ID를 회수하고 늦은 수정이 최종 답변을 덮지 않게 한다.
+            worker, self.worker = self.worker, None
+            await _finish_before_cancellation(worker)
 
 
 @dataclass
@@ -323,7 +409,12 @@ class TextMentions:
                 return False
             return await permitted(history_used)
 
-        try:
+        history_used = False
+        reply = _MentionReply(channel, lambda: requester_permitted(history_used))
+        keep = False
+
+        async def generate():
+            nonlocal history_used
             if not room.minutes:
                 # 한도를 바꾸면 기존 방을 비운다. 저장 중 생긴 방은 새 설정을 기다린다.
                 setting = self.cog.config.guild_from_id(key[0]).text_history
@@ -343,6 +434,7 @@ class TextMentions:
                 bot_id = self.cog.bot.user.id
                 if not await _is_thread_member(private_thread, bot_id) or not await permitted():
                     return
+            reply.progress("prepare")
             character, engine = await asyncio.to_thread(
                 _load_character, self.cog.directory, self.cog._http, self.cog._budget
             )
@@ -380,7 +472,7 @@ class TextMentions:
 
             if request:
                 result = await chat_tools.run_lookup(
-                    self.cog, key[0], request, engine, character, can_send
+                    self.cog, key[0], request, engine, character, can_send, progress=reply.progress
                 )
             else:
                 turns = (
@@ -396,24 +488,46 @@ class TextMentions:
                     character,
                     can_send,
                     effort=effective_effort(engine.model, override),
+                    progress=reply.progress,
                 )
+            return current, result
+
+        try:
+            result = None
+            try:
+                async with asyncio.timeout_at(deadline):
+                    generated = await generate()
+                if generated is None:
+                    return
+                current, result = generated
+                content = result.text
+            except (SettingsError, ServiceError, TimeoutError) as exc:
+                if isinstance(exc, ServiceError):
+                    reason = exc.code
+                elif isinstance(exc, TimeoutError):
+                    reason = "timeout"
+                else:
+                    reason = "settings"
+                if (
+                    reason == "permission"
+                    or self.channels.get(key) is not room
+                    or (private_thread is not None and reply.stage is None)
+                ):
+                    return
+                log.warning("캐릭터 멘션 응답 실패 (%s, %s)", reply.stage or "prepare", reason)
+                content = "-# ⚠️ " + _FAILURES.get(reason, "답변을 완성하지 못했어. 잠시 뒤에 다시 물어봐 줘.")
+                # 시간 초과 뒤에도 권한이 유효하면 고정된 실패 안내만 보낼 수 있다.
+                deadline = loop.time() + DISCORD_TIMEOUT
+            await reply.stop()
             if not await requester_permitted(history_used):
                 return
             # POST가 이미 수락됐을 수 있으므로 철회돼도 메시지 ID를 받을 기회를 남긴다.
             room.posting = True
-            async with asyncio.timeout(DISCORD_TIMEOUT):
-                posted = await message.channel.send(
-                    result.text, allowed_mentions=discord.AllowedMentions.none(), silent=True
-                )
-            keep = False
-            try:
-                if self.channels.get(key) is room:
-                    async with asyncio.timeout(DISCORD_TIMEOUT):
-                        keep = await requester_permitted(history_used)
-            finally:
-                if not keep:
-                    await _delete_invalid_reply(posted)
-            if keep:
+            await reply.write(content)
+            if self.channels.get(key) is room:
+                async with asyncio.timeout(DISCORD_TIMEOUT):
+                    keep = await requester_permitted(history_used)
+            if keep and result is not None:
                 if role is not None:
                     log.info("전용 역할 멘션 답변 전송 완료")
                 answer = Turn("캐릭터", datetime.now(timezone.utc).isoformat(), result.memory)
@@ -424,12 +538,22 @@ class TextMentions:
         except asyncio.CancelledError:
             if self.channels.get(key) is room:
                 raise
-        except (SettingsError, ServiceError, discord.HTTPException, TimeoutError) as exc:
-            log.warning("캐릭터 멘션 응답 실패 (%s)", type(exc).__name__)
+        except (discord.HTTPException, TimeoutError) as exc:
+            log.warning("캐릭터 멘션 Discord 전송 실패 (%s)", type(exc).__name__)
         finally:
-            self._active.pop(room.task)
-            room.task = None
-            room.requester = None
-            room.posting = False
-            if self.channels.get(key) is room:
-                self._expire(key, room)
+            room.posting = True
+            try:
+                try:
+                    await reply.stop()
+                except (discord.HTTPException, TimeoutError) as exc:
+                    log.warning("캐릭터 진행 표시 실패 (%s)", type(exc).__name__)
+                finally:
+                    if not keep and reply.posted is not None:
+                        await _delete_invalid_reply(reply.posted)
+            finally:
+                self._active.pop(room.task)
+                room.task = None
+                room.requester = None
+                room.posting = False
+                if self.channels.get(key) is room:
+                    self._expire(key, room)
