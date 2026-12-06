@@ -1174,3 +1174,29 @@ async def test_failed_join_without_handle_can_release_its_own_client_on_next_joi
         assert first_client._connection.disconnect.await_count == 2
     finally:
         await handle.close()
+
+
+async def test_socket_error_fails_actual_audio_thread_and_next_play_recovers(
+    endpoint, monkeypatch
+):
+    handle = await transport.connect_voice(endpoint, AsyncMock(), can_play=lambda: True)
+    voice = handle.client
+    del voice.play, voice.stop
+    voice._player = None
+    voice.client = SimpleNamespace(loop=asyncio.get_running_loop())
+    voice._connection.ws = SimpleNamespace(speak=AsyncMock())
+    sent = mock_udp(voice)
+    socket = voice._connection.send_packet.__self__.socket
+    socket.sendall = Mock(side_effect=OSError("private"))
+    # 인코더와 UDP만 대체하고 오디오 스레드·완료 콜백·오류 처리는 SDK를 사용한다.
+    monkeypatch.setattr(transport._WavSource, "is_opus", lambda _: True)
+    try:
+        with pytest.raises(RuntimeError, match="Voice packet transmission failed"):
+            await asyncio.wait_for(handle.play_wav(wav_sample()), 3)
+        socket.sendall.assert_called_once()
+        assert not sent and handle.playback is None
+        socket.sendall = sent.append
+        await asyncio.wait_for(handle.play_wav(wav_sample()), 3)
+        assert sent and handle.playback is None
+    finally:
+        await handle.close()

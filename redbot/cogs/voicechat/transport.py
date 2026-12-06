@@ -427,7 +427,12 @@ class _VoiceState(VoiceConnectionState):
                 # 권한이 돌아와도 같은 플레이어에서 다시 보내지 않는다.
                 handle._sending = False
                 raise RuntimeError("VoiceChat playback is no longer permitted")
-            super().send_packet(packet)
+            try:
+                super().send_packet(packet)
+            except OSError:
+                # discord.py는 OSError를 삼킨다. 송신 실패를 재생 종료 콜백까지 전파한다.
+                handle._sending = False
+                raise RuntimeError("Voice packet transmission failed") from None
 
     async def _voice_connect(self, **kwargs):
         if self._gateway_closed is not None:

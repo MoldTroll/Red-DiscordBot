@@ -39,6 +39,14 @@ calls ``invalidate(user_id)`` on disconnect. The cog also handles guild
 membership, channel departures and permission changes. Cancel affected work
 and call ``handle.stop_playback()`` to stop any affected reply.
 
+VoiceChat enables timing with ``handle.track_utterances(capture)`` before
+accepting consent. On the event loop, ``capture(token, started)`` returns
+a receipt for the first voiced frame or ``None`` to skip the segment.
+Delivery then adds the keyword arguments ``receipt`` and ``ended``.
+Both timestamps use the local socket's monotonic clock. The end marks
+the last voiced frame, excluding trailing silence. The method returns
+the maximum expected local packet and jitter buffer delay in seconds.
+
 The audio thread calls ``permitted()`` after encryption, immediately before
 each UDP send. It must check all speakers whose consent the reply depends on
 without blocking or waiting for the event loop. A missing callback, an
@@ -142,7 +150,9 @@ up to 120 seconds and 24 MiB, converted in memory during playback. Await the
 current reply before starting another. A cancelled player keeps the playback
 slot until the player thread finishes. Stopping playback blocks further sends,
 including a frame already read by the audio thread. Previously sent audio cannot
-be recalled. Overlapping requests fail immediately.
+be recalled. Overlapping requests fail immediately. A local UDP send
+error or a player stopping before the end of its source fails the
+playback. Successful playback does not confirm that anyone heard it.
 
 Consent is evaluated at the first local socket callback. Discord can deliver
 encrypted packets before consent. VoiceChat drops them before its ingress
