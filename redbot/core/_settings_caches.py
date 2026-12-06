@@ -441,6 +441,16 @@ class DisabledCogCache:
     def __init__(self, config: Config):
         self._config = config
         self._disable_map: Dict[str, Dict[int, bool]] = defaultdict(dict)
+        self._revocations = defaultdict(int)
+
+    def enabled_revision(self, cog_name: str, guild_id: int):
+        """현재 활성으로 확인된 Cog의 기본·서버별 권한 회수 세대를 반환한다."""
+        if self._disable_map.get(cog_name, {}).get(guild_id, True):
+            return None
+        return (
+            self._revocations.get((cog_name, 0), 0),
+            self._revocations.get((cog_name, guild_id), 0),
+        )
 
     async def cog_disabled_in_guild(self, cog_name: str, guild_id: int) -> bool:
         """
@@ -482,6 +492,7 @@ class DisabledCogCache:
             This should be the cog's qualified name, not necessarily the classname
         """
         await self._config.custom("COG_DISABLE_SETTINGS", cog_name, 0).disabled.set(True)
+        self._revocations[cog_name, 0] += 1
         self._disable_map.pop(cog_name, None)
 
     async def default_enable(self, cog_name: str):
@@ -516,6 +527,7 @@ class DisabledCogCache:
         if await self.cog_disabled_in_guild(cog_name, guild_id):
             return False
 
+        self._revocations[cog_name, guild_id] += 1
         self._disable_map[cog_name][guild_id] = True
         await self._config.custom("COG_DISABLE_SETTINGS", cog_name, guild_id).disabled.set(True)
         return True

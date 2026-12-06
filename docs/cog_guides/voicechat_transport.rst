@@ -77,7 +77,7 @@ The tested Python packages are discord.py 2.7.1, davey 0.1.7 and PyNaCl 1.5.0.
 The optional extra pins the DAVE release to the MLS API used by this discord.py
 version. PyPI publishes CPython 3.11 wheels for both x86-64 Linux and Windows.
 Install the extra into the bot environment and restart the bot before joining.
-The transport requires the Voice States intent, cached members in voice, and
+VoiceChat requires the Guilds, Server Members and Voice States intents, cached members in voice, and
 View Channel, Connect and Speak permissions.
 
 DAVE and voice ownership

@@ -171,6 +171,7 @@ async def test_uploaded_character_reaches_next_mention_and_next_voice_start(
     bot = cog.bot
     bot.owner_ids.add(chat.author.id)
     await cog.allow.callback(cog, chat.owner, guild.id)
+    monkeypatch.setattr(cog.bot._connection._intents, "members", True)
     voice = MagicMock(spec=discord.VoiceChannel)
     voice.id, voice.guild = 888, guild
     guild.voice_client = None
@@ -206,6 +207,7 @@ async def test_voice_trigger_and_text_mention_compete_for_last_request(chat, mon
     cog, guild = chat.cog, chat.guild
     await cog.allow.callback(cog, chat.owner, guild.id)
     await cog.limit.callback(cog, chat.owner, 1)
+    monkeypatch.setattr(cog.bot._connection._intents, "members", True)
     voice = MagicMock(spec=discord.VoiceChannel)
     voice.id, voice.guild = 888, guild
     guild.voice_client = None
