@@ -23,12 +23,16 @@ class AccountConsent:
         self._preferences = {}
         self._versions = WeakValueDictionary()
         # 저장 실패 뒤 Cog만 다시 불러와도 이전 동의가 살아나지 않게 한다.
-        self._blocked = vars(cog.bot).setdefault("_voice_pending_revocations", {})
+        self._blocked = (
+            vars(cog.bot).setdefault("_voice_pending_revocations", {})
+            if cog.bot is not None
+            else {}
+        )
         self._writes = asyncio.Lock()
         self._notices = asyncio.Semaphore(3)
 
     def _bot_id(self):
-        return getattr(self.cog.bot.user, "id", None)
+        return getattr(getattr(self.cog.bot, "user", None), "id", None)
 
     async def load(self):
         self._preferences.clear()
@@ -76,7 +80,7 @@ class AccountConsent:
         self._versions.pop(user_id, None)
         for session in self.cog._sessions.sessions.values():
             session.invalidate(user_id)
-            session.departures.pop(user_id, None)
+            session.reconnecting.discard(user_id)
             if deleting:
                 session.paused.discard(user_id)
 

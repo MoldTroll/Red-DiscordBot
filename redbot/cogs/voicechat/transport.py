@@ -571,6 +571,18 @@ class _VoiceClient(discord.VoiceClient):
             self._map_speaker(user_id, None)
             if self.handle and self.handle.on_leave is not None:
                 self.handle.on_leave(user_id)
+        elif op == getattr(ws, "CLIENTS_CONNECT", 11):
+            # 같은 음성 연결에서 재접속을 확인한 뒤 서버 권한·동의를 새로 확인한다.
+            ids = data.get("user_ids") if isinstance(data, dict) else None
+            if self.handle and self.handle.on_reconnect and isinstance(ids, list):
+                for value in ids:
+                    if (
+                        isinstance(value, str)
+                        and len(value) <= 20
+                        and value.isascii()
+                        and value.isdecimal()
+                    ):
+                        self.handle.on_reconnect(int(value))
         elif op == ws.SPEAKING:
             user_id, ssrc = int(data["user_id"]), data["ssrc"]
             previous = self.speakers.get(ssrc)
@@ -652,6 +664,7 @@ class VoiceHandle:
         self.client = client
         self.consent_for = consent_for
         self.on_leave = on_leave
+        self.on_reconnect = None
         self.can_play = can_play
         self._send_lock = threading.Lock()
         self._sending = False

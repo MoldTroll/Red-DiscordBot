@@ -10,6 +10,7 @@ import pytest
 
 from redbot.cogs import voicechat
 from redbot.cogs.voicechat import account_consent
+from redbot.cogs.voicechat.transport import _VoiceClient
 from redbot.core._drivers.json import JsonDriver
 
 from .test_voicechat import cog as cog, vc_ctx as vc_ctx, voice_context
@@ -17,10 +18,14 @@ from .test_voicechat import cog as cog, vc_ctx as vc_ctx, voice_context
 
 @pytest.fixture
 async def notify(cog, monkeypatch):
+    audience = cog.config.guild_from_id(123).audience
+    previous = await audience()
+    await audience.set("owner")
     notice = AsyncMock()
     monkeypatch.setattr(account_consent, "notify_auto", notice)
     yield notice
     await cog.config.clear_all_users()
+    await audience.set(previous)
 
 
 @pytest.fixture
@@ -384,6 +389,12 @@ async def test_dm_revoke_follows_user_to_another_guild_until_account_changes(cog
     assert cog._accounts.enabled(7) and token is not None and second.consent_for(7) is token
 
 
+async def _media_connect(session, ids):
+    ws = SimpleNamespace(CLIENT_DISCONNECT=13, CLIENTS_CONNECT=11, SPEAKING=5)
+    client = SimpleNamespace(gateway=ws, handle=session.handle)
+    await _VoiceClient._voice_event(client, ws, {"op": 11, "d": {"user_ids": ids}})
+
+
 @pytest.mark.parametrize("moves", [1, 2])
 async def test_late_voice_disconnect_reinvites_only_the_always_participant(
     cog, start, notify, moves
@@ -416,12 +427,36 @@ async def test_late_voice_disconnect_reinvites_only_the_always_participant(
         session.handle.on_leave(8)
     assert not session.consents
     assert not session.accept_invitation(7, stale)
+    await _media_connect(session, [None, True, "７", "-7", "7" * 100])
+    assert not session.invitations
+    await _media_connect(session, ["7", "8"])
     await asyncio.wait_for(retry.wait(), 3)
     await _wait(session)
     assert notify.await_count == 2
     assert all(call.args[2].id == 7 for call in notify.await_args_list)
     assert session.consent_for(8) is None
     assert session.consent_for(7) is not old_token
+    assert not session.consent_for(7).record_transcript
+
+
+async def test_late_disconnects_after_failed_dm_wait_for_media_reconnect(cog, start, notify):
+    session = await start()
+    assert await _change(cog, "always", session)
+    member = session.channel.guild.get_member(7)
+    for failure in (PermissionError(), None):
+        notify.side_effect = failure
+        _move(cog, member, None)
+        _move(cog, member, session.channel)
+        await _wait(session)
+        assert (session.consent_for(7) is None) == (failure is not None)
+    old = session.consent_for(7)
+    session.handle.on_leave(7)
+    session.handle.on_leave(7)
+    assert not session.invitations and not session.consents
+    await _media_connect(session, ["7", "7"])
+    await _wait(session)
+    assert notify.await_count == 3
+    assert session.consent_for(7) is not old
     assert not session.consent_for(7).record_transcript
 
 

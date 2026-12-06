@@ -109,8 +109,8 @@ class _Session:
         self.consents = {}
         self.paused = set()
         self.invitations = {}
-        self.departures = {}
-        self.auto_join = None
+        self.reconnecting = set()
+        self.accounts = None
         self.versions = {}
         self.serial = 0
         self.processing = None
@@ -247,14 +247,16 @@ class _Session:
         return True
 
     def voice_disconnect(self, user_id):
-        # 음성 게이트웨이의 퇴장 통보가 서버의 재입장 통보보다 늦게 올 수도 있다.
-        count, reentered = self.departures.pop(user_id, (0, None))
-        if count > 1:
-            self.departures[user_id] = (count - 1, reentered)
+        # 서버가 재입장을 먼저 알려도 음성 연결이 끊긴 시점에 기존 동의는 폐기한다.
         participating = user_id in self.consents or user_id in self.invitations
         self.invalidate(user_id)
-        if participating and self.auto_join and reentered and self.stamp(user_id) == reentered:
-            self.auto_join(self, user_id)
+        if participating and self.accounts and self.accounts.enabled(user_id):
+            self.reconnecting.add(user_id)
+
+    def voice_reconnect(self, user_id):
+        if user_id in self.reconnecting:
+            self.reconnecting.discard(user_id)
+            self.accounts.schedule(self, user_id)
 
     def invalidate(self, user_id):
         invitation = self.invitations.pop(user_id, None)
@@ -756,7 +758,7 @@ class _Session:
         for invitation in self.invitations.values():
             invitation.cancel()
         self.invitations.clear()
-        self.departures.clear()
+        self.reconnecting.clear()
         self.paused.clear()
         self.consents.clear()
         self.incoming.clear()
