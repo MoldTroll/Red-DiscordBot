@@ -64,7 +64,7 @@ class Tray:
         (source / f"requirements-{kind}.txt").touch()
         if role == "TTS":
             (source / "requirements-tts-local.txt").touch()
-        native = profile in ("WhisperCppCPU", "SparkCUDA")
+        native = profile in ("WhisperCppCPU", "WhisperCppVulkan", "SparkCUDA")
         if native:
             (source / "requirements-stt-whispercpp.txt").touch()
             (source / "whisper_cpp_backend.py").touch()
@@ -77,6 +77,7 @@ class Tray:
             "CUDA": "cuda",
             "Local": "qwen",
             "WhisperCppCPU": "cpu",
+            "WhisperCppVulkan": "vulkan",
             "SparkCUDA": "cuda",
         }[profile]
         install_env = os.environ.copy()
@@ -343,7 +344,7 @@ def check_whisper_profiles(packages, temporary):
         expect((stt / name).is_file(), True, "STT package " + name)
         expect((tts / name).exists(), False, "TTS package " + name)
     arm = sysconfig.get_platform() == "win-arm64"
-    for profile in ["WhisperCppCPU", "SparkCUDA"] if arm else ["WhisperCppCPU"]:
+    for profile in ("WhisperCppCPU", "SparkCUDA" if arm else "WhisperCppVulkan"):
         with ExitStack() as stack:
             tray = Tray("STT", packages, temporary, stack, profile)
             until(lambda: tray.command("--status") == 0, f"{profile} healthy status")
@@ -352,7 +353,7 @@ def check_whisper_profiles(packages, temporary):
                     raise RuntimeError(f"{profile} installed different {name} bytes")
             expect(tray.command("--exit"), 0, f"{profile} exit")
             tray.owner.wait(timeout=TIMEOUT)
-        wrong_device = "cpu" if profile == "SparkCUDA" else "cuda"
+        wrong_device = "cuda" if profile == "WhisperCppCPU" else "cpu"
         check_rejected_setup(
             tray, dict(tray.env, STT_DEVICE=wrong_device), b"STT_DEVICE conflicts"
         )
@@ -360,13 +361,18 @@ def check_whisper_profiles(packages, temporary):
             tray, dict(tray.env, STT_BACKEND="faster-whisper"), b"STT_BACKEND conflicts"
         )
         check_output(tray)
-    if not arm:
+    if arm:
+        check_rejected_install(
+            stt, "WhisperCppVulkan", temporary / "Vulkan rejected", b"requires Windows x64 Python"
+        )
+    else:
         check_rejected_install(
             stt, "SparkCUDA", temporary / "Spark rejected", b"requires native Windows ARM64 Python"
         )
     (stt / "ggml-silero-v6.2.0.bin").write_bytes(b"damaged model")
     rejected_dest = temporary / "invalid VAD"
     check_rejected_install(stt, "WhisperCppCPU", rejected_dest, b"failed SHA-256 verification")
+    check_rejected_install(stt, "WhisperCppVulkan", rejected_dest, b"failed SHA-256 verification")
     expect(rejected_dest.exists(), False, "damaged Silero VAD installer preflight")
 
 

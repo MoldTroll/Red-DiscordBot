@@ -9,6 +9,7 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -58,9 +59,8 @@ class Desktop(Tray):
             self.env.update(SMOKE_SETTING="TTS_TIMEOUT_SECONDS", SMOKE_EXPECTED="40")
         profile = "CPU" if role == "STT" else "Local"
         (self.directory / "voice-profile.txt").write_text(profile, encoding="ascii")
-        self.configure(patch)
-
         self.output = stack.enter_context((self.directory / "output.txt").open("wb"))
+        self.configure(patch)
         self.owner = self.launch("--tray" if role == "STT" else "--background", stack)
         self.generation()
         if role == "TTS":
@@ -121,6 +121,74 @@ class Desktop(Tray):
         cli(1, "--apply", path, "--expect", current)
         expect(cli(0, "--revision"), current, "stale or invalid edits preserve settings")
         self.check_private((self.directory / "voice-settings.json").read_bytes())
+        if self.directory.name == "STT":
+            self.exercise_vulkan(cli, current)
+
+    def exercise_vulkan(self, cli, revision):
+        # 파일이 없는 설치본과 확장 설치본을 구분한다. 대역 DLL은 로드하지 않는다.
+        config = self.directory / "voice-settings.json"
+        path = self.directory / "patch.json"
+        native = {"STT_BACKEND": "whisper.cpp", "STT_DEVICE": "vulkan"}
+        cpu = {"STT_BACKEND": "faster-whisper", "STT_DEVICE": "cpu"}
+        path.write_text(json.dumps(native), encoding="utf-8")
+        cli(1, "--apply", path, "--expect", revision)
+        for name in ("RedVoiceWhisper.dll", "whisper_cpp_backend.py", "ggml-silero-v6.2.0.bin"):
+            (self.directory / name).touch()
+        runtime = self.directory / "vulkan"
+        runtime.mkdir()
+        for name in ("whisper.dll", "ggml-base.dll", "ggml.dll", "ggml-cpu.dll", "ggml-small.bin"):
+            (runtime / name).touch()
+        cli(1, "--apply", path, "--expect", revision)
+        expect(cli(0, "--revision"), revision, "missing Vulkan DLL preserves CPU configuration")
+        (runtime / "ggml-vulkan.dll").touch()
+        image = self.exe.read_bytes()
+        offset = struct.unpack_from("<I", image, 0x3C)[0]
+        if struct.unpack_from("<H", image, offset + 4)[0] != 0x8664:
+            cli(1, "--apply", path, "--expect", revision)
+            return
+
+        first = cli(0, "--apply", path, "--expect", revision)
+        cli(0, "--check")
+        saved = json.loads(config.read_bytes())
+        expect(saved["STT_MODEL"], r"vulkan\ggml-small.bin", "installed model default")
+        expect(saved["STT_ALTERNATE_MODEL"], "model", "CPU model retained")
+        profile = self.directory / "voice-profile.txt"
+        profile.write_text("WhisperCppVulkan", encoding="ascii")
+        cli(0, "--check")
+        path.write_text(json.dumps(cpu), encoding="utf-8")
+        cli(1, "--apply", path, "--expect", first)
+        profile.write_text("CPU", encoding="ascii")
+        (runtime / "custom.bin").touch()
+        with self.mcp(write=True) as call:
+            settings = call("voice_settings")
+            expect(settings["values"]["STT_DEVICE"], "vulkan", "CLI and MCP see the same device")
+            expect("STT_COMPUTE_TYPE" in settings["values"], False, "no CTranslate2 type for Vulkan")
+            for key in ("STT_MODEL", "STT_ALTERNATE_MODEL", "STT_WHISPER_CPP_DIR"):
+                expect(settings["paths"][key] is True, True, "MCP hides model paths")
+                expect(key in settings["values"], False, "MCP omits private path values")
+            for invalid in ({"STT_BACKEND": "faster-whisper"}, {"STT_DEVICE": "cuda"}):
+                call("voice_apply", error=True, expected_revision=first, patch=invalid)
+            call("voice_apply", error=True, expected_revision=revision, patch=cpu)
+            current = first
+            for patch in ({"STT_MODEL": r"vulkan\custom.bin"}, cpu, native, cpu):
+                current = call("voice_apply", expected_revision=current, patch=patch)["revision"]
+            expect(call("voice_settings")["values"]["STT_COMPUTE_TYPE"], "int8", "return to INT8")
+            for device, precision, restored in (
+                ("cpu", "float32", "float32"),
+                ("cuda", "float16", "int8"),
+            ):
+                custom = {"STT_DEVICE": device, "STT_COMPUTE_TYPE": precision}
+                for patch in (custom, native, cpu):
+                    current = call("voice_apply", expected_revision=current, patch=patch)["revision"]
+                expect(call("voice_settings")["values"]["STT_COMPUTE_TYPE"], restored, "CPU type")
+            for patch in ({"STT_DEVICE": "cuda", "STT_COMPUTE_TYPE": "float16"}, {"STT_DEVICE": "cpu"}):
+                current = call("voice_apply", expected_revision=current, patch=patch)["revision"]
+            expect(call("voice_settings")["values"]["STT_COMPUTE_TYPE"], "int8", "CUDA to CPU")
+        cli(0, "--check")
+        saved = json.loads(config.read_bytes())
+        expect(saved["STT_MODEL"], "model", "CPU model restored")
+        expect(saved["STT_ALTERNATE_MODEL"], r"vulkan\custom.bin", "custom GGML model retained")
+        expect(saved["STT_CPU_THREADS"], "3", "switch preserves unrelated edits")
 
     def check_private(self, content):
         for marker in (self.token, self.env["MOCK_CONTENT"]):
@@ -181,6 +249,10 @@ class Desktop(Tray):
                 expected = {"voice_settings", "voice_validate", "voice_status"}
                 if write:
                     expected.update(("voice_apply", "voice_control", "voice_login"))
+                    if self.directory.name == "STT":
+                        tool = next(tool for tool in tools if tool["name"] == "voice_apply")
+                        fields = tool["inputSchema"]["properties"]["patch"]["properties"]
+                        expect("vulkan" in fields["STT_DEVICE"]["enum"], True, "MCP Vulkan schema")
                 expect({tool["name"] for tool in tools}, expected, "MCP permissions")
                 yield call
                 server.stdin.close()

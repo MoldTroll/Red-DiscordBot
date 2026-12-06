@@ -323,7 +323,10 @@ internal sealed class SettingsWindow : Window
     {
         try
         {
-            var patch = edits.Where(pair => saved.Values[pair.Key] != pair.Value).ToDictionary();
+            var before = new Dictionary<string, string>(saved.Values);
+            if (SpeechInput && before["STT_BACKEND"] != edits["STT_BACKEND"])
+                Settings.SwapModels(before, edits["STT_BACKEND"]);
+            var patch = edits.Where(pair => before[pair.Key] != pair.Value).ToDictionary();
             Load(Settings.Apply(saved.Revision, patch));
             Notice("저장했습니다. 서비스를 다시 시작하면 적용됩니다.");
             if (restartWorker) Act("restart");
@@ -468,23 +471,53 @@ internal sealed class SettingsWindow : Window
 
     private void Recognition(StackPanel card)
     {
+        var options = Settings.SttOptions();
+        Choice(card, "STT_DEVICE", "인식 엔진과 연산 장치",
+            options.Select(o => o.Device).ToArray(), options.Select(o => o.Label).ToArray(),
+            device => SelectRecognition(options.Single(o => o.Device == device)));
         bool native = edits["STT_BACKEND"] == "whisper.cpp";
         if (native)
         {
             Pick(card, "STT_MODEL", "whisper.cpp 모델 파일");
             Pick(card, "STT_WHISPER_CPP_DIR", "whisper.dll 폴더", true);
-            Field(card, "STT_DEVICE", "설치된 연산 장치", true);
+            if (edits["STT_DEVICE"] == "vulkan")
+                Hint(card, "다국어 GGML 모델과 ggml-vulkan.dll이 포함된 런타임을 선택하세요. " +
+                    "Vulkan GPU를 사용할 수 없으면 서비스가 시작되지 않습니다.");
         }
         else
         {
             Pick(card, "STT_MODEL", "Whisper 모델 폴더", true);
             Hint(card, "model.bin, config.json, tokenizer.json이 포함된 한국어 지원 모델을 선택하세요.");
+            if (!options.Any(o => o.Device == "vulkan"))
+                Hint(card, "Radeon (Vulkan)을 사용하려면 Windows x64용 whisper.cpp 확장 STT 설치본이 필요합니다.");
             card = Card();
-            Choice(card, "STT_DEVICE", "연산 장치", ["cpu", "cuda"], ["CPU", "NVIDIA CUDA"],
-                value => Edit("STT_COMPUTE_TYPE", value == "cpu" ? "int8" : "float16"));
             Choice(card, "STT_COMPUTE_TYPE", "연산 정밀도", Settings.ComputeTypes);
         }
         Field(card, "STT_CPU_THREADS", "CPU 스레드 수");
+    }
+
+    private void SelectRecognition(SttOption option)
+    {
+        bool fromNative = edits["STT_BACKEND"] == "whisper.cpp";
+        if (option.Backend != edits["STT_BACKEND"])
+        {
+            Settings.SwapModels(edits, option.Backend);
+            // 저장 전에 원래 엔진으로 돌아오면 자동으로 채운 경로도 원래대로 돌린다.
+            if (option.Backend == "faster-whisper" && saved.Values["STT_BACKEND"] == option.Backend)
+            {
+                if (saved.Values["STT_ALTERNATE_MODEL"] == "" && edits["STT_ALTERNATE_MODEL"] == Settings.VulkanModel)
+                    edits["STT_ALTERNATE_MODEL"] = "";
+                if (saved.Values["STT_WHISPER_CPP_DIR"] == "" && edits["STT_WHISPER_CPP_DIR"] == Settings.VulkanDirectory)
+                    edits["STT_WHISPER_CPP_DIR"] = "";
+            }
+            Edit("STT_BACKEND", option.Backend);
+        }
+        if (option.Backend == "faster-whisper")
+        {
+            string previous = fromNative ? edits["STT_COMPUTE_TYPE"] :
+                option.Device == saved.Values["STT_DEVICE"] ? saved.Values["STT_COMPUTE_TYPE"] : "";
+            Edit("STT_COMPUTE_TYPE", Settings.FasterComputeType(option.Device, previous));
+        }
     }
 
     private void Synthesis(StackPanel card)

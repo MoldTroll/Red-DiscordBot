@@ -35,7 +35,7 @@ Windows ARM64에서는 ARM64 CPython 3.11과 `requirements-stt-whispercpp.txt`�
 
 공식 b5454 Windows ARM64 CPU·CUDA ZIP은 **ARMv8.7-A 명령어를 지원하는 CPU**가 필요합니다. 두 배포본 모두 호스트 코드를 `-march=armv8.7-a`로 빌드합니다. [b5454 CPU 설정](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm.cmake#L12) · [같은 설정을 사용하는 CUDA 도구 모음](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm-cuda.cmake#L1)
 
-아래 파일에서 **대상에 맞는 ZIP 하나와 다국어 모델 하나**를 받습니다. 어댑터의 C API 기준은 whisper.cpp `b5454`의 커밋 `d1be6fde11ac6e0407606b4e42fe72d34add8037`입니다. `b5907`은 ARM64 CUDA 13.5 배포이므로 교체할 때 어댑터 ABI와 드라이버를 다시 검증해야 합니다. [b5454 공식 자산 및 해시](https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/b5454) · [b5907 공식 릴리스](https://github.com/ggml-org/whisper.cpp/releases/tag/b5907)
+CPU·CUDA는 아래에서 **대상에 맞는 ZIP 하나와 다국어 모델 하나**를 받습니다. Vulkan은 다국어 모델을 받고 [런타임을 직접 빌드](#radeon-vulkan-런타임)합니다. 어댑터의 C API 기준은 whisper.cpp `b5454`의 커밋 `d1be6fde11ac6e0407606b4e42fe72d34add8037`입니다. 다른 버전으로 교체할 때는 어댑터 ABI와 드라이버를 다시 검증해야 합니다. [b5454 공식 자산 및 해시](https://api.github.com/repos/ggml-org/whisper.cpp/releases/tags/b5454)
 
 | 대상 | 공식 다운로드 | SHA-256 |
 | --- | --- | --- |
@@ -43,6 +43,7 @@ Windows ARM64에서는 ARM64 CPython 3.11과 `requirements-stt-whispercpp.txt`�
 | WhisperCppCPU · ARM64 | [whisper-bin-win-cpu-arm64.zip](https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-win-cpu-arm64.zip) | `28c37e7b598c3d9bbfef94f3bd67f2ee6f12b7c86f3da5edcf5e4308d615ff6d` |
 | WhisperCppCPU · x64 | [whisper-bin-x64.zip](https://github.com/ggml-org/whisper.cpp/releases/download/b5454/whisper-bin-x64.zip) | `6ba69e3482d7826214f90a6a9c84ca07782aec1e1d0c6a7c30c994fd5d816ccb` |
 | 공통 · 다국어 tiny | [ggml-tiny.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.bin) | `be07e048e1e599ad46341c8d2a135645097a538221678b7acdd1b1919c6e1b21` |
+| 공통 · 다국어 small | [ggml-small.bin](https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.bin) | `1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b` |
 
 설치 전에 두 파일 모두 `Get-FileHash -Algorithm SHA256` 결과를 위 표와 대조합니다. 일치하는 ZIP을 **빈 전용 디렉터리**에 풀고 `Release` 폴더를 그대로 유지하세요. 모델 파일과 DLL 폴더는 배포 담당자만 수정할 수 있도록 권한을 설정합니다. x64 CPU는 명령어 집합별 `ggml-cpu-*.dll`, ARM64는 `ggml-cpu.dll`와 `libomp140.aarch64.dll`을 사용합니다. CUDA 13.4 ZIP에는 `ggml-cuda.dll`, cuBLAS 13, cuBLASLt 13, CUDA Runtime 13이 함께 들어 있습니다. 워커는 별도의 whisper-server를 기동하지 않습니다.
 
@@ -75,6 +76,25 @@ $env:STT_WHISPER_CPP_BRIDGE = (Resolve-Path ../RedVoiceSTT/RedVoiceWhisper-arm64
 .\.venv-stt\Scripts\python.exe -B tools/voice_services/service_stt.py
 ```
 
+### Radeon Vulkan 런타임
+
+Windows x64에서 `vulkaninfo --summary`로 드라이버와 장치를 확인합니다. 장치가 여러 개이면 whisper.cpp가 열거한 첫 번째 Vulkan 장치(`Vulkan0`)를 사용합니다. GPU에 모델 가중치를 할당하고 해당 백엔드로 워밍업까지 성공해야 포트가 열립니다. CPU로 자동 전환하지 않습니다. 음성 감지에는 CPU를 사용합니다.
+
+b5454는 Windows x64 Vulkan ZIP을 제공하지 않습니다. Visual Studio C++ x64 개발자 PowerShell에서 Git, CMake, Ninja, Vulkan SDK(`glslc`)가 실행 경로에 있는지 확인하세요. 아래 명령은 **배포할 PC**에서 저장소 밖의 빈 작업 폴더를 기준으로 실행합니다. 빌드에 커밋 정보가 포함되어야 하므로 Git 체크아웃을 사용합니다.
+
+```powershell
+git clone --depth 1 --branch b5454 https://github.com/ggml-org/whisper.cpp.git src
+if ($LASTEXITCODE -ne 0 -or (git -C src rev-parse HEAD) -ne 'd1be6fde11ac6e0407606b4e42fe72d34add8037') { throw 'Unexpected source' }
+cmake -G Ninja -S src -B build -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=ON -DGGML_NATIVE=ON -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_BUILD_EXAMPLES=ON -DCMAKE_C_FLAGS=/utf-8 -DCMAKE_CXX_FLAGS=/utf-8
+if ($LASTEXITCODE -ne 0) { throw 'Configure failed' }
+cmake --build build --target whisper-cli --parallel 4
+if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+```
+
+`build/bin`에서 `whisper.dll`, `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`, `ggml-vulkan.dll`을 빈 전용 폴더에 복사합니다. 다른 빌드의 DLL을 섞지 마세요. 빌드한 파일의 SHA-256을 기록하고 폴더 쓰기 권한을 제한하세요. 버전과 커밋 검사는 DLL의 출처를 보증하지 않습니다. 모델 해시를 위 표와 대조합니다.
+
+독립 CLI에서는 위 예제에서 `STT_DEVICE=vulkan`, `STT_WHISPER_CPP_DIR`에 이 전용 폴더, `STT_WHISPER_CPP_BRIDGE`에 확장 ZIP의 `RedVoiceWhisper-x64.dll` 절대 경로, `STT_MODEL`에 `ggml-small.bin` 경로를 지정합니다. 트레이에서는 [CPU와 Vulkan 전환 절차](WINDOWS.md#cpu와-radeon-vulkan-전환)를 따릅니다.
+
 ## 인증과 실행
 
 배포 담당자가 STT 전용 토큰 파일을 준비하고 워커와 호출자에게 각 환경에서 읽을 수 있는 **파일 경로**를 전달합니다. 파일 접근 권한은 배포 담당자와 해당 서비스 계정으로 한정하세요. 아래는 저장소 루트를 기준으로 한 가상의 모델·비밀 파일 경로입니다. 비밀 파일은 작업 트리 밖에 둡니다.
@@ -87,9 +107,9 @@ $env:STT_WHISPER_CPP_BRIDGE = (Resolve-Path ../RedVoiceSTT/RedVoiceWhisper-arm64
 | `VOICE_PORT` | `8765` | STT 전용 TCP 포트 |
 | `STT_BACKEND` | `faster-whisper` | `faster-whisper` 또는 Windows용 `whisper.cpp` |
 | `STT_MODEL` | 필수 | faster-whisper는 로컬 CTranslate2 모델 디렉터리, whisper.cpp는 로컬 다국어 GGML 모델 파일 |
-| `STT_WHISPER_CPP_DIR` | whisper.cpp 필수 | 고정한 공식 ZIP에서 `whisper.dll`이 들어 있는 `Release` 디렉터리 |
+| `STT_WHISPER_CPP_DIR` | whisper.cpp 필수 | 공식 ZIP의 `Release` 또는 직접 빌드한 Vulkan DLL 전용 디렉터리 |
 | `STT_WHISPER_CPP_BRIDGE` | whisper.cpp 필수 | 같은 아키텍처의 RedVoiceWhisper 어댑터 DLL 절대 경로. 새 트레이 프로필은 자동 지정 |
-| `STT_DEVICE` | `cpu` | `cpu` 또는 `cuda` |
+| `STT_DEVICE` | `cpu` | `cpu`, `cuda` 또는 Windows x64 whisper.cpp 전용 `vulkan` |
 | `STT_COMPUTE_TYPE` | CPU `int8`, CUDA `float16` | faster-whisper에서 사용할 CTranslate2 연산 형식 |
 | `STT_CPU_THREADS` | `2` | 추론 작업당 CPU 스레드 수 |
 | `STT_MAX_CONCURRENCY` | `1` | 업로드·대기·추론을 포함해 워커가 한 번에 수락할 요청 수 |

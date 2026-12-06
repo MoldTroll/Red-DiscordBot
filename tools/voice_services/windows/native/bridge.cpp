@@ -10,12 +10,17 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
+// stt_open_v2의 기존 장치 번호 0과 1은 이전 워커와 호환된다.
+enum Device { cpu = 0, cuda = 1, vulkan = 2 };
+
 struct BackendStatus {
-    bool cuda_weights = false;
-    bool cuda_backend = false;
+    const char *gpu = nullptr;
+    bool gpu_weights = false;
+    bool gpu_backend = false;
     bool failed = false;
 };
 
@@ -24,21 +29,45 @@ struct BackendStatus {
 thread_local BackendStatus status;
 
 void discard_log(ggml_log_level level, const char *message, void *) {
-    float size_mb = 0;
-    if (sscanf_s(message, "whisper_model_load: CUDA0 total size = %f", &size_mb) == 1 && size_mb > 0) {
-        status.cuda_weights = true;
-    } else if (std::strcmp(message, "whisper_backend_init_gpu: using CUDA0 backend\n") == 0) {
-        status.cuda_backend = true;
-    } else if (level == GGML_LOG_LEVEL_ERROR ||
-               std::strstr(message, ": WARN no tensors loaded from model file - assuming empty model for testing\n")) {
+    if (level == GGML_LOG_LEVEL_ERROR ||
+        std::strstr(message, ": WARN no tensors loaded from model file - assuming empty model for testing\n")) {
         status.failed = true;
+    }
+    if (!status.gpu) return;
+    char name[32];
+    float size_mb = 0;
+    if (sscanf_s(message, "whisper_model_load: %31s total size = %f", name, 32u, &size_mb) == 2 &&
+        std::strcmp(name, status.gpu) == 0 && size_mb > 0) {
+        status.gpu_weights = true;
+    } else if (sscanf_s(message, "whisper_backend_init_gpu: using %31s", name, 32u) == 1) {
+        if (std::strcmp(name, status.gpu) == 0) status.gpu_backend = true;
+        else status.failed = true;
     }
 }
 
-bool load_backends(bool cuda) {
+bool pinned_vulkan_build() {
+#if defined(_M_X64)
+    // 소스 빌드의 -dev 버전만으로는 구조체 ABI를 구분할 수 없다.
+    // 기존 CPU·CUDA 배포본에는 심볼 의존성을 추가하지 않는다.
+    const HMODULE base = GetModuleHandleW(L"ggml-base.dll");
+    if (!base) return false;
+    const auto commit = reinterpret_cast<decltype(&ggml_commit)>(GetProcAddress(base, "ggml_commit"));
+    const char *id = commit ? commit() : nullptr;
+    if (!id) return false;
+    const std::string_view hash(id);
+    constexpr std::string_view pinned("d1be6fde11ac6e0407606b4e42fe72d34add8037");
+    return hash.size() >= 7 && pinned.substr(0, hash.size()) == hash;
+#else
+    return false;
+#endif
+}
+
+bool load_backends(int device, const char *gpu) {
+    const std::string_view version(whisper_version());
+    if (version != "1.9.5" && !(device == vulkan && version == "1.9.5-dev")) return false;
+    if (device == vulkan && !pinned_vulkan_build()) return false;
     size_t path_length = 0;
-    if (std::strcmp(whisper_version(), "1.9.5") != 0 ||
-        getenv_s(&path_length, nullptr, 0, "GGML_BACKEND_PATH") != 0 || path_length != 0) {
+    if (getenv_s(&path_length, nullptr, 0, "GGML_BACKEND_PATH") != 0 || path_length != 0) {
         return false;
     }
     // ggml이 플러그인을 LoadLibraryW로 열 때도 시스템과 등록한 DLL 폴더만 사용한다.
@@ -55,7 +84,7 @@ bool load_backends(bool cuda) {
     whisper_log_set(discard_log, nullptr);
     ggml_backend_load_all_from_path(directory.c_str());
     return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU) &&
-           (!cuda || ggml_backend_dev_by_name("CUDA0"));
+           (!gpu || ggml_backend_dev_by_name(gpu));
 }
 
 struct Session {
@@ -111,17 +140,19 @@ int speech_segments(Session &session, const std::vector<float> &audio) {
 }
 
 extern "C" __declspec(dllexport) void *stt_open_v2(
-        const wchar_t *path, const wchar_t *vad_path, int cuda, int threads) noexcept {
+        const wchar_t *path, const wchar_t *vad_path, int device, int threads) noexcept {
     try {
-        if (!path || !vad_path || (cuda != 0 && cuda != 1) || threads < 1 || !load_backends(cuda != 0)) return nullptr;
+        if (!path || !vad_path || device < cpu || device > vulkan || threads < 1) return nullptr;
+        const char *gpu = device == vulkan ? "Vulkan0" : device == cuda ? "CUDA0" : nullptr;
+        if (!load_backends(device, gpu)) return nullptr;
         auto session = std::make_unique<Session>();
-        status = {};
+        status = {gpu};
         auto model_params = whisper_context_default_params();
-        model_params.use_gpu = cuda != 0;
+        model_params.use_gpu = gpu != nullptr;
         model_params.gpu_device = 0;
         session->context.reset(load_model(path, model_params, whisper_init_with_params, whisper_free));
         if (!session->context || !whisper_is_multilingual(session->context.get()) || status.failed ||
-            (cuda && !(status.cuda_weights && status.cuda_backend))) return nullptr;
+            (gpu && !(status.gpu_weights && status.gpu_backend))) return nullptr;
         auto vad_params = whisper_vad_default_context_params();
         vad_params.use_gpu = false;
         vad_params.n_threads = threads;

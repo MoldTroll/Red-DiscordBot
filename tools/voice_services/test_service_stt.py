@@ -572,6 +572,65 @@ class TestWhisperCppBackend(unittest.IsolatedAsyncioTestCase):
         self.dll.stt_transcribe.assert_not_called()
         self.windows.add_dll_directory.return_value.close.assert_called_once_with()
 
+    def enable_vulkan(self):
+        os.environ["STT_DEVICE"] = "vulkan"
+        self.enterContext(patch("service_stt.sysconfig.get_platform", return_value="win-amd64"))
+        for name in ("ggml.dll", "ggml-base.dll", "ggml-vulkan.dll", "ggml-cpu.dll"):
+            (self.runtime / name).touch()
+        self.vad.touch()
+
+    def test_vulkan_requires_whisper_cpp_on_windows_x64_and_a_vulkan_runtime(self):
+        self.enable_vulkan()
+        with patch.dict(os.environ, STT_BACKEND="faster-whisper"):
+            with self.assertRaisesRegex(ValueError, "STT_DEVICE"):
+                Config.from_env()
+        for platform in ("win-arm64", "win32", "linux-x86_64"):
+            with patch("service_stt.sysconfig.get_platform", return_value=platform):
+                with self.assertRaisesRegex(ValueError, "Windows x64"):
+                    Config.from_env()
+        self.vad.unlink()
+        with self.assertRaisesRegex(ValueError, "ggml-silero"):
+            Config.from_env()
+        self.vad.touch()
+        for name in ("whisper.dll", "ggml.dll", "ggml-base.dll", "ggml-vulkan.dll"):
+            with self.subTest(missing=name):
+                (self.runtime / name).unlink()
+                with self.assertRaisesRegex(ValueError, name):
+                    Config.from_env()
+                (self.runtime / name).touch()
+        self.load_dll.assert_not_called()
+
+    def test_vulkan_accepts_generic_or_instruction_set_specific_cpu_dll_for_vad(self):
+        self.enable_vulkan()
+        self.assertEqual(Config.from_env().device, "vulkan")
+        (self.runtime / "ggml-cpu.dll").unlink()
+        (self.runtime / "ggml-cpu-empty.dll").mkdir()
+        with self.assertRaisesRegex(ValueError, "ggml-cpu"):
+            Config.from_env()
+        (self.runtime / "ggml-cpu-haswell.dll").touch()
+        self.assertEqual(Config.from_env().device, "vulkan")
+        self.load_dll.assert_not_called()
+
+    def test_vulkan_probes_the_requested_device_and_reuses_the_model(self):
+        self.enable_vulkan()
+        os.environ.update(GGML_VK_PERF_LOGGER="1", STT_CPU_THREADS="8")
+        transcribe = load_transcriber(Config.from_env())
+        self.addCleanup(transcribe.close)
+        self.assertNotIn("GGML_VK_PERF_LOGGER", os.environ)
+        self.dll.stt_transcribe.side_effect = ["안녕하세요".encode(), b""]
+        self.assertEqual(transcribe(PCM), "안녕하세요")
+        self.assertEqual(transcribe(PCM), "")
+        self.dll.stt_open_v2.assert_called_once_with(str(self.model), str(self.vad), 2, 8)
+
+    def test_vulkan_probe_failure_aborts_without_retrying_on_cpu(self):
+        self.enable_vulkan()
+        self.dll.stt_open_v2.return_value = None
+        with self.assertRaisesRegex(RuntimeError, "vulkan warm-up failed"):
+            load_transcriber(Config.from_env())
+        self.dll.stt_open_v2.assert_called_once_with(str(self.model), str(self.vad), 2, 2)
+        self.dll.stt_transcribe.assert_not_called()
+        self.windows.add_dll_directory.return_value.close.assert_called_once_with()
+
     def test_close_waits_for_inference_even_if_the_http_client_has_gone_away(self):
         transcribe = load_transcriber(Config.from_env())
         self.addCleanup(transcribe.close)

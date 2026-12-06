@@ -7,7 +7,20 @@ namespace RedVoiceTray;
 internal static class Mcp
 {
     private static bool IsPath(string key) =>
-        key.EndsWith("_FILE", StringComparison.Ordinal) || key is "STT_MODEL" or "STT_WHISPER_CPP_DIR" or "HF_HOME";
+        key.EndsWith("_FILE", StringComparison.Ordinal) ||
+        key is "STT_MODEL" or "STT_ALTERNATE_MODEL" or "STT_WHISPER_CPP_DIR" or "HF_HOME";
+
+    private static object SettingSchema(string key) => key switch
+    {
+        "STT_BACKEND" => new { type = "string", @enum = new[] { "faster-whisper", "whisper.cpp" },
+            description = "엔진을 바꿀 때 STT_DEVICE도 함께 지정하세요. 기존 모델 경로는 STT_ALTERNATE_MODEL에 보관합니다." },
+        "STT_DEVICE" => new { type = "string", @enum = new[] { "cpu", "cuda", "vulkan" },
+            description = "vulkan은 Windows x64용 whisper.cpp 확장 STT 설치본에서만 사용할 수 있습니다." },
+        "STT_MODEL" => new { type = "string", description = "사용할 로컬 모델 폴더(faster-whisper) 또는 GGML 파일(whisper.cpp)" },
+        "STT_ALTERNATE_MODEL" => new { type = "string", description = "다른 엔진의 로컬 모델 경로. 엔진 전환 시 STT_MODEL과 교환합니다." },
+        "STT_WHISPER_CPP_DIR" => new { type = "string", description = "whisper.dll이 있는 로컬 폴더. Vulkan에는 ggml-vulkan.dll도 필요합니다." },
+        _ => new { type = "string", description = IsPath(key) ? "로컬 경로" : key }
+    };
 
     private static List<Tool> Tools(bool write)
     {
@@ -47,11 +60,7 @@ internal static class Mcp
             {
                 type = "object",
                 minProperties = 1,
-                properties = Settings.Keys.ToDictionary(key => key, key => new
-                {
-                    type = "string",
-                    description = IsPath(key) ? "로컬 경로" : key
-                }),
+                properties = Settings.Keys.ToDictionary(key => key, SettingSchema),
                 additionalProperties = false
             }
         });

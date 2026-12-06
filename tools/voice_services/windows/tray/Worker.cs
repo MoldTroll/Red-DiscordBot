@@ -173,11 +173,12 @@ namespace RedVoiceTray
             if (!File.Exists(path)) return;
             string profile = File.ReadAllText(path).Trim().ToLowerInvariant();
 #if STT
-            if (profile == "whispercppcpu" || profile == "sparkcuda")
+            if (profile == "whispercppcpu" || profile == "whispercppvulkan" || profile == "sparkcuda")
             {
                 bool spark = profile == "sparkcuda";
+                string device = spark ? "cuda" : profile == "whispercppvulkan" ? "vulkan" : "cpu";
                 RequireProfileValue(environment, "STT_BACKEND", "whisper.cpp");
-                RequireProfileValue(environment, "STT_DEVICE", spark ? "cuda" : "cpu");
+                RequireProfileValue(environment, "STT_DEVICE", device);
                 string bridge = Path.Combine(dir, spark ? "RedVoiceWhisper-arm64.dll" : "RedVoiceWhisper.dll");
                 if (!File.Exists(bridge)) throw new SetupError("Install the matching whisper.cpp profile");
                 environment["STT_WHISPER_CPP_BRIDGE"] = bridge;

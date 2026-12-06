@@ -21,6 +21,23 @@ Windows 10 빌드 19041 이상 또는 해당 빌드 이상의 Windows Server 데
 3. **서비스 설정**에서 처리 한도를 설정한 뒤 **저장 후 재시작**을 누릅니다. **저장**만 누르면 다음 워커 시작 때 적용됩니다. **Windows 로그인 시 트레이 실행**은 선택 즉시 현재 사용자에게 적용됩니다.
 4. 창을 닫으면 알림 영역에서 계속 실행됩니다. 아이콘을 클릭하면 설정을 열고, 우클릭하면 시작·중지·재시작·종료 메뉴를 엽니다. 아이콘이 보이지 않으면 작업 표시줄의 숨겨진 아이콘을 확인합니다.
 
+### CPU와 Radeon Vulkan 전환
+
+Windows x64에서 `-WinUI -Role STT -WithWhisperCpp`로 빌드한 확장 ZIP을 풀고 `-Profile CPU`로 설치합니다. 이 설치본은 faster-whisper를 기본으로 사용하면서 Vulkan용 어댑터와 음성 감지 모델도 갖춥니다. 기존 설치본을 교체할 때는 새 폴더에 설치하고, 설정 파일의 상대 경로와 권한을 확인하세요. 설치 파일만 준비하는 동안에는 기존 워커를 변경할 필요가 없습니다.
+
+1. [Vulkan 런타임 빌드 및 모델 검증](README-stt.md#radeon-vulkan-런타임)을 마친 뒤 설치 루트의 `vulkan` 폴더에 DLL 다섯 개와 `ggml-small.bin`을 둡니다. 다른 위치도 설정 창에서 지정할 수 있습니다. 기존 트레이와 부팅 작업의 `--background` 제어기를 새 버전으로 실행하고 MCP 클라이언트도 다시 연결하세요. 이전 제어기는 새 설정을 읽을 수 없습니다.
+2. **음성 인식 → 인식 엔진과 연산 장치 → whisper.cpp · Radeon (Vulkan)**을 선택합니다. GGML 파일과 런타임 폴더를 확인합니다. 이 엔진의 가중치 정밀도는 모델 파일에 따라 달라집니다.
+3. **저장 후 재시작**을 누르고 정상 동작을 확인합니다. GPU 초기화가 실패하면 CPU를 직접 선택하고 다시 시작하세요. 기존 faster-whisper 모델 폴더와 연산 정밀도는 유지됩니다.
+
+CLI의 `--apply` 파일과 MCP의 `voice_apply.patch`에는 아래와 같이 엔진과 장치를 함께 지정합니다. [버전 확인, 검증 및 재시작 절차](#cli와-로컬-mcp)를 따릅니다.
+
+| 전환 대상 | 변경할 설정 |
+| --- | --- |
+| Radeon Vulkan | `{"STT_BACKEND":"whisper.cpp","STT_DEVICE":"vulkan"}` |
+| CPU INT8 | `{"STT_BACKEND":"faster-whisper","STT_DEVICE":"cpu","STT_COMPUTE_TYPE":"int8"}` |
+
+처음 Vulkan을 선택하면 `vulkan/ggml-small.bin`과 `vulkan`을 제안합니다. 다른 위치를 쓰려면 같은 변경에 `STT_MODEL`과 `STT_WHISPER_CPP_DIR`을 포함합니다. 엔진을 바꿀 때 이전 모델 경로는 `STT_ALTERNATE_MODEL`에 저장합니다. MCP는 경로의 지정 여부만 반환합니다. 기본 ZIP과 기존 .NET Framework 트레이에서는 이 전환 메뉴를 제공하지 않습니다.
+
 ### STT 공용 전사 임시 기록
 
 WinUI STT 설치기는 로컬 제어와 파일 권한 검사에 필요한 Windows용 pywin32 wheel을 설치합니다. **기본 상태는 꺼짐**입니다. 먼저 [STT 워커와 봇을 함께 업데이트](README-stt.md#구버전에서-전환하기)하세요. 봇의 참여 메뉴에서 화자 본인이 원문 기록을 따로 허용한 발화만 기록합니다. 호출명이 없는 발화와 다른 봇·채널에서 별도로 동의한 발화도 포함될 수 있으므로 시험 참여자와 시간을 정하고 시작하세요. 트레이에서 **10분 기록 시작**을 확인하면 남은 시간이 표시됩니다. **전사 기록 중지**를 누르면 즉시 중지합니다. 중복 시작으로 시간이 연장되지 않습니다. 600초가 지나거나 워커를 중지·재시작하면 꺼집니다.
@@ -98,6 +115,7 @@ ZIP을 풀고 `Install-VoiceTray.ps1`이 있는 디렉터리에서 실행합니�
 | 프로필 | 준비 사항 |
 | --- | --- |
 | STT `CPU` | x64 Visual C++ 런타임과 한국어를 지원하는 로컬 CTranslate2 Whisper 모델을 준비합니다. `STT_MODEL`에 `model.bin`, `config.json`, `tokenizer.json`이 들어 있는 폴더를 지정합니다. |
+| STT `WhisperCppVulkan` | Vulkan 전용 설치입니다. 확장 ZIP, Windows x64 CPython 3.11, VC++ 런타임, Vulkan 드라이버, [b5454 Vulkan DLL과 다국어 GGML 모델](README-stt.md#radeon-vulkan-런타임)을 준비합니다. CPU INT8과 전환하려면 WinUI 확장 ZIP의 `CPU` 프로필을 사용합니다. |
 | STT `CUDA` | CTranslate2 4.9.1 Windows x64 wheel을 GPU에서 실행하려면 호환 NVIDIA 드라이버, CUDA 12.8의 cuBLAS 12, x64 Visual C++ 런타임이 필요합니다. cuBLAS DLL을 워커의 `PATH`에서 찾을 수 있어야 합니다. 모델 형식은 CPU와 같습니다. [고정된 wheel의 GPU 요구 사항](README-stt.md) |
 | STT `WhisperCppCPU` | 확장 ZIP, 대상 아키텍처의 64비트 CPython 3.11, VC++ 런타임, 공식 b5454 CPU ZIP(x64 또는 ARM64), 다국어 GGML 모델 파일을 준비합니다. ARM64 ZIP은 ARMv8.7-A 명령어를 지원하는 CPU가 필요합니다. [b5454 CPU 빌드 설정](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm.cmake#L12) |
 | STT `SparkCUDA` | ARMv8.7-A 명령어를 지원하는 CPU, 확장 ZIP, ARM64 CPython 3.11, ARM64 VC++ 런타임, RTX Spark 드라이버 616.41 이상, 공식 b5454 Windows ARM64 CUDA 13.4 ZIP 및 다국어 GGML 모델 파일을 준비합니다. [b5454 CUDA 도구 모음](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm-cuda.cmake#L1) |
@@ -116,7 +134,7 @@ sox --version
 .\Install-VoiceTray.ps1 -Destination $destination -Profile Local -UseExistingVenv
 ```
 
-설치 프로필은 EXE 옆 `voice-profile.txt`에 기록됩니다. 기존 CPU/CUDA는 `STT_DEVICE=cpu/cuda`, CLOVA/Local은 `TTS_BACKEND=clova/qwen`을 전달하며 같은 변수를 실행 셸에서 지정하면 그 값을 사용합니다. WhisperCppCPU·SparkCUDA는 프로필에서 `STT_BACKEND=whisper.cpp`와 대상 장치를 정합니다. 상속된 환경에서 모순되는 백엔드나 장치를 지정하면 기동이 실패합니다.
+설치 프로필은 설치 루트의 `voice-profile.txt`에 기록됩니다. 기존 .NET Framework 트레이에서 CPU/CUDA는 `STT_DEVICE=cpu/cuda`, CLOVA/Local은 `TTS_BACKEND=clova/qwen`을 전달하며 같은 변수를 실행 셸에서 지정하면 그 값을 사용합니다. WhisperCppCPU·WhisperCppVulkan·SparkCUDA는 프로필에서 `STT_BACKEND=whisper.cpp`와 대상 장치를 정합니다. `STT_MODEL`과 `STT_WHISPER_CPP_DIR`은 실행 환경에 지정하세요. 프로필과 모순되는 백엔드나 장치를 지정하면 기동이 실패합니다.
 
 ### RTX Spark 설치와 시작
 
