@@ -133,6 +133,33 @@ def encoded_reply(text):
     ).encode()
 
 
+async def test_explicit_chat_effort_is_model_bound_and_not_billed_as_lookup(chat, monkeypatch):
+    cog = chat.cog
+    path = cog.directory / "voicechat.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["model"] = model = "gpt-6.1-terra"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    reserve = MagicMock(wraps=cog._budget.reserve)
+    monkeypatch.setattr(cog._budget, "reserve", reserve)
+    for override, effort in (
+        ({"model": model, "effort": "high"}, "high"),
+        ({"model": model, "effort": "none"}, "none"),
+        ({"model": "gpt-6-sol", "effort": "high"}, None),
+        (None, None),
+    ):
+        await cog.config.chat_effort_override.set(override)
+        chat.request.reset_mock()
+        await cog._text.handle(chat.message(f"{MENTION} 오늘 롤에서 승급했어"))
+        chat.request.assert_awaited_once()
+        body = chat.request.await_args.kwargs["json"]
+        assert body["model"] == model
+        assert body.get("reasoning") == ({"effort": effort} if effort is not None else None)
+        assert body["max_output_tokens"] == (4096 if effort == "high" else 200)
+        assert len(reserve.call_args.args) == 3
+        assert reserve.call_args.args[2] == body["max_output_tokens"]
+
+
 async def test_character_profile_worker_independence_and_shared_reservation(chat):
     cog = chat.cog
     ask = cog._text.handle

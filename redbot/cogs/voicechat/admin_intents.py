@@ -15,9 +15,25 @@ _LOOKUP = r"(?:(?:웹 *)?검색|(?:(?:공지|정보) *)?조회)"
 _DAY = r"(?:일일|하루)"
 _TOGGLE_INFO = r"설정|기능|상태|(?:허용|사용|활성화) *여부"
 _TOGGLES = {"allowed", "embeds", "web", "official"}
+_MODEL = r"(?:모델|모형)"
+_EFFORT = r"(?:추론 *(?:강도|수준|노력|깊이|레벨)|생각의? *(?:깊이|수준))"
+_CHAT = r"(?:(?:일반 *)?(?:채팅(?: *대화)?|대화)|일반)"
+_SUMMARY = r"(?:(?:(?:웹 *)?검색|(?:공식 *)?공지(?: *조회)?|정보 *조회)(?: *요약)?|(?:조회 *)?요약)"
+_FOLLOWUP = r"(?:(?:그럼|그러면) +)?(?:(?:너는?|너의|네) +)?(?:(?:현재|지금) +)?"
+_JOIN = r" *(?:과|와|이?랑|하고|및|의|[,·/]|그리고)? *"
+_MODEL_EFFORT = rf"(?:{_MODEL}{_JOIN}{_EFFORT}|{_EFFORT}{_JOIN}{_MODEL})"
+_AVAILABLE = r"(?:(?:쓸|사용할|설정할|선택할) *수 *있는|(?:(?:사용|설정|선택|지원) *)?가능한|지원(?:하는|되는)?)"
+_LIST = r"(?:목록|종류|리스트|옵션)"
+_MODEL_OPTIONS = rf"(?:{_MODEL_EFFORT}|{_MODEL}|{_EFFORT})"
 _TOPICS = {
     "guilds": r"(?:참여한 *|가입한 *)?서버 *목록",
-    "status": r"(?:전체 *|모든 *|서버 *)?(?:설정|상태)",
+    "available_models": (
+        rf"{_FOLLOWUP}(?:(?:{_CHAT}|{_SUMMARY})(?:에서|용|의)? *)?"
+        rf"(?:(?:{_AVAILABLE} *)?{_MODEL} *별로? *(?:{_AVAILABLE} *)?{_EFFORT}(?: *{_LIST})?"
+        rf"|{_AVAILABLE} *(?:(?:{_CHAT}|{_SUMMARY}) *)?{_MODEL_OPTIONS}(?: *{_LIST})?"
+        rf"|{_MODEL_OPTIONS} *{_LIST})"
+    ),
+    "status": r"(?:(?:전체|전역|모든|서버) *)?(?:설정|상태)",
     "prefix": r"(?:명령어? *)?(?:접두사|프리픽스)",
     "nickname": r"(?:서버 *)?(?:별명|닉네임)",
     "embeds": r"임베드(?: *(?:응답|출력|사용))?",
@@ -26,13 +42,14 @@ _TOPICS = {
     "audience": r"(?:음성 *(?:대화 *)?)?참여 *(?:범위|대상)",
     "history": r"(?:텍스트 *(?:대화 *)?|대화 *)기록(?: *(?:한도|설정))?",
     "chat_model": (
-        r"(?:(?:너는?|너의|네) +)?(?:(?:현재|지금) +)?"
-        r"(?:(?:일반 *)?(?:채팅 *(?:대화 *)?|대화 *)|(?:무슨|어떤) *)(?:모델|모형)"
+        rf"{_FOLLOWUP}"
+        rf"(?:(?:{_CHAT}의? *)?(?:{_MODEL_EFFORT}|(?:무슨 *|어떤 *)?{_MODEL})"
+        rf"|{_CHAT}의? *{_EFFORT})"
     ),
     "allowed": r"(?:대화|보이스챗|VoiceChat)(?: *허용 *여부)?",
     "daily": rf"(?:{_DAY} *(?:{_LOOKUP} *)?|{_LOOKUP} *{_DAY} *)(?:횟수 *)?(?:한도|제한|상한)",
-    "model": rf"(?:{_LOOKUP} *)?요약 *(?:모델|모형)",
-    "effort": rf"(?:(?:{_LOOKUP} *)?요약 *)?추론 *(?:강도|수준|노력)",
+    "model": rf"{_FOLLOWUP}{_SUMMARY}의? *(?:{_MODEL_EFFORT}|{_MODEL})",
+    "effort": rf"{_FOLLOWUP}(?:{_SUMMARY}의? *)?{_EFFORT}",
     "provider": r"(?:웹 *)?검색 *(?:엔진|제공자)",
     "web": rf"웹 *검색(?: *(?:{_TOGGLE_INFO}))?",
     "official": rf"공식 *공지(?: *(?:조회|검색))?(?: *(?:{_TOGGLE_INFO}))?",
@@ -45,7 +62,8 @@ _INTRO = re.compile(r"^(?:(?:현재|지금|봇의?) +)+")
 _PLEASE = r"(?: *(?:줘요?|주세요|주실래요|줄래요?))?"
 _CHANGE = rf"(?:좀 *)?(?:바꿔|설정해|변경해|해){_PLEASE}"
 _QUERY = (
-    rf"(?:(?:현재|지금|좀) *)?(?:(?:알려|보여|확인해){_PLEASE}|"
+    rf"(?:(?:현재|지금|좀) *)?(?:(?:알려|보여|조회해|확인해){_PLEASE}|"
+    r"(?:보고|알고) *싶(?:어|은데)요?|궁금해요?|어느 *정도(?:야|예요|지|인가요)?|"
     r"(?:뭐|몇 *회|얼마)(?:야|예요|지)|허용(?:됐어|돼|되나요)|"
     r"(?:(?:어떻게|뭐로) *(?:설정 *)?(?:되어|돼)|켜져|꺼져|허용돼) *있(?:어|어요|나요))?"
 )
@@ -60,6 +78,40 @@ _EFFORTS = {
     "최고": "xhigh",
     "최대": "xhigh",
 }
+_CHAT_EFFORTS = {
+    **_EFFORTS,
+    "기본": "default",
+    "기본값": "default",
+    "없음": "none",
+    "매우높음": "xhigh",
+    "최고": "max",
+    "최대": "max",
+}
+
+
+def is_unqualified_effort(text: str) -> bool:
+    """대화나 요약을 명시하지 않은 추론 수준 조회에만 범위 문맥을 사용한다."""
+    return bool(re.search(_EFFORT, text) and not re.search(rf"{_CHAT}|{_SUMMARY}", text))
+
+
+def is_chat_model_request(text: str) -> bool:
+    """일반 대화 모델·추론 요청을 요약 설정 변경으로 해석하지 않는다."""
+    return bool(
+        (re.search(_MODEL, text) or (re.search(_CHAT, text) and re.search(r"추론|생각", text)))
+        and not re.search(_SUMMARY, text)
+    )
+
+
+def is_chat_effort_request(text: str) -> bool:
+    """일반 대화의 추론 수준만 명시한 요청에 변경 도구를 제공한다."""
+    return bool(
+        re.search(_CHAT, text)
+        and re.search(_EFFORT, text)
+        and not re.search(rf"{_MODEL}|{_SUMMARY}|음성", text)
+        and all(
+            word in _CHAT_EFFORTS.values() for word in re.findall(r"[a-z0-9_-]+", text.lower())
+        )
+    )
 
 
 def _lookup_setting(topic: str, rest: str) -> bool:
@@ -127,9 +179,10 @@ def _target(key: str, value: str) -> str | None:
         value = (_quoted(value) or value).lower()
         if value in ("openai", "searxng"):
             return value
-    if key == "effort":
+    if key in ("effort", "chat_effort"):
+        levels = _CHAT_EFFORTS if key == "chat_effort" else _EFFORTS
         value = value.lower()
-        return value if value in _EFFORTS.values() else _EFFORTS.get(value)
+        return value if value in levels.values() else levels.get(value)
     if key == "history":
         match = re.fullmatch(r"(?:최근 *)?([0-9]+) *분(?:간|에|,)? *(?:최대 *)?([0-9]+) *쌍", value)
         if match:
@@ -172,7 +225,11 @@ def _change(key: str, request: str) -> Intent | None:
             return Intent("character_add", f"{match[1]} 말하세요.")
         return None
 
-    if key == "effort":
+    if key == "chat_effort" and re.fullmatch(
+        rf"(?:기본값?|default) *으?로 *(?:되돌려|돌려){_PLEASE}", request, re.I
+    ):
+        return Intent(key, "default")
+    if key in ("effort", "chat_effort"):
         match = re.fullmatch(rf"(낮|높|매우 높)게 *{_CHANGE}", request)
         if match:
             return Intent(key, _EFFORTS[match[1] + "음"])
@@ -211,12 +268,22 @@ def parse_intent(text: str) -> Intent | None:
     if key in ("web", "official") and not _lookup_setting(topic[0], rest):
         return None
     tail = re.sub(r"^(?:을|를|이|가|은|는|에)? *(?:좀 +)?", "", rest)
-    if key == "chat_model" and re.fullmatch(
-        r"(?:야|예요|(?:알고 *싶어|(?:뭐 *)?(?:써|사용해|(?:쓰고|사용하고) *있어))요?)", tail
+    if key in ("chat_model", "model", "effort", "available_models") and re.fullmatch(
+        r"(?:(?:뭘|뭐|어떤 *걸) *)?(?:쓸|사용할|선택할) *수 *있(?:어|어요|나요)" r"|(?:뭐가|어떤 *게) *있(?:어|어요|나요)",
+        tail,
+    ):
+        return Intent("available_models")
+    if key in ("chat_model", "model", "effort") and re.fullmatch(
+        r"(?:야|예요|(?:뭐 *)?(?:써|사용해|(?:쓰고|사용하고) *있어)요?)", tail
     ):
         return Intent(key)
-    if re.fullmatch(_QUERY, tail):
+    if re.fullmatch(rf"(?:(?:까지|도|둘 *다|함께|같이) *)?{_QUERY}", tail):
         return Intent(key)
+    # 두 값을 한 번에 읽을 수 있어도 변경 대상은 하나여야 한다.
+    if key == "model" and re.search(_EFFORT, topic[0]):
+        return Intent("unclear")
+    if key == "chat_model" and is_chat_effort_request(text):
+        key = "chat_effort"
     if key in ("prefix", "nickname") and not re.match(r"^(?:을|를|은|는)? +", rest):
         return Intent("unclear")
     if can_change and (intent := _change(key, tail)):

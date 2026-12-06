@@ -19,6 +19,7 @@ from .admin_settings import (
     read_setting,
     write_setting,
 )
+from .services import CHAT_REASONING_TOKENS, MAX_OUTPUT_TOKENS
 from .settings import SettingsError
 from .text import valid_history_limits
 
@@ -154,6 +155,8 @@ async def _inspect_lookup(cog, guild, intent):
     from .lookup import read_lookup, validate_lookup
 
     current = await read_lookup(cog, guild)
+    if intent.key == "model" and intent.value is None:
+        return f"{current['model']}\n요약 추론 수준 · {current['effort']}", None, current
     after = None
     if intent.value is not None:
         new = _lookup_value(intent.key, intent.value)
@@ -176,14 +179,14 @@ async def _apply_lookup(label, cog, ctx, guild, intent, snapshot):
     return f"{guild_name(guild)}의 {label} 설정을 저장했어요. {_display(new)}"
 
 
-def _lookup(key, label, argument, **options):
+def _lookup(key, label, argument, *, overview=True, **options):
     return SettingTool(
         key,
         label,
         _inspect_lookup,
         partial(_apply_lookup, label),
         guild_command="voicechat lookup",
-        overview=True,
+        overview=overview,
         ai=f"{label}({argument})",
         **options,
     )
@@ -259,15 +262,37 @@ TOOLS = (
     ),
     _lookup("official", "공식 공지 조회", "on/off"),
     SettingTool(
+        "available_models",
+        "채팅 모델 목록과 추론 수준",
+        _inspect_instance,
+        global_command="voicechat",
+        ai="사용 가능한 일반 채팅 모델 목록과 모델별 추론 수준 선택지 조회 전용",
+    ),
+    SettingTool(
         "chat_model",
         "일반 채팅 모델",
         _inspect_instance,
         global_command="voicechat",
         overview=True,
-        ai="이 봇이 일반 캐릭터 대화에 사용하는 모델 조회 전용",
+        ai="일반 채팅 모델과 추론 수준(생각 깊이)을 함께 조회하는 도구. 모델 변경 불가",
     ),
-    _lookup("model", "요약 모델", "원문", literal=True),
-    _lookup("effort", "요약 추론 수준", "low/medium/high/xhigh"),
+    SettingTool(
+        "chat_effort",
+        "일반 채팅 추론 수준",
+        _inspect_instance,
+        _apply_instance,
+        global_command="voicechat",
+        ai="일반 채팅 추론 수준 변경(default/none/low/medium/high/xhigh/max)",
+        note=(
+            "이 봇의 모든 서버에서 현재 모델의 일반 채팅에만 적용돼요. "
+            "음성·DM 해석·공지·검색 요약은 그대로예요.\n"
+            f"추론을 포함한 출력 한도는 기본값·none일 때 {MAX_OUTPUT_TOKENS:,}토큰, "
+            f"low~max를 지정하면 {CHAT_REASONING_TOKENS:,}토큰이에요. "
+            "응답 시간과 비용이 늘 수 있어요."
+        ),
+    ),
+    _lookup("model", "요약 모델", "서버별 공지·검색 요약, 추론 수준도 함께 조회, 원문", literal=True),
+    _lookup("effort", "요약 추론 수준", "서버별 공지·검색 요약, low/medium/high/xhigh", overview=False),
     _lookup("daily", "하루 정보 조회 한도 (한국 시간)", "정수"),
     _lookup("provider", "웹 검색 엔진", "openai/searxng"),
     _instance("limit", "공유 월 요청 한도", "limit", "월 GPT 요청 한도(정수)", overview=True),

@@ -109,7 +109,7 @@ async def lookup_tools(cog, guild, question, previous, engine, character, can_se
 _BUILDERS = (lookup_tools,)
 
 
-async def respond(cog, guild, turns, previous, engine, character, can_send):
+async def respond(cog, guild, turns, previous, engine, character, can_send, *, effort=None):
     question = turns[-1].text
     if previous is None:
         # 다른 사람이 언급한 게임을 질문자의 게임으로 오해하지 않도록 직전 본인 발화만 쓴다.
@@ -122,7 +122,7 @@ async def respond(cog, guild, turns, previous, engine, character, can_send):
             if tool.name in tools:
                 raise ServiceError("Duplicate chat tool.")
             tools[tool.name] = tool
-    options = {}
+    options = {} if effort is None else {"effort": effort}
     if tools:
         if refusal := lookup.refusal_for(question):
             return ToolResult(refusal, refusal)

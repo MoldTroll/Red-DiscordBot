@@ -120,7 +120,10 @@ class VoiceChat(commands.Cog):
         self._observers = getattr(bot, "_voice_policy_observers", None)
         self.config = Config.get_conf(self, identifier=5986147602, force_registration=True)
         self.config.register_global(
-            allowed_guilds=[], budget={"month": "", "used": 0, "limit": 300}, budget_identity={}
+            allowed_guilds=[],
+            budget={"month": "", "used": 0, "limit": 300},
+            budget_identity={},
+            chat_effort_override=None,
         )
         self.config.register_guild(audience="owner", text_history={"minutes": 2, "pairs": 9})
         self.config.register_guild(lookup=DEFAULT_LOOKUP.copy(), lookup_usage=["", 0])

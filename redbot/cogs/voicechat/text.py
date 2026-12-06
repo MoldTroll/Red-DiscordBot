@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import discord
 
 from . import chat_tools, lookup
+from .chat_reasoning import effective_effort
 from .official import OfficialNews
 from .services import MAX_TEXT_PAIRS, MAX_TRANSCRIPT_CHARS, ServiceError, Turn
 from .session import MAX_TURNS
@@ -385,8 +386,16 @@ class TextMentions:
                 turns = (
                     [turn for _, pair, _ in room.history for turn in pair] if history_used else []
                 )
+                override = await self.cog.config.chat_effort_override()
                 result = await chat_tools.respond(
-                    self.cog, key[0], [*turns, current], prior, engine, character, can_send
+                    self.cog,
+                    key[0],
+                    [*turns, current],
+                    prior,
+                    engine,
+                    character,
+                    can_send,
+                    effort=effective_effort(engine.model, override),
                 )
             if not await requester_permitted(history_used):
                 return
