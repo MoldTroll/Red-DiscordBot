@@ -1,5 +1,6 @@
 """월 경계, 이전 설정 이관 및 모델 단가에 따른 월 한도를 검증한다."""
 
+import sqlite3
 from contextlib import closing
 from time import monotonic
 from uuid import uuid4
@@ -8,6 +9,98 @@ import pytest
 
 from redbot.cogs.voicechat import budget
 from redbot.cogs.voicechat.budget import BudgetError, BudgetLedger
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    with closing(BudgetLedger(tmp_path / "shared")) as ledger:
+        ledger.start("red", {"month": "", "used": 0, "limit": 5})
+        yield ledger
+
+
+def test_lookup_seeds_only_missing_sol_standard_rate_at_reservation(ledger):
+    ledger.set_dollar_limit("1")
+    model = "gpt-6.2-sol"
+    with pytest.raises(BudgetError, match="단가"):
+        ledger.reserve(model, 1000, 100)
+    with pytest.raises(BudgetError, match="단가"):
+        ledger.reserve("gpt-6-sol", 1000, 100, lookup=True)
+    ticket = ledger.reserve(model, 1000, 100, lookup=True)
+    assert ledger.report()["prices"][model] == {"input": "2", "cached": "0.1", "output": "10"}
+    ledger.set_price(model, "4", "0.2", "20")
+    assert ledger.dispatch(ticket, budget.utc_month())
+    ledger.finish(ticket, model, 10, 2, 0, True, (0, 0))
+    assert ledger.report()["totals"]["known_usd"] == "0.00004"
+    second = ledger.reserve(model, 1000, 100, web=True, lookup=True)
+    assert ledger.report()["totals"]["held_usd"] == "0.022"
+    ledger.release(second)
+    assert ledger.report()["totals"]["held_usd"] == "0"
+
+
+@pytest.mark.parametrize(
+    ("calls", "known", "held"),
+    [(0, "0.00004", "0"), (1, "0.01004", "0"), (2, "0.02004", "0"), (None, "0.00004", "0.01")],
+)
+def test_web_search_reserves_fee_and_settles_once(ledger, calls, known, held):
+    model = "gpt-6.2-sol"
+    ledger.set_dollar_limit("0.015999")
+    with pytest.raises(BudgetError, match="달러 예산"):
+        ledger.reserve(model, 1000, 100, web=True, lookup=True)
+    ledger.set_dollar_limit("0.016")
+    ticket = ledger.reserve(model, 1000, 100, web=True, lookup=True)
+    assert ledger.report()["totals"]["held_usd"] == "0.016"
+    assert ledger.dispatch(ticket, budget.utc_month())
+    ledger.finish(ticket, model, 10, 2, 0, True, (0, 0), calls)
+    ledger.finish(ticket)
+    totals = ledger.report()["totals"]
+    assert (totals["known_usd"], totals["held_usd"]) == (known, held)
+    assert totals["requests"] == 1
+
+
+def test_missing_response_holds_tokens_and_search(ledger):
+    ticket = ledger.reserve("gpt-6.2-sol", 1000, 100, web=True, lookup=True)
+    assert ledger.dispatch(ticket, budget.utc_month())
+    ledger.finish(ticket)
+    totals = ledger.report()["totals"]
+    assert (totals["unknown_usage"], totals["held_usd"]) == (1, "0.016")
+
+
+@pytest.mark.parametrize("calls", [None, 2])
+def test_recovery_preserves_search_charge_after_lock(ledger, calls):
+    model = "gpt-6.2-sol"
+    ticket = ledger.reserve(model, 1000, 100, web=True, lookup=True)
+    assert ledger.dispatch(ticket, budget.utc_month())
+    with closing(ledger._connect("rw")) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError):
+            ledger.finish(ticket, model, 10, 2, 0, True, (0, 0), calls)
+    (receipt,) = ledger.directory.glob("*.usage")
+    assert receipt.name.endswith(".v2.usage")
+    totals = BudgetLedger(ledger.directory).report()["totals"]
+    expected = ("0.00004", "0.01") if calls is None else ("0.02004", "0")
+    assert (totals["known_usd"], totals["held_usd"]) == expected
+    assert not receipt.exists()
+
+
+def test_upgrade_reads_old_calls_and_pending_receipts(tmp_path):
+    path = tmp_path / "old"
+    path.mkdir(mode=0o700)
+    generation, run, ticket = (uuid4().hex for _ in range(3))
+    with closing(sqlite3.connect(path / "usage.sqlite3")) as db, db:
+        db.executescript(budget._SCHEMA)
+        db.execute("INSERT INTO identity VALUES (1,?)", (generation,))
+        db.execute("INSERT INTO groups(name) VALUES ('default')")
+        db.execute("INSERT INTO prices VALUES (1,'default','gpt-4.1-mini',1000000,0,1000000)")
+        db.execute(
+            """INSERT INTO calls(ticket,grp,month,instance,run,requested_model,state,revision,hold)
+               VALUES (?,'default',?,'red',?,'gpt-4.1-mini','pending',1,500)""",
+            (ticket, budget.utc_month(), run),
+        )
+    receipt = path / f"{generation}.default.{run}.{ticket}.usage"
+    receipt.write_bytes(b'["gpt-4.1-mini",10,2,0,true,[0,0]]')
+    totals = BudgetLedger(path, expected_generation=generation).report()["totals"]
+    assert totals["requests"] == 1 and totals["known_usd"] == "0.000012"
+    assert not receipt.exists()
 
 
 def test_join_keeps_first_limit_and_imports_each_instance_only_once(tmp_path, monkeypatch):
