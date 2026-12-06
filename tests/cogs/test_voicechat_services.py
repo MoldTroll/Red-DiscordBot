@@ -219,6 +219,100 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
     budget.release.assert_not_called()
 
 
+@pytest.mark.parametrize("end", [True, False])
+@pytest.mark.parametrize("speak", [True, False])
+async def test_voice_decision_uses_one_shared_budget_request(tmp_path, monkeypatch, end, speak):
+    reply = {"text": "잘 지내!", "tone": "happy"} if speak else None
+    result = {
+        **model_response({"reply": reply, "end": end}),
+        **reported_usage(),
+        "model": "gpt-4.1-mini",
+    }
+    request = AsyncMock(return_value=json.dumps(result).encode())
+    monkeypatch.setattr(services, "_request", request)
+    turns = [Turn("B", "12:00", "예전 발화")] * 20 + [
+        Turn("A", "12:01", "가람아"),
+        services.PlayedTurn("A", "12:02", "반가워"),
+        Turn("A", "12:03", "다음에 보자"),
+    ]
+    ledger = BudgetLedger(tmp_path / "budget")
+    ledger.start("example", {"month": "", "used": 0, "limit": 1})
+    try:
+        ledger.set_price("gpt-4.1-mini", "1", "1", "1")
+        ledger.set_dollar_limit("1")
+        engine = CharacterEngine(None, "mock", "gpt-4.1-mini", budget=ledger)
+        decision = await engine.respond_voice("캐릭터", turns, names=["가람"], followup=True)
+        assert decision == services.VoiceDecision(Reply(**reply) if speak else None, end)
+        payload = request.await_args.kwargs["json"]
+        assert payload["store"] is False
+        assert payload["text"]["format"]["strict"] is True
+        assert payload["text"]["format"]["name"] == "voice_decision"
+        assert "가람" not in payload["instructions"]
+        context = json.loads(payload["input"])
+        assert context["names"] == ["가람"] and context["followup"] is True
+        assert len(context["history"]) == 19
+        assert context["history"][-2:] == [
+            {"speaker": "A", "timestamp": "12:01", "text": "가람아"},
+            {"reply_to": "A", "timestamp": "12:02", "text": "반가워"},
+        ]
+        assert context["current"] == {"speaker": "A", "timestamp": "12:03", "text": "다음에 보자"}
+        totals = ledger.report()["totals"]
+        assert (totals["requests"], totals["input_tokens"], totals["output_tokens"]) == (1, 87, 15)
+        assert totals["known_usd"] == "0.000102" and totals["held_usd"] == "0"
+        with pytest.raises(ServiceError, match="한도"):
+            await engine.respond("캐릭터", turns[-1:])
+        request.assert_awaited_once()
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize(
+    "decision",
+    [
+        {"reply": None},
+        {"reply": None, "end": 1},
+        {"reply": None, "end": False, "text": "답"},
+        {"reply": "", "end": False},
+        {"reply": {"text": " ", "tone": "neutral"}, "end": False},
+        {"reply": {"text": "안녕", "tone": "unknown"}, "end": False},
+        {"text": "안녕", "tone": "happy"},
+    ],
+)
+async def test_invalid_voice_decision_is_charged_once_without_retry(monkeypatch, decision):
+    request = AsyncMock(return_value=json.dumps(model_response(decision)).encode())
+    monkeypatch.setattr(services, "_request", request)
+    budget = Mock()
+    engine = CharacterEngine(None, "mock", "test-model", budget=budget)
+    with pytest.raises(ServiceError):
+        await engine.respond_voice(
+            "캐릭터", [Turn("A", "12:00", "가람아")], names=["가람"], followup=False
+        )
+    request.assert_awaited_once()
+    budget.finish.assert_called_once()
+    budget.release.assert_not_called()
+
+
+async def test_voice_requires_current_participant_and_dispatch_permission(monkeypatch):
+    request, budget = AsyncMock(), Mock()
+    monkeypatch.setattr(services, "_request", request)
+    engine = CharacterEngine(None, "mock", "test-model", budget=budget)
+    turns = [Turn("A", "12:00", "가람아")]
+    played = services.PlayedTurn("A", "12:01", "안녕")
+    options = {"names": ["가람"], "followup": False}
+    with pytest.raises(ServiceError):
+        await engine.respond_voice("캐릭터", [*turns, played], **options)
+    with pytest.raises(ServiceError):
+        await engine.respond("캐릭터", [played, *turns])
+    budget.reserve.assert_not_called()
+    with pytest.raises(ServiceError, match="permitted"):
+        await engine.respond_voice(
+            "캐릭터", turns, **options, can_send=AsyncMock(side_effect=[True, False])
+        )
+    request.assert_not_awaited()
+    budget.release.assert_called_once_with(budget.reserve.return_value)
+    budget.finish.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "result",
     [
