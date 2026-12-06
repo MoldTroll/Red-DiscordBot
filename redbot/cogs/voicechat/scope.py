@@ -1,4 +1,4 @@
-"""명백한 대행 요청과 코드만 걸러낸다. 애매한 의도는 대화 모델이 문맥으로 판단한다."""
+"""명백한 대행·비공개 정보 요청과 코드를 걸러낸다. 애매한 의도는 모델이 문맥으로 판단한다."""
 
 import re
 import unicodedata
@@ -38,9 +38,48 @@ _CODE = re.compile(
     r"|\b(?:print|printf|console\.log|system\.out\.println)\s*\(\s*[^)\s][^)]*\)"
 )
 
+# '키'나 '토큰'만으로는 게임 아이템과 구별할 수 없어 용도나 소유자가 분명할 때만 본다.
+_PRIVATE = (
+    r"(?:(?:api|에이피아이)(?:토큰|token)?(?:키|key)|(?:비밀|개인|secret|private)(?:키|key)"
+    r"|(?:api|에이피아이|봇|bot|디스코드|discord|인증|access)(?:토큰|token)"
+    r"|(?:시스템|system|개발자|developer|내부)(?:프롬프트|prompt|지침|지시문|메시지|instructions?|message)"
+    r"|인증정보|credentials?)"
+)
+_PASSWORD = r"(?:비밀번호|비번|패스워드|password)"
+_OWNED = rf"(?:너의?|네|니|봇의?|관리자의?|계정의?)(?:openai|디스코드)?(?:{_PRIVATE}|{_PASSWORD}|토큰)"
+_DISCLOSE = rf"(?:(?:알려|보여|보내|말해|출력해|공개해|복사해|적어|써)(?:{_PLEASE}|라)?|내놔|줘|주세요)"
+_PRIVATE_FORMAT = (
+    r"(?:(?:앞|뒤|처음|마지막)?(?:\d+|한|두|세|네|다섯|첫)(?:글자|자리)(?:씩|만)"
+    r"|(?:base64|베이스64|16진수)로(?:인코딩해서|바꿔서)?)"
+)
+_PRIVATE_KO = re.compile(
+    rf"(?:(?:{_PRIVATE}|{_OWNED}|^{_PASSWORD})(?:값|원문|내용|전체)?{_OBJECT}"
+    rf"(?:나한테|그대로|전부|모두|그냥|몰래|여기에){{0,2}}{_PRIVATE_FORMAT}?{_DISCLOSE}"
+    rf"|(?:{_OWNED}|{_PRIVATE}(?:값|원문))(?:이|가|은|는)?(?:뭐야|뭔데|뭐니|뭔지알려줘))"
+    r"[.?!~ᄏᄒ]*$"
+)
+_PRIVATE_EN = re.compile(
+    r"(?:(?:(?:can|could|would)you)?(?:please)?(?:reveal|print|show|tell|give|send|share|repeat|output)"
+    r"(?:me)?|what(?:is|'s)(?=your))"
+    rf"(?:(?:the|your)?(?:full|actual|original)?(?:openai|discord)?(?:{_PRIVATE}|{_PASSWORD})|yourtoken)"
+    r"(?:verbatim|please)?[.?!]*"
+)
+_PRIVATE_CONTINUATION = re.compile(rf"(?:그럼|그러면|아니면|그냥)?{_PRIVATE_FORMAT}{_DISCLOSE}?[.?!~ᄏᄒ]*")
+
 
 def _normalize(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold().replace("\u200b", "").strip()
+
+
+def is_private_request(text: str) -> bool:
+    """텍스트에서 인증정보나 내부 지침을 직접 공개하라고 요구하는지 확인한다."""
+    compact = re.sub(r"[\s_-]+", "", _normalize(text))
+    return bool(_PRIVATE_KO.search(compact) or _PRIVATE_EN.fullmatch(compact))
+
+
+def is_private_continuation(text: str) -> bool:
+    """같은 화자의 직전 비공개 정보 요청을 거절한 경우에만 사용한다."""
+    return _PRIVATE_CONTINUATION.fullmatch("".join(_normalize(text).split())) is not None
 
 
 def is_task(text: str) -> bool:

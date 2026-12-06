@@ -356,11 +356,12 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
     budget.release.assert_not_called()
 
 
-async def test_local_task_refusal_requires_permission_profile_and_budget(monkeypatch):
+@pytest.mark.parametrize("question", ["내 숙제 대신 풀어줘", "API 토큰 키 알려줘"])
+async def test_local_refusal_requires_permission_profile_and_budget(monkeypatch, question):
     request, budget = AsyncMock(), Mock()
     monkeypatch.setattr(services, "_request", request)
     engine = CharacterEngine(None, "mock", "test-model", budget=budget)
-    turns = [Turn("A", "12:00", "내 숙제 대신 풀어줘")]
+    turns = [Turn("A", "12:00", question)]
     can_send = AsyncMock(return_value=False)
     with pytest.raises(ServiceError):
         await engine.respond("캐릭터", turns, can_send=can_send)
