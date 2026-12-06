@@ -88,6 +88,38 @@ async def voice_bot(monkeypatch):
     await manager.close()
 
 
+async def test_empty_channel_monitor_closes_only_its_own_session(voice_bot):
+    h = voice_bot
+    other = await h.start(channel(2))
+    delay = h.manager.empty_disconnect_delay = AsyncMock(return_value=50)
+    target = h.guild
+    target.guild.me = SimpleNamespace(id=101, bot=True)
+    target.guild.unavailable = False
+    target.guild.get_member = {102: SimpleNamespace(bot=True)}.get
+    target.voice_states = {101: object(), 102: object(), 103: object()}
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    # 캐시에서 찾을 수 없는 참가자가 남아 있으면 퇴장을 보류한다.
+    assert not await session.check_empty_channel()
+    assert session.empty_since is None
+    del target.voice_states[103]
+    assert not await session.check_empty_channel()
+    session.empty_since -= 50
+    delay.return_value = 0
+    assert not await session.check_empty_channel()
+    assert session.empty_since is None
+    delay.return_value = 50
+    assert not await session.check_empty_channel()
+    session.empty_since -= 50
+    await until(lambda: 1 not in h.manager.sessions)
+    handle.close.assert_awaited_once()
+    other.close.assert_not_awaited()
+    assert h.manager.sessions[2].live()
+    replacement = await h.start()
+    assert not await h.manager.sessions[1].check_empty_channel()
+    replacement.close.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     "phrase, expected",
     [

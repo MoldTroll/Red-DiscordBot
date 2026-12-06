@@ -123,6 +123,7 @@ class VoiceChat(commands.Cog):
         self.config.register_guild(audience="owner")
         self.config.register_user(voice_opt_ins={})
         self._accounts = AccountConsent(self, _finish_before_cancellation)
+        self._audio_config = None
         self._allowed = set()
         self._permissions_lock = asyncio.Lock()
         self._character_write_lock = asyncio.Lock()
@@ -136,6 +137,7 @@ class VoiceChat(commands.Cog):
             can_process=self._can_process,
             present=self._present,
             can_participate=self._can_participate,
+            empty_disconnect_delay=self._empty_disconnect_delay,
         )
         self._http = None
         self._budget = None
@@ -243,6 +245,18 @@ class VoiceChat(commands.Cog):
         finally:
             if tasks:
                 await _finish_before_cancellation(asyncio.gather(*tasks, return_exceptions=True))
+
+    async def _empty_disconnect_delay(self, guild):
+        # 음악 기능을 불러오지 않은 서버에서도 audioset emptydisconnect 설정을 공유한다.
+        if self._audio_config is None:
+            self._audio_config = Config.get_conf(
+                None, 2711759130, cog_name="Audio", force_registration=True
+            )
+        settings = await self._audio_config.guild(guild).all()
+        seconds = settings.get("emptydc_timer")
+        if settings.get("emptydc_enabled") is True and type(seconds) is int and seconds > 0:
+            return seconds
+        return 0
 
     async def _can_process(self, channel):
         guild = channel.guild
@@ -744,6 +758,8 @@ class VoiceChat(commands.Cog):
                     if member.id in session.versions and (moved or after.mute or after.suppress):
                         session.invalidate(member.id)
                     if moved:
+                        if not member.bot:
+                            session.track_presence(before.channel, after.channel)
                         session.reconnecting.discard(member.id)
                         if after.channel == session.channel:
                             self._accounts.schedule(session, member.id)

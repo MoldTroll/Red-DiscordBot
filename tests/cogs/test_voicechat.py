@@ -10,7 +10,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock
 import discord
 import pytest
 
-from redbot.core import commands, data_manager
+from redbot.core import Config, commands, data_manager
 
 from redbot.cogs import voicechat
 from redbot.cogs.voicechat import services, settings
@@ -74,6 +74,62 @@ async def join(cog, ctx):
     uid = ctx.author.id
     assert await session.change_consent(uid, session.version(uid), "join")
     return session.consent_for(uid)
+
+
+async def test_empty_disconnect_uses_saved_audio_settings_without_loading_audio(cog, vc_ctx):
+    assert cog.bot.get_cog("Audio") is None
+    guild = vc_ctx.guild
+    audio = Config.get_conf(None, 2711759130, cog_name="Audio", force_registration=True)
+    settings = audio.guild(guild)
+    await settings.clear()
+    try:
+        assert await cog._empty_disconnect_delay(guild) == 0
+        await settings.set_raw("emptydc_enabled", value=True)
+        await settings.set_raw("emptydc_timer", value=0)
+        assert await cog._empty_disconnect_delay(guild) == 0
+        await settings.set_raw("emptydc_timer", value=50)
+        assert await cog._empty_disconnect_delay(guild) == 50
+        await settings.set_raw("emptydc_enabled", value=False)
+        assert await cog._empty_disconnect_delay(guild) == 0
+    finally:
+        await settings.clear()
+
+
+async def test_brief_return_without_consent_restarts_empty_channel_timer(cog, vc_ctx, monkeypatch):
+    user, guild = vc_ctx.author, vc_ctx.guild
+    channel = user.voice.channel
+    guild.me.bot = True
+    guild.me.voice = SimpleNamespace(channel=channel)
+    guild.get_member = {user.id: user, guild.me.id: guild.me}.get
+    channel.voice_states = {guild.me.id: guild.me.voice, user.id: user.voice}
+    handle = SimpleNamespace(channel=channel, close=AsyncMock())
+    monkeypatch.setattr(cog._sessions, "connect_voice", AsyncMock(return_value=handle))
+    monkeypatch.setattr(cog._sessions, "empty_disconnect_delay", AsyncMock(return_value=50))
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    await cog._sessions.start(channel, ("레드",), "테스트 캐릭터", None)
+    session = cog._sessions.sessions[guild.id]
+    now = 100
+    monkeypatch.setattr(session, "loop", SimpleNamespace(time=lambda: now))
+    assert not session.consents
+    assert not await session.check_empty_channel()
+    assert session.empty_since is None
+
+    absent = SimpleNamespace(channel=None)
+    del channel.voice_states[user.id]
+    cog._observe_policy("voice_state_update", user, user.voice, absent)
+    assert session.empty_since == now
+    assert not await session.check_empty_channel()
+    now += 49
+    # 감시 주기 사이에 잠깐 들어왔다 나가도 이전 대기 시간이 이어지면 안 된다.
+    channel.voice_states[user.id] = user.voice
+    cog._observe_policy("voice_state_update", user, absent, user.voice)
+    assert session.empty_since is None
+    del channel.voice_states[user.id]
+    cog._observe_policy("voice_state_update", user, user.voice, absent)
+    now += 49
+    assert not await session.check_empty_channel()
+    now += 1
+    assert await session.check_empty_channel()
 
 
 async def test_owner_check_precedes_override_and_callback(cog, vc_ctx, monkeypatch):

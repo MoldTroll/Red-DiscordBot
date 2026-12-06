@@ -96,6 +96,7 @@ class _Session:
         notice,
         present,
         can_participate,
+        empty_disconnect_delay,
     ):
         self.channel = channel
         self.current_names = names if callable(names) else lambda: tuple(names)
@@ -107,6 +108,10 @@ class _Session:
         self.notice = notice
         self.present = present
         self.can_participate = can_participate
+        self.empty_disconnect_delay = empty_disconnect_delay
+        self.empty_since = None
+        self.empty_elapsed = None
+        self._empty_config_failed = False
         self.consents = {}
         self.paused = set()
         self.invitations = {}
@@ -407,8 +412,54 @@ class _Session:
             # 대화가 없어도 퇴장이나 정책 변경 전 메뉴와 동의를 만료시킨다.
             for user_id in tuple(self.versions):
                 await self.eligible(user_id)
+            if await self.check_empty_channel():
+                self.empty_elapsed = self.loop.time() - self.empty_since
+                break
         if not self.stopping:
             self.runner.cancel()
+
+    def track_presence(self, before, after):
+        # 두 번의 점검 사이에 사람이 잠깐만 들어와도 마지막 퇴장부터 다시 잰다.
+        if after == self.channel:
+            self.empty_since = None
+        elif before == self.channel and self.live():
+            self.empty_since = self.loop.time() if self._only_bots() else None
+
+    def _only_bots(self):
+        guild = self.channel.guild
+        me = guild.me
+        states = self.channel.voice_states
+        if guild.unavailable or me is None or me.id not in states:
+            return False
+        # 멤버 캐시에 없는 참가자를 봇으로 간주하면 사람이 남아 있어도 퇴장할 수 있다.
+        for user_id in states:
+            if user_id != me.id:
+                member = guild.get_member(user_id)
+                if member is None or not member.bot:
+                    return False
+        return True
+
+    async def check_empty_channel(self):
+        if self.empty_disconnect_delay is None or not self.live() or not self._only_bots():
+            self.empty_since = None
+            return False
+        try:
+            delay = await self.empty_disconnect_delay(self.channel.guild)
+        except Exception as exc:
+            if not self._empty_config_failed:
+                log.warning("음성 자동 퇴장 설정 조회 실패 (%s)", type(exc).__name__)
+            self._empty_config_failed = True
+            self.empty_since = None
+            return False
+        self._empty_config_failed = False
+        # 설정을 기다리는 동안 연결이나 채널 구성원이 바뀔 수 있다.
+        if delay <= 0 or not self.live() or not self._only_bots():
+            self.empty_since = None
+            return False
+        now = self.loop.time()
+        if self.empty_since is None:
+            self.empty_since = now
+        return now - self.empty_since >= delay
 
     async def consume(self):
         while self.live():
@@ -793,10 +844,18 @@ class SessionManager:
     """서버당 세션을 하나만 허용한다. 뒤늦게 연결된 경우에도 연결을 닫을 때까지 자리를 유지한다."""
 
     def __init__(
-        self, is_allowed, connect_voice, *, can_process=None, present=None, can_participate=None
+        self,
+        is_allowed,
+        connect_voice,
+        *,
+        can_process=None,
+        present=None,
+        can_participate=None,
+        empty_disconnect_delay=None,
     ):
         self.present = present
         self.can_participate = can_participate
+        self.empty_disconnect_delay = empty_disconnect_delay
         self.is_allowed = is_allowed
         self.connect_voice = connect_voice
         self.can_process = can_process
@@ -854,6 +913,7 @@ class SessionManager:
             notice=notice,
             present=self.present,
             can_participate=self.can_participate,
+            empty_disconnect_delay=self.empty_disconnect_delay,
         )
         self.sessions[guild_id] = session
         session.runner = asyncio.create_task(session.run(self.connect_voice))
@@ -895,6 +955,13 @@ class SessionManager:
                 # 중지 명령으로 연결 종료를 재시도할 수 있도록 비활성 세션과 연결 핸들을 유지한다.
                 log.warning("Voice disconnect failed (%s)", type(exc).__name__)
                 return False
+            if session.empty_elapsed is not None:
+                log.info(
+                    "서버 %s의 음성 채널 %s에 %.1f초 동안 봇만 남아 연결을 종료했습니다.",
+                    guild_id,
+                    session.channel.id,
+                    session.empty_elapsed,
+                )
         if self.sessions.get(guild_id) is session:
             del self.sessions[guild_id]
         return True
