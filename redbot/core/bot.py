@@ -239,6 +239,7 @@ class Red(
         self._config = _get_core_config()
         self.rpc_port = cli_flags.rpc_port
         self._last_exception = None
+        self._voice_state_observers = set()
 
         # TODO: add cache for embed settings
         self._prefix_cache = PrefixManager(self._config, cli_flags)
@@ -855,6 +856,16 @@ class Red(
                     return False
 
         return True
+
+    def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:
+        # discord.py가 다음 이벤트에서 after 객체를 덮어쓰기 전에 퇴장과 이동을 알린다.
+        if event == "voice_state_update":
+            for observer in tuple(self._voice_state_observers):
+                try:
+                    observer(*args)
+                except Exception as exc:
+                    log.warning("음성 상태 변경 처리 실패 (%s)", type(exc).__name__)
+        super().dispatch(event, *args, **kwargs)
 
     def _message_policy_revision(self, guild: discord.Guild) -> Optional[tuple[int, int]]:
         """무시·허용·차단 정책의 변경을 감지하고, 관리자 역할을 저장 중이면 판정을 보류한다."""

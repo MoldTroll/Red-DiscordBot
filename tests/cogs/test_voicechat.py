@@ -5,7 +5,7 @@ import sys
 from contextlib import closing
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -437,7 +437,7 @@ async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch)
     request.assert_awaited_once()
     assert request.await_args.args[3] == "local-gpt"
     assert stt.transcribe.return_value in request.await_args.kwargs["json"]["input"]
-    tts.synthesize.assert_awaited_once_with(reply)
+    tts.synthesize.assert_awaited_once_with(reply, can_send=ANY)
     handle.play_wav.assert_awaited_once_with(b"fake-wav")
     totals = cog._budget.report()["totals"]
     assert (
@@ -965,7 +965,7 @@ async def test_scope_change_requires_owner_and_fresh_session(cog, vc_ctx, monkey
     assert await new.change_consent(8, new.version(8), "join")
     old = new.consent_for(8)
     version = new.version(8)
-    await cog.on_voice_state_update(guest, guest.voice, SimpleNamespace(channel=None))
+    cog._observe_voice_state(guest, guest.voice, SimpleNamespace(channel=None))
     assert new.consent_for(8) is None
     assert not await new.change_consent(8, version, "join")
     assert await new.change_consent(8, new.version(8), "join")
@@ -1004,3 +1004,81 @@ async def test_policy_loss_expires_consent_and_old_menu(cog, vc_ctx, monkeypatch
         guild.get_member = lambda uid: None
     assert not await session.permitted((token,))
     assert not session.consents and not await session.change_consent(7, version, "join")
+
+
+@pytest.mark.parametrize("move_bot", [False, True])
+async def test_dispatch_expires_consent_before_reused_voice_state_returns(
+    cog, vc_ctx, monkeypatch, move_bot
+):
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    guild.me.guild = guild
+    guild.me.voice = SimpleNamespace(channel=channel)
+    member = guild.me if move_bot else vc_ctx.author
+    other = SimpleNamespace(id=789)
+    guild.get_channel = {channel.id: channel, other.id: other}.get
+    guild.get_member = {7: vc_ctx.author, 11: guild.me}.get
+    guild._voice_states = {}
+
+    def update(target):
+        data = {"user_id": str(member.id), "session_id": "example"}
+        event = discord.Guild._update_voice_state(guild, data, target.id)
+        member.voice = guild._voice_states[member.id]
+        return event
+
+    update(channel)
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    services = SimpleNamespace(stt=AsyncMock(), tts=AsyncMock(), engine=AsyncMock())
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=services))
+    handle = SimpleNamespace(channel=channel, close=AsyncMock())
+    monkeypatch.setattr(cog._sessions, "connect_voice", AsyncMock(return_value=handle))
+    await cog.start.callback(cog, vc_ctx)
+    session = cog._sessions.sessions[guild.id]
+    token = await join(cog, vc_ctx)
+    version = session.version(7)
+    await session.receive(7, bytes(3200), token)
+    assert not session.queue.empty()
+    # 리스너 실행 전에 두 이벤트가 같은 after 객체를 덮어쓴다.
+    monkeypatch.setattr(cog.bot, "_schedule_event", MagicMock())
+    left = update(other)
+    cog.bot.dispatch("voice_state_update", *left)
+    returned = update(channel)
+    cog.bot.dispatch("voice_state_update", *returned)
+    assert left[2] is returned[2] and left[2].channel == channel
+    assert session.queue.empty() and session.consent_for(7) is None
+    assert not await session.change_consent(7, version, "join")
+    await session.receive(7, bytes(3200), token)
+    services.stt.transcribe.assert_not_awaited()
+    if move_bot:
+        assert not session.live()
+
+
+async def test_frame_guard_observes_permission_loss_before_listener(cog, vc_ctx, monkeypatch):
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    guild.me.voice = SimpleNamespace(channel=channel)
+    clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
+    handle = SimpleNamespace(channel=channel, close=AsyncMock())
+    connect = AsyncMock(return_value=handle)
+    monkeypatch.setattr(cog._sessions, "connect_voice", connect)
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    await cog.start.callback(cog, vc_ctx)
+    session = cog._sessions.sessions[guild.id]
+    token = await join(cog, vc_ctx)
+    session.active = frozenset((token,))
+    session.playing = True
+    can_play = connect.await_args.kwargs["can_play"]
+    assert await asyncio.to_thread(can_play)
+    channel.permissions_for.return_value = discord.Permissions.none()
+    assert not await asyncio.to_thread(can_play)
+    session.playing = False
+    session.active = frozenset()
+
+
+async def test_without_transition_observer_voice_start_fails_closed(cog, vc_ctx, monkeypatch):
+    await cog.allow.callback(cog, vc_ctx, vc_ctx.guild.id)
+    monkeypatch.setattr(cog, "_observers", None)
+    prepare = AsyncMock()
+    monkeypatch.setattr(cog, "_services", prepare)
+    await cog.start.callback(cog, vc_ctx)
+    prepare.assert_not_awaited()
+    assert "Red 본체" in vc_ctx.send.await_args.args[0]

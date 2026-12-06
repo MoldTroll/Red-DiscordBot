@@ -140,6 +140,16 @@ class _Session:
             return None
         return token
 
+    def can_play(self):
+        # Discord 재생 스레드가 프레임을 보낼 때마다 같은 문맥과 세대인지 확인한다.
+        tokens = self.active
+        return (
+            self.playing
+            and bool(tokens)
+            and all(self.consent_for(t.user_id) is t for t in tokens)
+            and self.active is tokens
+        )
+
     async def eligible(self, user_id):
         if type(user_id) is not int or not 0 < user_id < 2**64 or not self.live():
             return False
@@ -255,7 +265,11 @@ class _Session:
             return
         async with asyncio.timeout(CONNECT_TIMEOUT):
             self.handle = await connect_voice(
-                self.channel, self.receive, consent_for=self.consent_for, on_leave=self.invalidate
+                self.channel,
+                self.receive,
+                consent_for=self.consent_for,
+                on_leave=self.invalidate,
+                can_play=self.can_play,
             )
         self.ready.set()
         async with asyncio.TaskGroup() as tasks:
@@ -391,12 +405,24 @@ class _Session:
         if hasattr(self.handle, "play_pcm") and hasattr(self.services.tts, "synthesize_stream"):
             await self.stream_reply(reply)
         else:
-            await self.play_reply(await self.services.tts.synthesize(reply))
+            await self.play_reply(
+                await self.services.tts.synthesize(reply, can_send=self.playback_guard())
+            )
+
+    def playback_guard(self):
+        tokens = self.active
+
+        async def can_send():
+            return await self.permitted(tokens) and self.active is tokens
+
+        return can_send
 
     async def stream_reply(self, reply):
         async def receive_and_play():
             started = time.monotonic()
-            async with self.services.tts.synthesize_stream(reply) as audio:
+            async with self.services.tts.synthesize_stream(
+                reply, can_send=self.playback_guard()
+            ) as audio:
                 await self.play_reply(audio, started)
 
         task = asyncio.create_task(receive_and_play())

@@ -148,6 +148,59 @@ async def test_stt_records_only_explicitly_opted_in_requests():
     recording.record.assert_called_once_with(recording.ticket.return_value, 0.0625, "예시")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stage", ["untraced", "connected", "headers", "allowed"])
+async def test_tts_requires_current_permission_when_sending_headers_and_body(stream, stage):
+    checks = []
+    received = []
+    allowed = True
+    wav = services._wav(bytes(640))
+    reply = Reply("예시", "neutral")
+
+    async def can_send():
+        checks.append(allowed)
+        return allowed
+
+    async def revoke(*args):
+        nonlocal allowed
+        allowed = False
+
+    async def handler(request):
+        received.append(await request.json())
+        return web.Response(body=wav, content_type="audio/wav")
+
+    async def synthesize(tts):
+        if stream:
+            async with tts.synthesize_stream(reply, can_send=can_send) as result:
+                return result
+        return await tts.synthesize(reply, can_send=can_send)
+
+    trace = services.request_trace_config()
+    if stage == "connected":
+        trace.on_connection_create_end.append(revoke)
+    elif stage == "headers":
+        trace.on_request_headers_sent.append(revoke)
+    traces = [] if stage == "untraced" else [trace]
+    async with local_service(handler) as (url, _):
+        async with aiohttp.ClientSession(trace_configs=traces) as session:
+            tts = WorkerClient(session, str(url), "test")
+            if stage == "allowed":
+                assert await synthesize(tts) == wav
+            else:
+                with pytest.raises(ServiceError):
+                    await synthesize(tts)
+    assert received == ([{"text": "예시", "tone": "neutral"}] if stage == "allowed" else [])
+    assert (
+        checks
+        == {
+            "untraced": [],
+            "connected": [False],
+            "headers": [True, False],
+            "allowed": [True, True],
+        }[stage]
+    )
+
+
 async def test_stream_request_accepts_legacy_wav_without_retry():
     wav = services._wav(bytes(640))
     requests = []

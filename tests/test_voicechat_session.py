@@ -3,7 +3,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import aiohttp
 from aiohttp import web
@@ -42,7 +42,7 @@ async def voice_bot(monkeypatch):
     can_process = AsyncMock(return_value=True)
     handles = []
 
-    async def connect(target, receive, *, consent_for, on_leave):
+    async def connect(target, receive, *, consent_for, on_leave, can_play):
         async def deliver(uid, pcm):
             await receive(uid, pcm, consent_for(uid))
 
@@ -120,7 +120,7 @@ async def test_turn_limit_timestamps_pseudonyms_and_duplicate_calls(voice_bot):
     await asyncio.gather(*(first.receive(n, PCM) for n in (1, 2)))
     await until(lambda: h.services.stt.transcribe.await_count == 24)
     first.play_wav.assert_awaited_once_with(b"wav")
-    h.services.tts.synthesize.assert_awaited_once_with(Reply("그래.", "happy"))
+    h.services.tts.synthesize.assert_awaited_once_with(Reply("그래.", "happy"), can_send=ANY)
     h.services.engine.respond.assert_awaited_once()
     character, turns = h.services.engine.respond.await_args.args
     assert character == "한국어로 대답."
@@ -371,7 +371,8 @@ async def test_streaming_session_closes_player_and_response(voice_bot, monkeypat
     entered, stopped, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     @asynccontextmanager
-    async def stream(reply):
+    async def stream(reply, *, can_send):
+        assert await can_send()
         try:
             yield object()
         finally:
