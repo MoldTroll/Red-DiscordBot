@@ -90,6 +90,7 @@ class _Session:
         previous_voice_state,
         *,
         timing,
+        phonetic_names,
         session_id,
         audience,
         notice,
@@ -133,6 +134,7 @@ class _Session:
         self.stopping = False
         self.playing = False
         self.timing = timing
+        self.phonetic_names = frozenset(phonetic_names)
         self.arrived = asyncio.Event()
         self.receipts = 0
         self.incoming = WeakValueDictionary()
@@ -436,7 +438,7 @@ class _Session:
             return
         token = recording.consent
         names = recording.names
-        match = match_name(turn.text, names)
+        match = match_name(turn.text, names, phonetic_names=self.phonetic_names)
         followup = bool(recording.followup)
         if not (match.mentioned or followup):
             return
@@ -478,7 +480,7 @@ class _Session:
             for request in self.handled.values()
         ):
             return
-        await self.answer(recording, first, turn, names, followup)
+        await self.answer(recording, first, turn, names, followup, match.heard_name)
 
     def fingerprint(self, text):
         # 반복 판별에 원문을 추가로 보관하지 않는다.
@@ -620,7 +622,7 @@ class _Session:
         self.remember(recording.received, turn, frozenset((recording.consent,)))
         return turn
 
-    async def answer(self, recording, first, current, names, followup):
+    async def answer(self, recording, first, current, names, followup, heard_name):
         if not await self.permitted() or tuple(self.current_names()) != names:
             return
         # 상태 확인을 기다리다 만료된 앞선 문맥은 요청을 구성하기 전에 뺀다.
@@ -673,7 +675,12 @@ class _Session:
         ended = False
         try:
             decision = await self.services.engine.respond_voice(
-                self.character, turns, names=names, followup=followup, can_send=can_send
+                self.character,
+                turns,
+                # 전사와 수신 시 이름은 보존하고 이 요청에서만 추정 표기를 별칭으로 알린다.
+                names=(*names, heard_name) if heard_name else names,
+                followup=followup,
+                can_send=can_send,
             )
             if not await permitted():
                 return
@@ -820,6 +827,7 @@ class SessionManager:
         *,
         previous_voice_state=None,
         timing=DialogueTiming(),
+        phonetic_names=(),
         session_id=None,
         audience="owner",
         notice=None,
@@ -840,6 +848,7 @@ class SessionManager:
             self.can_process,
             previous_voice_state,
             timing=timing,
+            phonetic_names=phonetic_names,
             session_id=session_id or secrets.token_hex(16),
             audience=audience,
             notice=notice,

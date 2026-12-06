@@ -83,6 +83,8 @@ async def test_dm_explains_processing_before_personal_choice(setup):
         "재생한 봇 답변",
         "45초 안에 이름 없이",
         "다른 참여자",
+        "비슷한 발음",
+        "voicechat names",
         "CLOVA",
         "비용",
         "누구나",
@@ -269,6 +271,7 @@ async def test_auto_dm_offers_an_immediate_exit_and_manual_rejoin_without_record
     await notify_auto(cog, session, interaction.user)
     menu = interaction.user.send.await_args.kwargs
     assert "자동 참여 예정" in menu["content"]
+    assert "비슷한 발음" in menu["content"]
     assert "내 전사 원문 기록 꺼짐" in menu["content"]
     assert set(_buttons(menu)) == {"이번 대화에서 빠지기", "모든 서버에서 동의 철회", "상태 새로고침"}
     session.paused.add(7)
