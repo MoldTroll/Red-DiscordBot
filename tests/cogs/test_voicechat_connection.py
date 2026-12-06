@@ -294,19 +294,89 @@ async def test_cancel_playback_and_propagate_player_error(endpoint):
         await handle.close()
 
 
-async def test_cancelled_audio_thread_finishes_sending_before_next_play(endpoint, monkeypatch):
-    handle = await transport.connect_voice(endpoint, AsyncMock())
+def mock_udp(voice):
+    # 실제 SDK의 패킷 송신 경로를 사용하되 암호화와 소켓은 메모리로 대체한다.
+    sent = []
+    state = object.__new__(transport._VoiceState)
+    state.voice_client = voice
+    state.socket = SimpleNamespace(sendall=sent.append)
+    voice._connection.send_packet = state.send_packet
+    voice.sequence = voice.timestamp = 0
+    voice._get_voice_packet = lambda opus: opus
+    return sent
+
+
+@pytest.mark.parametrize("denial", ["lost", "error", "missing"])
+async def test_udp_checks_permission_after_encoding_and_blocks_until_player_exits(
+    endpoint, denial
+):
+    allowed = True
+
+    def permit():
+        if not allowed and denial == "error":
+            raise ValueError("private")
+        return allowed
+
+    handle = await transport.connect_voice(
+        endpoint, AsyncMock(), can_play=None if denial == "missing" else permit
+    )
     voice = handle.client
-    # 소켓 송신만 기록하고 재생과 중단은 discord.py의 실제 스레드에서 실행한다.
+    sent = mock_udp(voice)
+
+    def encode(opus):
+        nonlocal allowed
+        if opus == b"revoked":
+            allowed = False
+        return opus
+
+    voice._get_voice_packet = encode
+    playing = asyncio.create_task(handle.play_wav(wav_sample()))
+    try:
+        await asyncio.sleep(0)
+        after = voice.play.call_args.kwargs["after"]
+        if denial != "missing":
+            await asyncio.to_thread(voice.send_audio_packet, b"first", encode=False)
+            assert sent == [b"first"]
+            sent.clear()
+        with pytest.raises(RuntimeError, match="no longer permitted") as exc:
+            await asyncio.to_thread(voice.send_audio_packet, b"revoked", encode=False)
+        assert exc.value.__context__ is None
+
+        # 다음 응답의 참여자가 유효해도 이전 플레이어는 남은 프레임을 보낼 수 없다.
+        allowed = True
+        handle.can_play = permit
+        await asyncio.to_thread(voice.send_audio_packet, b"old", encode=False)
+        assert sent == []
+        with pytest.raises(RuntimeError, match="already playing"):
+            await handle.play_wav(wav_sample())
+        after(exc.value)
+        with pytest.raises(RuntimeError, match="no longer permitted"):
+            await playing
+
+        playing = asyncio.create_task(handle.play_wav(wav_sample()))
+        await asyncio.sleep(0)
+        await asyncio.to_thread(voice.send_audio_packet, b"new", encode=False)
+        assert sent == [b"new"]
+        source = voice.play.call_args.args[0]
+        assert source.read() and not source.read()
+        voice.play.call_args.kwargs["after"](None)
+        await playing
+    finally:
+        playing.cancel()
+        await asyncio.gather(playing, return_exceptions=True)
+        await handle.close()
+
+
+async def test_cancelled_audio_thread_finishes_sending_before_next_play(endpoint, monkeypatch):
+    handle = await transport.connect_voice(endpoint, AsyncMock(), can_play=lambda: True)
+    voice = handle.client
+    # 재생과 중단은 discord.py의 실제 스레드에서 실행한다.
     del voice.play, voice.stop
     voice._player = None
     loop = asyncio.get_running_loop()
     voice.client = SimpleNamespace(loop=loop)
     voice._connection.ws = SimpleNamespace(speak=AsyncMock())
-    sent = []
-    monkeypatch.setattr(
-        discord.VoiceClient, "send_audio_packet", lambda self, opus, *, encode: sent.append(opus)
-    )
+    sent = mock_udp(voice)
     reading = asyncio.Event()
     release = threading.Event()
 

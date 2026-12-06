@@ -45,7 +45,7 @@ async def voice_bot(monkeypatch):
     can_process = AsyncMock(return_value=True)
     handles = []
 
-    async def connect(target, receive, *, consent_for, on_leave):
+    async def connect(target, receive, *, consent_for, on_leave, can_play):
         async def deliver(uid, pcm):
             await receive(uid, pcm, consent_for(uid))
 

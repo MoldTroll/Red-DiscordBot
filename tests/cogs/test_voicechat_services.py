@@ -148,6 +148,59 @@ async def test_stt_records_only_explicitly_opted_in_requests():
     recording.record.assert_called_once_with(recording.ticket.return_value, 0.0625, "예시")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("stage", ["untraced", "connected", "headers", "allowed"])
+async def test_tts_requires_current_permission_when_sending_headers_and_body(stream, stage):
+    checks = []
+    received = []
+    allowed = True
+    wav = services._wav(bytes(640))
+    reply = Reply("예시", "neutral")
+
+    async def can_send():
+        checks.append(allowed)
+        return allowed
+
+    async def revoke(*args):
+        nonlocal allowed
+        allowed = False
+
+    async def handler(request):
+        received.append(await request.json())
+        return web.Response(body=wav, content_type="audio/wav")
+
+    async def synthesize(tts):
+        if stream:
+            async with tts.synthesize_stream(reply, can_send=can_send) as result:
+                return result
+        return await tts.synthesize(reply, can_send=can_send)
+
+    trace = services.request_trace_config()
+    if stage == "connected":
+        trace.on_connection_create_end.append(revoke)
+    elif stage == "headers":
+        trace.on_request_headers_sent.append(revoke)
+    traces = [] if stage == "untraced" else [trace]
+    async with local_service(handler) as (url, _):
+        async with aiohttp.ClientSession(trace_configs=traces) as session:
+            tts = WorkerClient(session, str(url), "test")
+            if stage == "allowed":
+                assert await synthesize(tts) == wav
+            else:
+                with pytest.raises(ServiceError):
+                    await synthesize(tts)
+    assert received == ([{"text": "예시", "tone": "neutral"}] if stage == "allowed" else [])
+    assert (
+        checks
+        == {
+            "untraced": [],
+            "connected": [False],
+            "headers": [True, False],
+            "allowed": [True, True],
+        }[stage]
+    )
+
+
 async def test_stream_request_accepts_legacy_wav_without_retry():
     wav = services._wav(bytes(640))
     requests = []
@@ -1094,36 +1147,3 @@ def test_worker_token_file_contract_is_checked_offline(tmp_path, field, limit):
     for invalid in (b"x" * (limit + 1), b"x\n\n", b"x\r", b"\xef\xbb\xbfx", b"x y"):
         token_file.write_bytes(invalid)
         assert configure.main(check) == 1
-
-
-@pytest.mark.parametrize("stream", [True, False])
-@pytest.mark.parametrize("boundary", ["connected", "headers"])
-async def test_synthesis_rechecks_consent_before_sending_any_text(stream, boundary):
-    received = []
-
-    async def synthesize(request):
-        received.append(await request.json())
-        return web.Response(body=b"")
-
-    app = web.Application()
-    app.router.add_post("/synthesize", synthesize)
-    allowed = AsyncMock(return_value=True)
-    trace = services.request_trace_config()
-
-    async def revoke(*args):
-        allowed.return_value = False
-
-    if boundary == "connected":
-        trace.on_connection_create_end.append(revoke)
-    else:
-        trace.on_request_headers_sent.append(revoke)
-    async with TestServer(app) as server, aiohttp.ClientSession(trace_configs=[trace]) as client:
-        worker = WorkerClient(client, str(server.make_url("/")), "test-token")
-        reply = Reply("안녕.", "happy")
-        with pytest.raises(ServiceError):
-            if stream:
-                async with worker.synthesize_stream(reply, can_send=allowed):
-                    pytest.fail("철회된 답변을 전송했습니다.")
-            else:
-                await worker.synthesize(reply, can_send=allowed)
-        assert allowed.await_count and not allowed.return_value and not received

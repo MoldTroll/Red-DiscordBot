@@ -63,11 +63,13 @@ async def _finish_before_cancellation(operation):
         raise
 
 
-async def _connect(channel, on_utterance, *, consent_for, on_leave):
+async def _connect(channel, on_utterance, *, consent_for, on_leave, can_play):
     # 별도로 배포하는 음성 전송 모듈은 수신을 시작할 때 불러온다.
     from .transport import connect_voice
 
-    return await connect_voice(channel, on_utterance, consent_for=consent_for, on_leave=on_leave)
+    return await connect_voice(
+        channel, on_utterance, consent_for=consent_for, on_leave=on_leave, can_play=can_play
+    )
 
 
 async def _read_attachment(
@@ -110,6 +112,7 @@ class VoiceChat(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self._observers = getattr(bot, "_voice_state_observers", None)
         self.config = Config.get_conf(self, identifier=5986147602, force_registration=True)
         self.config.register_global(
             allowed_guilds=[], budget={"month": "", "used": 0, "limit": 300}, budget_identity={}
@@ -149,6 +152,8 @@ class VoiceChat(commands.Cog):
                 auto_decompress=False,
                 trace_configs=[request_trace_config()],
             )
+            if self._observers is not None:
+                self._observers.add(self._observe_voice_state)
         except BaseException:
             if self._character_directory is not None:
                 self._character_directory.close()
@@ -198,6 +203,8 @@ class VoiceChat(commands.Cog):
 
     async def cog_unload(self):
         self._closing = True
+        if self._observers is not None:
+            self._observers.discard(self._observe_voice_state)
         text_tasks = self._text.forget()
         for cancelled in self._pending.values():
             cancelled.set()
@@ -264,6 +271,14 @@ class VoiceChat(commands.Cog):
             )
         ):
             return None
+        # 소켓과 재생 스레드는 Discord 이벤트의 처리나 비동기 확인을 기다릴 수 없다.
+        disabled = self.bot._disabled_cog_cache._disable_map.get(self.qualified_name, {})
+        if disabled.get(guild.id, True) or member.is_timed_out():
+            return None
+        for participant in (me, member):
+            permissions = channel.permissions_for(participant)
+            if not (permissions.view_channel and permissions.connect and permissions.speak):
+                return None
         # 두 번의 정책 변경이나 퇴장 직후 재입장도 이전 동의를 되살리지 않는다.
         return (
             me.id,
@@ -563,6 +578,8 @@ class VoiceChat(commands.Cog):
         guild_id = ctx.guild.id
         if not self._is_allowed(guild_id):
             return await ctx.send("봇 오너가 이 서버의 수신을 허용해야 합니다.")
+        if self._observers is None or self._observe_voice_state not in self._observers:
+            return await ctx.send("채널 이동 시 동의를 만료하려면 Red 본체도 갱신하고 다시 시작하세요.")
         channel = getattr(ctx.author.voice, "channel", None)
         if not isinstance(channel, discord.VoiceChannel):
             return await ctx.send("먼저 일반 음성 채널에 입장하세요.")
@@ -666,16 +683,30 @@ class VoiceChat(commands.Cog):
         # 작성자가 스레드 멤버 캐시에 없을 때도 Discord의 퇴장 이벤트를 처리한다.
         self._text.thread_members_removed(payload)
 
+    def _observe_voice_state(self, member, before, after):
+        guild_id = member.guild.id
+        session = self._sessions.sessions.get(guild_id)
+        if session is None:
+            return
+        try:
+            if member == member.guild.me:
+                if (
+                    before.channel == session.channel
+                    and before.channel != after.channel
+                    and not (after.channel is None and after is session.previous_voice_state)
+                ):
+                    self._sessions._begin_stop(guild_id, session)
+            elif member.id in session.versions and (
+                before.channel != after.channel or after.mute or after.suppress
+            ):
+                session.invalidate(member.id)
+        except Exception:
+            self._sessions._begin_stop(guild_id, session)
+            raise
+
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
         if member != member.guild.me:
-            session = self._sessions.sessions.get(member.guild.id)
-            if (
-                session
-                and before.channel == session.channel
-                and (before.channel != after.channel or after.mute or after.suppress)
-            ):
-                session.invalidate(member.id)
             return
         if before.channel == after.channel:
             return

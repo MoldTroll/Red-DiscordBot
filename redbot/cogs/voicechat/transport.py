@@ -406,6 +406,29 @@ class _PCMSource(discord.AudioSource):
 
 
 class _VoiceState(VoiceConnectionState):
+    def send_packet(self, packet: bytes) -> None:
+        # discord.py 2.7.1은 Opus 인코딩과 DAVE 암호화를 마친 뒤 이 메서드에서
+        # UDP 소켓에 쓴다. 먼저 읽은 프레임도 송신 직전에 현재 권한을 확인한다.
+        handle = self.voice_client.handle
+        if handle is None:
+            return
+        with handle._send_lock:
+            if not handle._sending:
+                return
+            try:
+                permitted = (
+                    self.voice_client._can_speak()
+                    and handle.can_play is not None
+                    and handle.can_play() is True
+                )
+            except (Exception, asyncio.CancelledError):
+                permitted = False
+            if not permitted:
+                # 권한이 돌아와도 같은 플레이어에서 다시 보내지 않는다.
+                handle._sending = False
+                raise RuntimeError("VoiceChat playback is no longer permitted")
+            super().send_packet(packet)
+
     async def _voice_connect(self, **kwargs):
         if self._gateway_closed is not None:
             raise asyncio.CancelledError
@@ -567,14 +590,6 @@ class _VoiceClient(discord.VoiceClient):
             and self.handle.closing is None
         )
 
-    def send_audio_packet(self, data, *, encode=True):
-        # stop() 이전에 스레드가 이미 읽은 프레임도 실제 송신 직전에 차단한다.
-        handle = self.handle
-        if handle is not None:
-            with handle._send_lock:
-                if handle._sending:
-                    super().send_audio_packet(data, encode=encode)
-
     def _get_voice_packet(self, opus):
         if not self._can_speak():
             raise RuntimeError("VoiceChat cannot speak in this channel")
@@ -609,11 +624,21 @@ class _VoiceClient(discord.VoiceClient):
 
 
 class VoiceHandle:
-    def __init__(self, channel, client, on_utterance, *, consent_for=None, on_leave=None):
+    def __init__(
+        self,
+        channel,
+        client,
+        on_utterance,
+        *,
+        consent_for=None,
+        on_leave=None,
+        can_play: Callable[[], bool] | None = None,
+    ):
         self.channel = channel
         self.client = client
         self.consent_for = consent_for
         self.on_leave = on_leave
+        self.can_play = can_play
         self._send_lock = threading.Lock()
         self._sending = False
         self._play_generation = object()
@@ -883,6 +908,7 @@ async def connect_voice(
     *,
     consent_for: Callable[[int], object | None] | None = None,
     on_leave: Callable[[int], None] | None = None,
+    can_play: Callable[[], bool] | None = None,
 ) -> VoiceHandle:
     """비어 있는 길드 음성 연결을 획득해 동의한 화자의 16 kHz 모노 s16le를 전달한다."""
     if not isinstance(channel, discord.VoiceChannel):
@@ -932,7 +958,12 @@ async def connect_voice(
         if client.mode != _MODE or not client._connection.dave_protocol_version:
             raise RuntimeError("Discord did not negotiate DAVE voice")
         handle = VoiceHandle(
-            channel, client, on_utterance, consent_for=consent_for, on_leave=on_leave
+            channel,
+            client,
+            on_utterance,
+            consent_for=consent_for,
+            on_leave=on_leave,
+            can_play=can_play,
         )
         client._connection.add_socket_listener(handle._from_socket)
         return handle

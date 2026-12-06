@@ -17,8 +17,14 @@ call them. VoiceChat transport has no settings file or credential of its own.
 The calling cog controls access to the channel. The same permission and
 ownership checks apply when an operator delegates work to an automation.
 
-The calling cog uses
-``await connect_voice(channel, on_utterance, consent_for=lookup, on_leave=invalidate)``.
+The calling cog supplies callbacks for receiving speech and enforcing consent.
+
+.. code-block:: python
+
+    handle = await connect_voice(
+        channel, on_utterance, consent_for=lookup, on_leave=invalidate, can_play=permitted
+    )
+
 The read-only, synchronous ``lookup(user_id)`` runs on the socket thread and
 the event loop. It returns a unique object for the current consent of a single
 speaker in this bot's channel session. Return ``None`` when the speaker is
@@ -32,6 +38,12 @@ The same rule applies when changing permission to record. The voice gateway
 calls ``invalidate(user_id)`` on disconnect. The cog also handles guild
 membership, channel departures and permission changes. Cancel affected work
 and call ``handle.stop_playback()`` to stop any affected reply.
+
+The audio thread calls ``permitted()`` after encryption, immediately before
+each UDP send. It must check all speakers whose consent the reply depends on
+without blocking or waiting for the event loop. A missing callback, an
+exception or any result other than ``True`` blocks the rest of that reply,
+even if permissions return before the player exits.
 
 ``handle.channel`` identifies the joined channel. Use
 ``await handle.play_wav(wav_bytes)`` to play a reply and

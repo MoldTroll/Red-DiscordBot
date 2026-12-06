@@ -168,6 +168,18 @@ class _Session:
             return None
         return token
 
+    def can_play(self):
+        # Discord 재생 스레드가 프레임을 보낼 때마다 같은 문맥과 세대인지 확인한다.
+        tokens = self.active
+        return (
+            self.playing
+            and self.recording is not None
+            and tuple(self.current_names()) == self.recording.names
+            and bool(tokens)
+            and all(self.consent_for(t.user_id) is t for t in tokens)
+            and self.active is tokens
+        )
+
     async def eligible(self, user_id):
         if type(user_id) is not int or not 0 < user_id < 2**64 or not self.live():
             return False
@@ -334,7 +346,11 @@ class _Session:
             return
         async with asyncio.timeout(CONNECT_TIMEOUT):
             self.handle = await connect_voice(
-                self.channel, self.receive, consent_for=self.consent_for, on_leave=self.invalidate
+                self.channel,
+                self.receive,
+                consent_for=self.consent_for,
+                on_leave=self.invalidate,
+                can_play=self.can_play,
             )
         if hasattr(self.handle, "track_utterances"):
             self.frame_lag = self.handle.track_utterances(self.capture)
@@ -594,7 +610,11 @@ class _Session:
         expires = self.history[0][0] + HISTORY_SECONDS
 
         async def permitted():
-            return await self.permitted(tokens) and tuple(self.current_names()) == names
+            return (
+                await self.permitted(tokens)
+                and self.active is tokens
+                and tuple(self.current_names()) == names
+            )
 
         async def can_send():
             nonlocal checked

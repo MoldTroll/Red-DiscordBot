@@ -73,12 +73,18 @@ class _RequestProgress:
 
 
 @dataclass(frozen=True)
-class _Synthesis:
+class _SynthesisGuard:
     can_send: Callable[[], Awaitable[bool]]
 
 
+async def _check_synthesis(session, ctx, params):
+    guard = ctx.trace_request_ctx
+    if isinstance(guard, _SynthesisGuard) and not await guard.can_send():
+        raise ServiceError("Synthesis request is no longer permitted.")
+
+
 def request_trace_config() -> aiohttp.TraceConfig:
-    """합성·Responses의 헤더와 본문을 보내기 전에 권한과 Responses 예약 월을 확인한다."""
+    """헤더와 본문 송신 직전에 합성·응답 권한과 Responses 예약 월을 확인한다."""
     trace = aiohttp.TraceConfig()
 
     async def started(session, ctx, params):
@@ -87,8 +93,6 @@ def request_trace_config() -> aiohttp.TraceConfig:
 
     async def sending_headers(session, ctx, params):
         progress = ctx.trace_request_ctx
-        if isinstance(progress, _Synthesis) and not await progress.can_send():
-            raise ServiceError("Synthesis request is no longer permitted.")
         if isinstance(progress, _RequestProgress):
             if progress.can_send is not None and not await progress.can_send():
                 raise ServiceError("Character request is no longer permitted.")
@@ -99,8 +103,6 @@ def request_trace_config() -> aiohttp.TraceConfig:
 
     async def sending_chunk(session, ctx, params):
         progress = ctx.trace_request_ctx
-        if isinstance(progress, _Synthesis) and not await progress.can_send():
-            raise ServiceError("Synthesis request is no longer permitted.")
         if not isinstance(progress, _RequestProgress):
             return
         # aiohttp는 별도 작업에서 본문을 쓸 수 있다. 이 훅은 실제 쓰기 직전에 호출된다.
@@ -114,6 +116,8 @@ def request_trace_config() -> aiohttp.TraceConfig:
     trace.on_request_start.append(started)
     trace.on_request_headers_sent.append(sending_headers)
     trace.on_request_chunk_sent.append(sending_chunk)
+    trace.on_request_headers_sent.append(_check_synthesis)
+    trace.on_request_chunk_sent.append(_check_synthesis)
     return trace
 
 
@@ -348,7 +352,23 @@ class WorkerClient:
             raise TranscriptTooLong("Transcription exceeded the character limit.")
         return text.strip()
 
-    async def synthesize(self, reply: Reply, *, can_send=None) -> bytes:
+    def _synthesis_guard(
+        self, can_send: Callable[[], Awaitable[bool]] | None
+    ) -> _SynthesisGuard | None:
+        if can_send is None:
+            return None
+        # 전송 직전 검사를 수행할 수 없는 HTTP 세션에는 응답을 넘기지 않는다.
+        if not any(
+            _check_synthesis in trace.on_request_headers_sent
+            and _check_synthesis in trace.on_request_chunk_sent
+            for trace in self.session.trace_configs
+        ):
+            raise ServiceError("Synthesis requires a permission check before sending.")
+        return _SynthesisGuard(can_send)
+
+    async def synthesize(
+        self, reply: Reply, *, can_send: Callable[[], Awaitable[bool]] | None = None
+    ) -> bytes:
         _check_reply(reply)
         data = await _request(
             self.session,
@@ -359,14 +379,14 @@ class WorkerClient:
             max_bytes=MAX_WAV_BYTES,
             timeout=75,
             json=asdict(reply),
-            trace_request_ctx=_Synthesis(can_send) if can_send is not None else None,
+            trace_request_ctx=self._synthesis_guard(can_send),
         )
         _check_wav(data)
         return data
 
     @asynccontextmanager
     async def synthesize_stream(
-        self, reply: Reply, *, can_send=None
+        self, reply: Reply, *, can_send: Callable[[], Awaitable[bool]] | None = None
     ) -> AsyncIterator[bytes | AsyncIterator[bytes]]:
         """한 번만 요청한다. 워커가 WAV로 응답하면 그 응답을 그대로 사용한다."""
         _check_reply(reply)
@@ -379,7 +399,7 @@ class WorkerClient:
             accept=(PCM_TYPE, "audio/wav;q=0.9"),
             timeout=75,
             json=asdict(reply),
-            trace_request_ctx=_Synthesis(can_send) if can_send is not None else None,
+            trace_request_ctx=self._synthesis_guard(can_send),
         ) as response:
             if response.content_type == PCM_TYPE:
                 async with aclosing(_pcm_blocks(response.content)) as blocks:
