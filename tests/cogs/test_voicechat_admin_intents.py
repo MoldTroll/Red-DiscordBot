@@ -1,6 +1,57 @@
 import pytest
 
-from redbot.cogs.voicechat.admin_intents import Intent, looks_like_setting, parse_intent
+from redbot.cogs.voicechat.admin_intents import (
+    Intent,
+    explanation_intent,
+    is_hypothetical,
+    looks_like_setting,
+    parse_intent,
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "key"),
+    [
+        ("high로 바꾸면 다른 채널에도 모두 적용돼?", None),
+        ("그럼 음성도?", None),
+        ("다른 봇도 바뀌어?", None),
+        ("채널별로 할 수 있어?", None),
+        ("답변이 더 느려져?", None),
+        ("웹 검색에도 적용돼?", None),
+        ("요약 모델에도 영향 있어?", None),
+        ("추론 수준을 올리면 요약에도 적용되나", None),
+        ("채팅 추론 수준을 high로 바꾸면 요약에도 적용돼?", "chat_effort"),
+        ("그럼 요약 추론 수준을 높이면 일반 채팅도 바뀌어?", "effort"),
+        ("요약 모델을 바꿨을 때 비용이 더 들어?", "model"),
+        ("웹 검색 켜면 다른 서버에도 적용되니?", "web"),
+        ("접두사 변경 범위 알려줘", "prefix"),
+    ],
+)
+def test_effect_question_keeps_the_subject_distinct_from_its_destination(text, key):
+    assert explanation_intent(text) == Intent("explain", key)
+    assert is_hypothetical(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "채팅 추론 수준을 high로 바꿔줄래?",
+        "다른 채널에도 적용해 줘",
+        "어떤 모델을 쓸 수 있어?",
+        "추론 수준은 어느정도야",
+        "전역설정 보고싶은데",
+        "월 비용 한도 알려줘",
+        "오늘 게임 패치 공지 알려줘",
+    ],
+)
+def test_effect_questions_do_not_replace_actions_or_current_value_reads(text):
+    assert explanation_intent(text) is None
+    assert not is_hypothetical(text)
+
+
+@pytest.mark.parametrize("text", ["high로 바꿨을 때는?", "웹 검색을 끄면?", "만약 켠다면?"])
+def test_hypothetical_without_an_explicit_effect_is_still_read_only(text):
+    assert is_hypothetical(text)
 
 
 @pytest.mark.parametrize(

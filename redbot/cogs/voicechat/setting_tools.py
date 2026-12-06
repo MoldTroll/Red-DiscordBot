@@ -19,7 +19,7 @@ from .admin_settings import (
     read_setting,
     write_setting,
 )
-from .services import CHAT_REASONING_TOKENS, MAX_OUTPUT_TOKENS
+from .services import CHAT_REASONING_TOKENS, LOOKUP_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS
 from .settings import SettingsError
 from .text import valid_history_limits
 
@@ -55,6 +55,58 @@ class SettingTool:
 
 def guild_name(guild):
     return f"{guild.name!r} ({guild.id})"
+
+
+_CHAT_SCOPE = (
+    "추론 수준을 바꾸면 이 봇이 답하는 모든 서버와 채널에서 다음 일반 채팅부터 적용돼요. "
+    "채널별로 따로 설정할 수는 없어요.\n"
+    "다른 봇, 음성 대화, DM 해석, 공지·검색 요약은 그대로예요."
+)
+_CHAT_COST = (
+    "추론 수준을 높이면 응답 시간과 비용이 늘 수 있어요. "
+    f"추론을 포함한 출력 한도는 기본값·none일 때 {MAX_OUTPUT_TOKENS:,}토큰, "
+    f"low~max를 지정하면 {CHAT_REASONING_TOKENS:,}토큰이에요."
+)
+
+
+def explain_setting(tool: SettingTool, guild: discord.Guild | None, question: str) -> str:
+    """설정값을 읽거나 쓰지 않고 등록된 도구의 적용 범위와 영향을 설명한다."""
+    server = f"{guild_name(guild)} 서버" if guild else "선택한 서버"
+    cost = re.search(
+        r"비용|요금|과금|돈|비싸|가격|토큰|한도|예산|속도|시간|느려|느리|오래|빠르|빨라|지연|차이|달라",
+        question,
+    )
+    if tool.key in ("chat_model", "chat_effort", "available_models"):
+        text = _CHAT_SCOPE
+        if "모델" in question:
+            text += "\n일반 채팅 모델 이름은 조회만 할 수 있어요. 추론 수준은 현재 모델에만 적용돼요."
+        if cost:
+            text += "\n" + _CHAT_COST
+    elif tool.key in ("model", "effort"):
+        text = (
+            f"요약 모델과 추론 수준은 이 봇이 {server}의 모든 채널에서 공지·검색을 요약할 때만 적용돼요.\n"
+            "다른 서버와 다른 봇, 일반 채팅, 음성 대화, DM 해석은 그대로예요."
+        )
+        if cost:
+            text += (
+                "\n추론 수준을 높이면 응답 시간과 비용이 늘 수 있어요. "
+                f"요약 한 건의 출력 한도는 추론을 포함해 {LOOKUP_OUTPUT_TOKENS:,}토큰이에요."
+            )
+    else:
+        if tool.key in ("limit", "usd", "usage"):
+            scope = "같은 예산 그룹의 모든 봇이 월 요청 한도와 예산을 공유해요."
+        elif tool.key in ("character", "character_add", "character_replace"):
+            scope = "이 봇의 모든 서버에서 다음 텍스트 멘션과 다음 음성 수신부터 적용돼요."
+        elif tool.guild_command and (guild or not tool.global_command):
+            scope = f"{server}에서 이 봇에만 적용돼요."
+        elif tool.guild_command:
+            scope = "이 봇의 기본값이에요. 서버별로 지정한 값이 있으면 그 값이 우선해요."
+        else:
+            scope = "이 봇 전체에 적용돼요."
+        text = f"{tool.label} · {scope}"
+        if tool.note:
+            text += "\n" + tool.note
+    return text + "\n이 질문으로 설정을 바꾸지는 않았어요."
 
 
 async def _inspect_core(cog, guild, intent):
@@ -283,13 +335,7 @@ TOOLS = (
         _apply_instance,
         global_command="voicechat",
         ai="일반 채팅 추론 수준 변경(default/none/low/medium/high/xhigh/max)",
-        note=(
-            "이 봇의 모든 서버에서 현재 모델의 일반 채팅에만 적용돼요. "
-            "음성·DM 해석·공지·검색 요약은 그대로예요.\n"
-            f"추론을 포함한 출력 한도는 기본값·none일 때 {MAX_OUTPUT_TOKENS:,}토큰, "
-            f"low~max를 지정하면 {CHAT_REASONING_TOKENS:,}토큰이에요. "
-            "응답 시간과 비용이 늘 수 있어요."
-        ),
+        note=f"{_CHAT_SCOPE}\n현재 모델에만 적용돼요. {_CHAT_COST}",
     ),
     _lookup("model", "요약 모델", "서버별 공지·검색 요약, 추론 수준도 함께 조회, 원문", literal=True),
     _lookup("effort", "요약 추론 수준", "서버별 공지·검색 요약, low/medium/high/xhigh", overview=False),
