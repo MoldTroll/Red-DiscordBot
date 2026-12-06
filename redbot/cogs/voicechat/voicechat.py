@@ -22,6 +22,7 @@ from .budget import BudgetError, BudgetLedger, budget_directory
 from .budget_admin import budget_report, format_budget
 from .character_directory import CharacterDirectory
 from .consent_menu import NoticeView, open_menus
+from .lookup import DEFAULT_LOOKUP, configure_lookup
 from .names import name_report, spoken_names
 from .owner_assistant import OwnerAssistant
 from .services import MAX_TEXT_PAIRS, ServiceError, request_trace_config
@@ -122,6 +123,7 @@ class VoiceChat(commands.Cog):
             allowed_guilds=[], budget={"month": "", "used": 0, "limit": 300}, budget_identity={}
         )
         self.config.register_guild(audience="owner", text_history={"minutes": 2, "pairs": 9})
+        self.config.register_guild(lookup=DEFAULT_LOOKUP.copy(), lookup_usage=["", 0])
         self.config.register_user(voice_opt_ins={})
         self._accounts = AccountConsent(self, _finish_before_cancellation)
         self._audio_config = None
@@ -435,6 +437,18 @@ class VoiceChat(commands.Cog):
         if changed:
             status += " 이 서버의 기존 임시 텍스트 기록을 비웠습니다."
         return status
+
+    @voicechat.command(ignore_extra=False)
+    @commands.guild_only()
+    @commands.is_owner()
+    async def lookup(self, ctx, name: str = None, value: str = None):
+        """이 서버의 게임 공지, 웹 검색, 요약 모델과 추론 수준을 설정합니다.
+
+        official 또는 web 뒤에 on/off를 입력하세요. provider는 openai/searxng입니다.
+        model, effort(low/medium/high/xhigh), daily(0~100회)도 각각 설정할 수 있습니다.
+        설정 변경 시 이 서버의 임시 텍스트 기록을 비우고 진행 중인 답변을 중단합니다.
+        """
+        await configure_lookup(self, ctx, name, value)
 
     @voicechat.command(ignore_extra=False)
     @commands.is_owner()

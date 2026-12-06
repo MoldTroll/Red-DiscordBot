@@ -327,6 +327,7 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
         assert body["model"] == "test-model"
         assert body["service_tier"] == "default"
         assert body["store"] is False
+        assert "tools" not in body and "tool_choice" not in body
         assert body["max_output_tokens"] == services.MAX_OUTPUT_TOKENS
         assert "캐릭터 설정 예시" in body["instructions"]
         assert "'캐릭터'는 당신" in body["instructions"]
@@ -359,6 +360,71 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
     budget.release.assert_not_called()
 
 
+NEWS_TOOL = {
+    "type": "function",
+    "name": "game_news",
+    "parameters": {
+        "type": "object",
+        "properties": {"game": {"type": "string"}},
+        "required": ["game"],
+        "additionalProperties": False,
+    },
+    "strict": True,
+}
+NEWS_CALL = {"type": "function_call", "name": "game_news", "arguments": '{"game":"lol"}'}
+
+
+@pytest.mark.parametrize("uses_tool", [False, True])
+async def test_character_chooses_reply_or_function_in_one_turn(monkeypatch, uses_tool):
+    reply = Reply("와, 승급 축하해!", "happy")
+    response = model_response({"text": reply.text, "tone": reply.tone})
+    if uses_tool:
+        response["output"][-1] = {**NEWS_CALL, "call_id": "test", "status": "completed"}
+    request = AsyncMock(return_value=json.dumps(response).encode())
+    monkeypatch.setattr(services, "_request", request)
+    engine = CharacterEngine(None, "mock", "test-model", budget=Mock())
+    question = "롤에 무슨 변화가 있었어?" if uses_tool else "롤에서 나 오늘 승급했어"
+    result = await engine.respond("말투", [Turn("나", "12:00", question)], tools=(NEWS_TOOL,))
+    assert result == (services.ToolCall("game_news", {"game": "lol"}) if uses_tool else reply)
+    request.assert_awaited_once()
+    body = request.await_args.kwargs["json"]
+    assert body["tools"] == [NEWS_TOOL] and body["tool_choice"] == "auto"
+    assert body["parallel_tool_calls"] is False
+    assert body["model"] == "test-model" and body["max_output_tokens"] == 200
+    assert body["text"]["format"]["name"] == "character_reply"
+    assert "공식 공지 도구" in body["instructions"]
+    assert question not in body["instructions"]
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        [NEWS_CALL, NEWS_CALL],
+        [NEWS_CALL, model_response({"text": "안녕", "tone": "happy"})["output"][1]],
+        [NEWS_CALL, {"type": "web_search_call"}],
+        [NEWS_CALL, None],
+        [{**NEWS_CALL, "status": "in_progress"}],
+        [{**NEWS_CALL, "name": "other_tool"}],
+        [{**NEWS_CALL, "name": []}],
+        [{**NEWS_CALL, "arguments": {}}],
+        [{**NEWS_CALL, "arguments": "[]"}],
+        [{**NEWS_CALL, "arguments": "{"}],
+        [{**NEWS_CALL, "arguments": '{"game":"lol","game":"mabi"}'}],
+        [{**NEWS_CALL, "arguments": "{}" + " " * 2048}],
+    ],
+)
+def test_malformed_or_mixed_tool_selection_fails_closed(items):
+    with pytest.raises(ServiceError):
+        services._chat_message({"output": items, "status": "completed"}, {"game_news"})
+
+
+def test_unavailable_and_unfinished_tools_are_not_executed():
+    with pytest.raises(ServiceError):
+        services._chat_message({"output": [NEWS_CALL], "status": "completed"}, set())
+    with pytest.raises(ServiceError):
+        services._chat_message({"output": [NEWS_CALL], "status": "incomplete"}, {"game_news"})
+
+
 @pytest.mark.parametrize("question", ["내 숙제 대신 풀어줘", "API 토큰 키 알려줘"])
 async def test_local_refusal_requires_permission_profile_and_budget(monkeypatch, question):
     request, budget = AsyncMock(), Mock()
@@ -367,7 +433,7 @@ async def test_local_refusal_requires_permission_profile_and_budget(monkeypatch,
     turns = [Turn("A", "12:00", question)]
     can_send = AsyncMock(return_value=False)
     with pytest.raises(ServiceError):
-        await engine.respond("캐릭터", turns, can_send=can_send)
+        await engine.respond("캐릭터", turns, can_send=can_send, tools=(NEWS_TOOL,))
     can_send.assert_awaited()
     with pytest.raises(ServiceError):
         await engine.respond(" ", turns)

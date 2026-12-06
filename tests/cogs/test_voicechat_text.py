@@ -11,7 +11,8 @@ import pytest
 
 from redbot.cogs import voicechat
 from redbot.core import data_manager
-from redbot.cogs.voicechat import services, settings
+from redbot.cogs.voicechat import lookup, services, settings
+from redbot.cogs.voicechat.official import Source
 from redbot.cogs.voicechat.services import MAX_TRANSCRIPT_CHARS, Reply
 
 from .test_voicechat_services import model_response, reported_usage
@@ -1413,6 +1414,179 @@ async def test_participant_limit_resets_derived_text_alongside_its_tags(chat, mo
     await cog.red_delete_data_for_user(requester="user_strict", user_id=chat.author.id)
     room = cog._text.channels[chat.guild.id, chat.channel.id]
     assert len(room.participants) == len(room.history) == 1
+
+
+async def test_lookup_command_owner_scope_and_stale_update(chat, gateway, monkeypatch):
+    from redbot.core import commands
+
+    cog = chat.cog
+    before = await lookup.read_lookup(cog, chat.guild)
+    with pytest.raises(commands.CheckFailure):
+        await cog.lookup.callback(cog, SimpleNamespace(author=chat.author), "web", "on")
+    cog.bot.owner_ids.add(chat.author.id)
+    monkeypatch.setattr(cog.bot, "command_prefix", AsyncMock(return_value=["!"]))
+    monkeypatch.setattr(commands.Context, "send", AsyncMock())
+    for args in ("web on", "model gpt-6.1-sol", "effort medium", "daily 101"):
+        await gateway(chat.message(f"!voicechat lookup {args}"))
+    with pytest.raises(ValueError):
+        await lookup.write_lookup(cog, chat.guild, {"web": False}, expected=before)
+    assert await lookup.read_lookup(cog, chat.guild) == {
+        **before,
+        "web": True,
+        "model": "gpt-6.1-sol",
+        "effort": "medium",
+    }
+    assert await lookup.read_lookup(cog, chat.guild.id + 1) == before
+
+
+def encoded_summary():
+    section = {"heading": "변경 사항", "source_id": 1, "points": ["새 보상이 생겼대."]}
+    return json.dumps(model_response({"sections": [section]})).encode()
+
+
+async def test_web_lookup_opt_in_and_daily_limit(chat, monkeypatch):
+    cog = chat.cog
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    ask = cog._text.handle
+    question = f"{MENTION} 게임 행사 검색해줘"
+    await ask(chat.message(question))
+    assert "꺼져" in chat.channel.send.await_args.args[0]
+    await cog.lookup.callback(cog, chat.owner, "web", "on")
+    await cog.lookup.callback(cog, chat.owner, "daily", "1")
+    await ask(chat.message(f"{MENTION} 봇 토큰 검색해줘"))
+    assert chat.channel.send.await_args.args[0] == services._PRIVATE_REFUSAL.text
+    chat.request.assert_not_awaited()
+    link = "https://example.org/news"
+    search = model_response({})
+    search["output"][0] = {"type": "web_search_call", "status": "completed"}
+    search["output"][1]["content"][0].update(
+        text="새 보상 [1]",
+        annotations=[dict(type="url_citation", start_index=5, end_index=8, title="행사", url=link)],
+    )
+    monkeypatch.setattr(lookup, "_today", lambda: "2030-01-01")
+    chat.request.side_effect = [json.dumps(search).encode(), encoded_summary()] * 2
+    await ask(chat.message(question))
+    assert link in chat.channel.send.await_args.args[0]
+    assert chat.request.await_args_list[0].kwargs["json"]["input"] == "게임 행사"
+    await ask(chat.message(question, target=chat.thread))
+    assert "다 썼" in chat.thread.send.await_args.args[0]
+    assert chat.request.await_count == 2
+    monkeypatch.setattr(lookup, "_today", lambda: "2030-01-02")
+    await ask(chat.message(question))
+    assert chat.request.await_count == 4
+
+
+async def test_official_followup_needs_same_speaker_and_history_access(chat):
+    cog = chat.cog
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    url = "https://mabinogimobile.nexon.com/News/Update/1234"
+    fetch = AsyncMock(return_value=[Source("패치", url, "새 보상")])
+    cog._text.news.lookup = fetch
+    chat.request.side_effect = [
+        encoded_summary(),
+        encoded_reply("응."),
+        encoded_summary(),
+        encoded_reply("응."),
+    ]
+    ask = cog._text.handle
+    await ask(chat.message(f"{MENTION} 최근 마비노기 모바일 패치 내용 알려줄 수 있어?"))
+    assert url in chat.channel.send.await_args.args[0]
+    payload = chat.request.await_args.kwargs["json"]
+    assert (payload["model"], payload["reasoning"]["effort"]) == ("gpt-6.2-sol", "high")
+    assert PROFILE in payload["instructions"]
+    followup = "그럼 필드 보스는?"
+    other = MagicMock(spec=discord.Member)
+    other.id, other.guild, other.bot, other._roles = OTHER_ID, chat.guild, False, []
+    chat.guild.get_member.side_effect = {
+        chat.author.id: chat.author,
+        OTHER_ID: other,
+        BOT_ID: chat.guild.me,
+    }.get
+    message = chat.message(f"{MENTION} {followup}")
+    message.author = other
+    await ask(message)
+    assert fetch.await_count == 1
+    assert url not in chat.request.await_args.kwargs["json"]["input"]
+    await ask(chat.message(f"{MENTION} {followup}"))
+    fetch.assert_awaited_with("mabi", followup, previous_url=url)
+    chat.channel.permissions_for.return_value.read_message_history = False
+    await ask(chat.message(f"{MENTION} {followup}"))
+    assert fetch.await_count == 2
+    assert sent_texts(chat.request.await_args) == [followup]
+
+
+def encoded_call(name, **arguments):
+    call = {
+        "type": "function_call",
+        "status": "completed",
+        "name": name,
+        "arguments": json.dumps(arguments),
+        "call_id": "call_1",
+    }
+    return json.dumps({"status": "completed", "output": [call]}).encode()
+
+
+async def test_model_selects_game_tool_for_indirect_question_and_skips_small_talk(chat):
+    cog = chat.cog
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    url = "https://mabinogimobile.nexon.com/News/Update/1234"
+    fetch = AsyncMock(return_value=[Source("업데이트", url, "새 보상으로 헤어 추가")])
+    cog._text.news.lookup = fetch
+    question = "마비노기 모바일에서 이번에 새로 생긴 머리 뭐 있어?"
+    assert lookup.route(question) is None
+    chat.request.side_effect = [
+        encoded_call("game_news", action="patch"),
+        encoded_summary(),
+        encoded_reply("잘 어울리겠다."),
+    ]
+    await cog._text.handle(chat.message(f"{MENTION} {question}"))
+    selection, summary = [c.kwargs["json"] for c in chat.request.await_args_list]
+    assert [t["name"] for t in selection["tools"]] == ["game_news"]
+    assert selection["tool_choice"] == "auto"
+    assert "tools" not in summary and summary["reasoning"]["effort"] == "high"
+    assert url in chat.channel.send.await_args.args[0]
+    await cog._text.handle(chat.message(f"{MENTION} 마비노기 모바일에서 머리 바꿨어"))
+    assert chat.channel.send.await_args.args == ("잘 어울리겠다.",)
+    fetch.assert_awaited_once_with("mabi", "패치\n" + question, previous_url=None)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        encoded_call("game_news", action="patch", url="https://example.org/news"),
+        encoded_call("public_search", action="search"),
+    ],
+)
+async def test_model_cannot_supply_a_url_or_call_disabled_search(chat, call):
+    cog = chat.cog
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    cog._text.news.lookup = AsyncMock()
+    chat.request.return_value = call
+    await cog._text.handle(chat.message(f"{MENTION} 롤에서 새로 생긴 스킨 인터넷으로 찾아줘"))
+    chat.request.assert_awaited_once()
+    assert [t["name"] for t in chat.request.await_args.kwargs["json"]["tools"]] == ["game_news"]
+    cog._text.news.lookup.assert_not_awaited()
+    chat.channel.send.assert_not_awaited()
+    assert (await cog.config.guild_from_id(chat.guild.id).lookup_usage())[1] == 0
+
+
+async def test_disabling_official_lookup_cancels_pending_summary(chat):
+    cog = chat.cog
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    started = asyncio.Event()
+
+    async def fetch(*args, **kwargs):
+        started.set()
+        await asyncio.Event().wait()
+
+    cog._text.news.lookup = fetch
+    task = asyncio.create_task(cog._text.handle(chat.message(f"{MENTION} 롤 패치 요약해줘")))
+    await asyncio.wait_for(started.wait(), 3)
+    await cog.lookup.callback(cog, chat.owner, "official", "off")
+    await asyncio.wait_for(task, 3)
+    assert not cog._text.channels
+    chat.channel.send.assert_not_awaited()
+    chat.request.assert_not_awaited()
 
 
 async def test_history_command_checks_owner_and_persists_per_guild(chat, gateway, monkeypatch):

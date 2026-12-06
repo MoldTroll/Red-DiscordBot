@@ -22,6 +22,9 @@ class BudgetError(ValueError):
 _RESTORE = "기존 공유 예산 원장을 확인할 수 없습니다. 운영 가이드에 따라 원래 DB를 복원하세요."
 _NOT_STARTED = "이 그룹은 초기화되지 않았습니다. 봇 오너가 VoiceChat을 로드해야 합니다."
 _FINALIZE_TIMEOUT = 0.25
+# OpenAI 표준 요금(마이크로달러). 검색은 호출당, 모델은 백만 토큰당이다.
+_WEB_SEARCH_FEE = 10_000
+_SOL_LOOKUP_RATES = (2_000_000, 100_000, 10_000_000)
 
 
 def is_busy(error):
@@ -65,13 +68,16 @@ def _count(value, maximum):
     return type(value) is int and 0 <= value <= maximum
 
 
-def _usage(model, inputs, outputs, cached, standard, writes):
+def _usage(model, inputs, outputs, cached, standard, writes, web_calls=None):
+    if web_calls is not None and not _count(web_calls, 2**31 - 1):
+        raise BudgetError("검색 도구 호출 횟수를 확인하세요.")
+    search = () if web_calls is None else (web_calls,)
     model = model if valid_model(model) else None
     standard = standard if type(standard) is bool else None
     if not all(_count(n, 2**31 - 1) for n in (inputs, outputs)) or (
         cached is not None and not _count(cached, inputs)
     ):
-        return (model, None, None, None, standard, None)
+        return (model, None, None, None, standard, None, *search)
     if (
         isinstance(writes, (tuple, list))
         and len(writes) == 2
@@ -81,7 +87,7 @@ def _usage(model, inputs, outputs, cached, standard, writes):
         writes = tuple(writes)
     else:
         writes = None
-    return (model, inputs, outputs, cached, standard, writes)
+    return (model, inputs, outputs, cached, standard, writes, *search)
 
 
 def _usage_bytes(usage):
@@ -260,6 +266,9 @@ class BudgetLedger:
                 if expected_generation is not None and self.generation != expected_generation:
                     raise BudgetError(_RESTORE)
                 self._check_started(db)
+                # 이전 버전도 명시한 열에만 INSERT하므로 기존 호출은 검색료 0으로 유지된다.
+                if not any(col[1] == "web_fee" for col in db.execute("PRAGMA table_info(calls)")):
+                    db.execute("ALTER TABLE calls ADD COLUMN web_fee INTEGER NOT NULL DEFAULT 0")
                 if allow_create:
                     db.execute("INSERT OR IGNORE INTO groups(name) VALUES (?)", (self.group,))
 
@@ -311,7 +320,8 @@ class BudgetLedger:
                     pass
 
     def _save_settlement(self, ticket, usage):
-        receipt = self.directory / f"{self.generation}.{self.group}.{self._run}.{ticket}.usage"
+        # 검색 횟수가 미확인인 표식도 이전 버전이 검색료를 빼고 정산하지 않도록 구분한다.
+        receipt = self.directory / f"{self.generation}.{self.group}.{self._run}.{ticket}.v2.usage"
         # 실행 ID마다 작성자가 하나다. 같은 실행에서 재시도해도 처음 게시한 결과를 유지한다.
         with self._settlement_lock:
             if receipt.exists():
@@ -337,6 +347,9 @@ class BudgetLedger:
         prefix = f"{self.generation}.{self.group}."
         for path in self.directory.glob(prefix + "*.usage"):
             ids = path.stem.removeprefix(prefix).split(".")
+            v2 = len(ids) == 3 and ids[-1] == "v2"
+            if v2:
+                ids.pop()
             if len(ids) != 2 or not all(_valid_id(v) for v in ids):
                 continue
             run, ticket = ids
@@ -356,7 +369,7 @@ class BudgetLedger:
                 if len(data) > 512:
                     raise ValueError
                 fields = json.loads(data)
-                if not isinstance(fields, list) or len(fields) != 6:
+                if not isinstance(fields, list) or len(fields) not in ((6, 7) if v2 else (6,)):
                     raise ValueError
                 usage = _usage(*fields)
                 if _usage_bytes(usage) != data:
@@ -548,7 +561,9 @@ class BudgetLedger:
             r"[0-9]{4}-[0-9]{2}-[0-9]{2}", model[len(requested) + 1 :]
         )
 
-    def reserve(self, model, max_input_tokens, max_output_tokens):
+    def reserve(self, model, max_input_tokens, max_output_tokens, web=False, lookup=False):
+        if type(web) is not bool or type(lookup) is not bool:
+            raise BudgetError("검색·조회 예약 설정을 확인하세요.")
         if not valid_model(model) or not all(
             _count(v, 2**31 - 1) for v in (max_input_tokens, max_output_tokens)
         ):
@@ -570,15 +585,24 @@ class BudgetLedger:
             ).fetchone()
             if totals[0] >= group["request_limit"]:
                 raise BudgetError("이번 UTC 월의 공유 GPT 요청 한도에 도달했습니다.")
+            if lookup and model == "gpt-6.2-sol":
+                # 오너가 등록한 단가와 이전 요청의 요금 버전은 그대로 둔다.
+                db.execute(
+                    """INSERT INTO prices(grp,model,input,cached,output)
+                       SELECT ?,?,?,?,? WHERE NOT EXISTS
+                       (SELECT 1 FROM prices WHERE grp=? AND model=?)""",
+                    (self.group, model, *_SOL_LOOKUP_RATES, self.group, model),
+                )
             revision = db.execute(
                 "SELECT COALESCE(MAX(revision),0) FROM prices WHERE grp=?", (self.group,)
             ).fetchone()[0]
             prices = self._rates(db, revision)
+            web_fee = _WEB_SEARCH_FEE if web else 0
             hold = None
             paid_writes = paid_cache_writes(model)
             if model in prices and paid_writes is not None:
                 # 별도 단가가 있는 날짜별 모델이 응답할 경우까지 예약한다.
-                hold = max(
+                hold = web_fee + max(
                     _bound(rates, max_input_tokens, max_output_tokens, paid_writes)
                     for name, rates in prices.items()
                     if name == model or self._snapshot(name, model)
@@ -599,7 +623,8 @@ class BudgetLedger:
             ticket = uuid4().hex
             db.execute(
                 """INSERT INTO calls(ticket,grp,month,instance,run,requested_model,state,revision,hold,
-                                     max_input,max_output) VALUES (?,?,?,?,?,?,'reserved',?,?,?,?)""",
+                                     max_input,max_output,web_fee)
+                   VALUES (?,?,?,?,?,?,'reserved',?,?,?,?,?)""",
                 (
                     ticket,
                     self.group,
@@ -611,6 +636,7 @@ class BudgetLedger:
                     hold,
                     max_input_tokens,
                     max_output_tokens,
+                    web_fee,
                 ),
             )
             db.execute("UPDATE groups SET latest_month=? WHERE name=?", (month, self.group))
@@ -656,10 +682,13 @@ class BudgetLedger:
         cached_tokens=None,
         standard_tier=None,
         writes=None,
+        web_calls=None,
     ):
         if not _valid_id(ticket) or not _valid_id(self._run):
             raise BudgetError("유효한 요청 예약이 없습니다.")
-        usage = _usage(model, input_tokens, output_tokens, cached_tokens, standard_tier, writes)
+        usage = _usage(
+            model, input_tokens, output_tokens, cached_tokens, standard_tier, writes, web_calls
+        )
         try:
             with self._write(timeout=_FINALIZE_TIMEOUT) as db:
                 row = self._pending_call(db, ticket, self._run)
@@ -677,10 +706,21 @@ class BudgetLedger:
         ).fetchone()
 
     def _finish(
-        self, db, row, actual, input_tokens, output_tokens, cached_tokens, standard_tier, writes
+        self,
+        db,
+        row,
+        actual,
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        standard_tier,
+        writes,
+        web_calls=None,
     ):
         counts = input_tokens is not None
-        cost, hold = None, row["hold"]
+        web_fee = row["web_fee"]
+        cost = None
+        hold = row["hold"] - web_fee if row["hold"] is not None else None
         prices = self._rates(db, row["revision"])
         requested = row["requested_model"]
         rates = prices.get(actual)
@@ -706,6 +746,12 @@ class BudgetLedger:
             else:
                 cost = _cost(rates, input_tokens, output_tokens, cached_tokens or 0, writes)
                 hold = None
+        # 토큰 금액이 불명확한 행은 미산정 상태를 유지해 이후 달러 예약을 차단한다.
+        if web_fee and (hold is not None or cost is not None):
+            if web_calls is None:
+                hold = (hold or 0) + web_fee
+            else:
+                cost = (cost or 0) + web_fee * web_calls
         db.execute(
             """UPDATE calls SET state=?,model=?,input=?,output=?,cached=?,cost=?,hold=?
                WHERE ticket=?""",

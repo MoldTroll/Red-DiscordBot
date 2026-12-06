@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 
 import discord
 
+from . import chat_tools, lookup
+from .official import OfficialNews
 from .services import MAX_TEXT_PAIRS, MAX_TRANSCRIPT_CHARS, ServiceError, Turn
 from .session import MAX_TURNS
 from .settings import SettingsError, build_engine, read_settings
@@ -163,6 +165,7 @@ class _Conversation:
 class TextMentions:
     def __init__(self, cog):
         self.cog = cog
+        self.news = OfficialNews()
         self.channels = {}
         self._active = {}
 
@@ -353,21 +356,45 @@ class TextMentions:
             history_used = bool(room.history) and self._discord_permitted(
                 message, uncached_author, history_used=True
             )
-            turns = [turn for _, pair in room.history for turn in pair] if history_used else []
+            prior = (
+                next(
+                    (
+                        ref
+                        for _, pair, ref in reversed(room.history)
+                        if pair[0].speaker == current.speaker
+                    ),
+                    None,
+                )
+                if history_used
+                else None
+            )
+            request = lookup.route(question, prior)
+            if request and not request.previous_url:
+                history_used = False
             earliest_expiry = room.history[0][0] if history_used else deadline
 
             async def can_send():
                 # 원장 잠금을 기다리는 동안 바뀐 권한과 전송할 문맥의 만료를 확인한다.
                 return await requester_permitted(history_used) and loop.time() < earliest_expiry
 
-            reply = await engine.respond(character, [*turns, current], can_send=can_send)
+            if request:
+                result = await chat_tools.run_lookup(
+                    self.cog, key[0], request, engine, character, can_send
+                )
+            else:
+                turns = (
+                    [turn for _, pair, _ in room.history for turn in pair] if history_used else []
+                )
+                result = await chat_tools.respond(
+                    self.cog, key[0], [*turns, current], prior, engine, character, can_send
+                )
             if not await requester_permitted(history_used):
                 return
             # POST가 이미 수락됐을 수 있으므로 철회돼도 메시지 ID를 받을 기회를 남긴다.
             room.posting = True
             async with asyncio.timeout(DISCORD_TIMEOUT):
                 posted = await message.channel.send(
-                    reply.text, allowed_mentions=discord.AllowedMentions.none(), silent=True
+                    result.text, allowed_mentions=discord.AllowedMentions.none(), silent=True
                 )
             keep = False
             try:
@@ -380,10 +407,10 @@ class TextMentions:
             if keep:
                 if role is not None:
                     log.info("전용 역할 멘션 답변 전송 완료")
-                answer = Turn("캐릭터", datetime.now(timezone.utc).isoformat(), reply.text)
+                answer = Turn("캐릭터", datetime.now(timezone.utc).isoformat(), result.memory)
                 expires = received + room.minutes * SECONDS_PER_MINUTE
                 if room.history.maxlen and loop.time() < expires:
-                    room.history.append((expires, (current, answer)))
+                    room.history.append((expires, (current, answer), result.reference))
                     room.participants.add(room.requester)
         except asyncio.CancelledError:
             if self.channels.get(key) is room:
