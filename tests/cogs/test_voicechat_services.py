@@ -735,6 +735,67 @@ async def test_chat_fits_one_message_without_repeating_the_request(monkeypatch, 
     budget.finish.assert_called_once()
 
 
+async def test_chat_style_and_length_refresh_on_the_next_request(tmp_path, monkeypatch):
+    rule = tmp_path / "chat.md"
+    rule.write_text("사례를 하나 들어 주세요.", encoding="utf-8")
+    (tmp_path / "voice.md").write_text("음성용 지침", encoding="utf-8")
+    text = "설명" + "🌙" * 80
+    result = model_response({"text": text, "tone": "happy"})
+    request = AsyncMock(return_value=json.dumps(result).encode())
+    monkeypatch.setattr(services, "_request", request)
+    length = AsyncMock(side_effect=[100, 200])
+    engine = CharacterEngine(
+        None, "mock", "test-model", budget=Mock(), directory=tmp_path, reply_limit=length
+    )
+    turns = [Turn("나", "12:00", "게임 규칙 좀 설명해줘")]
+    assert (await engine.respond("캐릭터", turns)).text == "설명" + "🌙" * 48 + "…"
+    length.assert_awaited_once_with("reply_chat")
+    prompt = request.await_args.kwargs["json"]["instructions"]
+    assert "사례를 하나" in prompt and "100자" in prompt
+    assert "음성용 지침" not in prompt and "매번 질문을 붙이지" not in prompt
+    assert services._SCOPE_RULE in prompt
+    rule.write_text("순서대로 설명해 주세요.", encoding="utf-8")
+    assert (await engine.respond("캐릭터", turns)).text == text
+    payload = request.await_args.kwargs["json"]
+    assert "순서대로 설명" in payload["instructions"] and "200자" in payload["instructions"]
+    assert payload["max_output_tokens"] == services.CHAT_OUTPUT_TOKENS
+
+
+async def test_voice_length_change_does_not_invalidate_played_history(tmp_path, monkeypatch):
+    (tmp_path / "voice.md").write_text("듣기 쉬운 단어를 써 주세요.", encoding="utf-8")
+    (tmp_path / "chat.md").write_text("채팅용 지침", encoding="utf-8")
+    request = AsyncMock(
+        side_effect=[
+            json.dumps(
+                model_response({"reply": {"text": "가" * n, "tone": "neutral"}, "end": False})
+            ).encode()
+            for n in (200, 60, 61)
+        ]
+    )
+    monkeypatch.setattr(services, "_request", request)
+    length = AsyncMock(side_effect=[200, 60, 60])
+    engine = CharacterEngine(
+        None, "mock", "test-model", budget=Mock(), directory=tmp_path, reply_limit=length
+    )
+    turns = [Turn("나", "12:00", "가람아")]
+    opts = {"names": ["가람"], "followup": True}
+    first = await engine.respond_voice("캐릭터", turns, **opts)
+    assert len(first.reply.text) == 200
+    services._check_reply(first.reply)
+    length.assert_awaited_once_with("reply_voice")
+    turns.extend([services.PlayedTurn("나", "12:01", first.reply.text), Turn("나", "12:02", "다음은?")])
+    assert len((await engine.respond_voice("캐릭터", turns, **opts)).reply.text) == 60
+    payload = request.await_args.kwargs["json"]
+    assert "듣기 쉬운 단어" in payload["instructions"] and "60자" in payload["instructions"]
+    assert "채팅용 지침" not in payload["instructions"] and "한두 문장" not in payload["instructions"]
+    assert "reply를 null" in payload["instructions"]
+    assert payload["max_output_tokens"] == services.MAX_OUTPUT_TOKENS
+    with pytest.raises(ServiceError) as error:
+        await engine.respond_voice("캐릭터", turns, **opts)
+    assert error.value.code == "invalid_reply"
+    assert request.await_count == length.await_count == 3
+
+
 @pytest.mark.parametrize(("status", "code"), [(429, "rate_limit"), (503, "api_http")])
 async def test_chat_http_error_never_exposes_body_or_retries(monkeypatch, status, code):
     async def handler(request):

@@ -28,6 +28,7 @@ from .character_directory import (
     character_management_supported,
     check_lock_credentials,
 )
+from .response_rules import KINDS, read_rules
 from .services import ServiceError
 from .settings import (
     CREDENTIAL_FILES,
@@ -38,6 +39,7 @@ from .settings import (
     build_clients,
     build_engine,
     credential_paths,
+    default_character,
     parse_character,
     read_budget_group,
     read_bounded_file,
@@ -194,8 +196,10 @@ def _replace(
             temporary_path.unlink()
 
 
-def _validate(directory: Path, text_only: bool, *, values=None):
-    settings = read_settings(directory, values=values, text_only=text_only)
+def _validate(directory: Path, text_only: bool, *, values=None, repairing_key=False):
+    settings = read_settings(
+        directory, values=values, text_only=text_only, repairing_key=repairing_key
+    )
     if text_only:
         build_engine(settings)
     else:
@@ -276,6 +280,15 @@ def apply_character(directory: Path | CharacterDirectory, data: bytes, expected:
         return hashlib.sha256(data).hexdigest()
 
 
+def migrate_default_character(directory: CharacterDirectory):
+    """기존 기본 문구만 교체한다. 오너가 작성한 성격 파일은 그대로 둔다."""
+    if not character_management_supported():
+        return
+    data, revision = read_character(directory)
+    if parse_character(data) == "당신은 레드입니다. 다정하고 짧게 한국어로 답하세요.":
+        apply_character(directory, (default_character() + "\n").encode("utf-8"), revision)
+
+
 def _apply(directory: Path, patch: Path | dict, expected: str, *, text_only: bool) -> str:
     path = (directory / "voicechat.json").resolve(strict=True)
     with FileLock(str(path) + ".lock", timeout=10):
@@ -297,7 +310,12 @@ def _apply(directory: Path, patch: Path | dict, expected: str, *, text_only: boo
             changed_paths = [configured[field] for field in credential_changes]
             _check_character_credentials(character, character.stat(), paths=changed_paths)
             check_lock_credentials(directory, changed_paths)
-        _validate(directory, text_only, values=updated)
+        _validate(
+            directory,
+            text_only,
+            values=updated,
+            repairing_key=text_only and credential_changes == {"openai_key_file"},
+        )
         # 잘못 저장한 true/false를 1/0으로 고칠 때는 값이 같아 보여도 교체한다.
         if updated == current and not any(
             isinstance(current.get(key), bool) for key in changes.keys() & TIMING_LIMITS.keys()
@@ -399,6 +417,9 @@ def main(argv=None) -> int:
             ).hexdigest()
         elif args.action == "check":
             _validate(args.directory, args.text_only)
+            for kind in KINDS:
+                if kind != "voice" or not args.text_only:
+                    read_rules(args.directory, kind)
             result = "OK"
         elif args.action == "timing":
             result = _timing(args)

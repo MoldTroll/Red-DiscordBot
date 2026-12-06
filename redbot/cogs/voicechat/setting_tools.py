@@ -12,7 +12,7 @@ import discord
 
 from redbot.core.core_commands import MAX_PREFIX_LENGTH
 
-from . import output_limits
+from . import output_limits, reply_lengths
 from .admin_instance import inspect_instance, write_instance
 from .admin_intents import Intent
 from .admin_settings import (
@@ -372,6 +372,28 @@ TOOLS = (
         global_command="voicechat",
         ai="일반 채팅 추론 수준 변경(default/none/low/medium/high/xhigh/max)",
         note=f"{_CHAT_SCOPE}\n현재 모델에만 적용돼요.",
+    ),
+    SettingTool(
+        "reply_lengths",
+        "용도별 답변 길이",
+        reply_lengths.inspect_length,
+        global_command="voicechat",
+        ai="답변의 최대 글자 수 조회. 용도가 빠졌으면 이 도구로 조회",
+        note=reply_lengths.SCOPE,
+        overview=True,
+    ),
+    *(
+        SettingTool(
+            key,
+            f"{label} 답변 길이",
+            reply_lengths.inspect_length,
+            reply_lengths.apply_length,
+            global_command="voicechat",
+            ai=f"{label} 최대 글자 수({reply_lengths.length_range(key)}). 숫자 또는 default. "
+            "길게/짧게 등 숫자 없는 변경은 needs_value.",
+            note=reply_lengths.SCOPE,
+        )
+        for key, label in reply_lengths.LABELS.items()
     ),
     SettingTool(
         "output_limits",

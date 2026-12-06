@@ -2,14 +2,18 @@
 
 import re
 import unicodedata
+from dataclasses import dataclass
 from urllib.parse import quote, urlsplit
 
 import discord
 
 from . import scope
+from .reply_lengths import MAXIMUMS
 from .services import ServiceError
 
-MAX_MESSAGE = 1900
+MAX_MESSAGE = MAXIMUMS["reply_lookup"]
+MAX_HEADING_CHARS = 60
+MAX_POINT_CHARS = 240
 _HOST = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
 _LINK = re.compile(r"://|www\.|(?:[a-z0-9-]+\.)+[a-z]{2,63}\b", re.ASCII | re.I)
 _NEXON = re.compile(r"https://mabinogimobile\.nexon\.com/News/(?:Update|Notice|Events)/[0-9]+")
@@ -51,27 +55,53 @@ def _plain(value: str, limit: int) -> str:
     return discord.utils.escape_markdown(line)
 
 
-def section(heading: str, points: list[str], *, link: str | None = None) -> str:
-    """제목과 목록을 만든다. link에는 citation()이 확인한 링크만 전달한다."""
-    title = f"**{_plain(heading, 60)}**"
-    if link:
-        title += f" · {link}"
-    return "\n".join([title, *("- " + _plain(point, 240) for point in points)])
+@dataclass(frozen=True)
+class _Section:
+    title: str
+    source: str
+    points: tuple[str, ...]
 
 
-def compose(blocks: list[str]) -> str:
-    message = ""
+def section(heading: str, points: list[str], *, link: str | None = None) -> _Section:
+    """표시 길이에 따라 생략될 항목도 먼저 검사한다. link는 citation()의 결과다."""
+    return _Section(
+        f"**{_plain(heading, MAX_HEADING_CHARS)}**",
+        f" · {link}" if link else "",
+        tuple(_plain(point, MAX_POINT_CHARS) for point in points),
+    )
+
+
+def _units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def compose(blocks: list[_Section], *, body_limit: int = MAX_MESSAGE) -> str:
+    parts = []
+    message_left = MAX_MESSAGE
+    body_left = body_limit
     for block in blocks:
-        # 제목·출처와 첫 항목은 함께 두고, 넘치는 뒷부분만 항목 단위로 덜어낸다.
-        lines = block.split("\n")
-        while lines:
-            combined = (message + "\n\n" + "\n".join(lines)).strip()
-            if len(combined.encode("utf-16-le")) // 2 <= MAX_MESSAGE:
-                message = combined
+        # 링크는 Discord 게시 길이에만 포함한다. 조건이나 결론이 잘리지 않도록 항목 전체를 남긴다.
+        gap = 2 if parts else 0
+        source_size = _units(block.source)
+        available = min(body_left, message_left - source_size) - gap
+        size = _units(block.title)
+        lines = [block.title + block.source]
+        for point in block.points:
+            cost = _units(point) + len("\n- ")
+            if size + cost > available:
                 break
-            if len(lines) <= 2:
-                break
-            lines.pop()
-    if not message:
-        raise ServiceError("게시문에 표시할 수 있는 항목이 없습니다.")
-    return message
+            lines.append("- " + point)
+            size += cost
+        if len(lines) == 1:
+            # 제목을 뺀 첫 항목만으로도 짧은 답변과 출처를 함께 제공할 수 있다.
+            if not parts and block.points and _units(block.points[0]) <= available:
+                return block.points[0] + block.source
+            continue
+        parts.append("\n".join(lines))
+        message_left -= gap + size + source_size
+        body_left -= gap + size
+    if parts:
+        return "\n\n".join(parts)
+    if blocks and blocks[0].source:
+        return "설정한 답변 길이 안에 요약을 담지 못했어. 검색 요약 길이를 늘리거나 질문을 좁혀 줘." + blocks[0].source
+    raise ServiceError("게시문에 표시할 수 있는 항목이 없습니다.")
