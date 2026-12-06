@@ -39,8 +39,9 @@ log = logging.getLogger("red.cogs.voicechat")
 
 NOTICE = (
     "음성 참여는 기본적으로 꺼져 있습니다. 아래 ‘내 음성 참여 설정’에서 직접 동의한 사람의 발화만 STT 서버로 보냅니다. "
-    "최근 2분 안의 전사 최대 20개를 임시 화자 표시·시각과 함께 메모리에 보관합니다. "
-    "호출문이나 이름 뒤에 아·야를 붙인 단독 호격이 감지되면 이 대화와 캐릭터 설정을 OpenAI에 보내고, "
+    "최근 2분 안의 전사와 재생을 마친 봇 답변을 합해 최대 20개를 임시 화자 표시·시각과 함께 메모리에 보관합니다. "
+    "참여자가 봇 이름을 언급하거나 답을 받은 사람이 후속 시간 안에 말하면 "
+    "이 대화와 호출 이름·캐릭터 설정을 OpenAI에 보낼 수 있습니다. "
     "답변과 감정은 TTS 서버에 보내며, CLOVA 백엔드 사용 시 NAVER Cloud CLOVA Dubbing에도 전송됩니다. "
     "답변은 채널 전체에 들립니다. 공용 STT 원문 기록은 별도 동의가 필요합니다. 버튼 또는 DM의 voicechat consent 명령에서 언제든 철회할 수 있습니다. 관리자는 voicechat stop으로 종료할 수 있습니다."
 )
@@ -610,6 +611,7 @@ class VoiceChat(commands.Cog):
                 partial(self._spoken_names, channel.guild, settings.names),
                 settings.character,
                 services,
+                timing=settings.timing,
                 previous_voice_state=previous_voice_state,
                 session_id=session_id,
                 audience=audience,

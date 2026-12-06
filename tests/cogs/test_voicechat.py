@@ -5,7 +5,7 @@ import sys
 from contextlib import closing
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import discord
 import pytest
@@ -403,7 +403,9 @@ async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch)
                 "content": [
                     {
                         "type": "output_text",
-                        "text": json.dumps({"text": reply.text, "tone": reply.tone}),
+                        "text": json.dumps(
+                            {"reply": {"text": reply.text, "tone": reply.tone}, "end": False}
+                        ),
                     }
                 ],
             }
@@ -437,7 +439,7 @@ async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch)
     request.assert_awaited_once()
     assert request.await_args.args[3] == "local-gpt"
     assert stt.transcribe.return_value in request.await_args.kwargs["json"]["input"]
-    tts.synthesize.assert_awaited_once_with(reply)
+    tts.synthesize.assert_awaited_once_with(reply, can_send=ANY)
     handle.play_wav.assert_awaited_once_with(b"fake-wav")
     totals = cog._budget.report()["totals"]
     assert (
@@ -759,7 +761,7 @@ async def test_revoking_another_guild_does_not_wait_for_slow_disconnect(cog, vc_
         assert await cog.config.allowed_guilds() == []
         await callbacks[456](9, bytes(3200), token)
         clients.stt.transcribe.assert_awaited_once()
-        clients.engine.respond.assert_not_awaited()
+        clients.engine.respond_voice.assert_not_awaited()
         clients.tts.synthesize.assert_not_awaited()
     finally:
         release.set()
@@ -834,7 +836,7 @@ async def test_spoken_account_name(
         data["aliases"] = aliases
     config.write_text(json.dumps(data), encoding="utf-8")
     clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
-    clients.engine.respond.return_value = Reply("대답", "happy")
+    clients.engine.respond_voice.return_value = services.VoiceDecision(Reply("대답", "happy"), False)
     handle = SimpleNamespace(channel=channel, play_wav=AsyncMock(), close=AsyncMock())
     connect = AsyncMock(return_value=handle)
     monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
@@ -853,12 +855,12 @@ async def test_spoken_account_name(
 
     for name in [*rejected, "표시이름"]:
         await speak(name)
-        clients.engine.respond.assert_not_awaited()
+        clients.engine.respond_voice.assert_not_awaited()
     await speak(accepted)
     handle.play_wav.assert_awaited_once()
 
 
-async def test_live_server_names_and_explicit_calls(cog, vc_ctx, monkeypatch):
+async def test_live_server_names_and_mentions(cog, vc_ctx, monkeypatch):
     from redbot.cogs.voicechat import session
     from redbot.cogs.voicechat.services import Reply
 
@@ -873,6 +875,7 @@ async def test_live_server_names_and_explicit_calls(cog, vc_ctx, monkeypatch):
     config = cog.directory / "voicechat.json"
     data = json.loads(config.read_text(encoding="utf-8"))
     data["aliases"] = ["별칭"]
+    data.update(cooldown_seconds=0, followup_seconds=0, split_wait_seconds=0)
     config.write_text(json.dumps(data), encoding="utf-8")
     await cog.names.callback(cog, vc_ctx)
     report = vc_ctx.send.await_args.args[0]
@@ -880,7 +883,7 @@ async def test_live_server_names_and_explicit_calls(cog, vc_ctx, monkeypatch):
     assert vc_ctx.send.await_args.kwargs["allowed_mentions"].to_dict()["parse"] == []
 
     clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
-    clients.engine.respond.return_value = Reply("대답", "happy")
+    clients.engine.respond_voice.return_value = services.VoiceDecision(Reply("대답", "happy"), False)
     handle = SimpleNamespace(channel=channel, play_wav=AsyncMock(), close=AsyncMock())
     connect = AsyncMock(return_value=handle)
     monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
@@ -892,15 +895,14 @@ async def test_live_server_names_and_explicit_calls(cog, vc_ctx, monkeypatch):
     token = await join(cog, vc_ctx)
 
     async def speak(text, calls):
-        active.next_call = 0
         clients.stt.transcribe.return_value = text
         await receive(7, bytes(3200), token)
         await asyncio.wait_for(active.queue.join(), 2)
-        assert clients.engine.respond.await_count == calls
+        assert clients.engine.respond_voice.await_count == calls
 
-    await speak("산호오늘 점심 추천 좀", 0)
-    await speak("산호야라고 말해", 0)
-    await speak("산호야!", 1)
+    await speak("산호오늘 점심 추천 좀", 1)
+    await speak("산호야라고 말해", 2)
+    await speak("산호야!", 3)
     guild.me.nick = "구름"
     monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(id=11, name="새봇"))
     config.write_text("{}", encoding="utf-8")
@@ -909,13 +911,13 @@ async def test_live_server_names_and_explicit_calls(cog, vc_ctx, monkeypatch):
     assert "산호" not in report and "⚠" not in report
     assert all(n in report for n in ("구름", "새봇", "별칭"))
     assert cog._spoken_names(SimpleNamespace(me=None), ("예비",)) == ("새봇",)
-    await speak("야 산호 말 좀 해봐", 1)
-    await speak("야 계정 말 좀 해봐", 1)
-    await speak("구름아, 말 좀 해봐", 2)
+    await speak("야 산호 말 좀 해봐", 3)
+    await speak("야 계정 말 좀 해봐", 3)
+    await speak("구름아, 말 좀 해봐", 4)
     guild.me.nick = None
-    await speak("구름아", 2)
-    await speak("야 새봇 말 좀 해봐", 3)
-    await speak("야 별칭 말 좀 해봐", 4)
+    await speak("구름아", 4)
+    await speak("야 새봇 말 좀 해봐", 5)
+    await speak("야 별칭 말 좀 해봐", 6)
 
 
 async def test_names_require_current_guild_permission(cog, vc_ctx, monkeypatch):

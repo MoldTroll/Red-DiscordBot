@@ -145,6 +145,7 @@ def test_timing_command_rejects_nan_and_repairs_invalid_boolean(instance):
     args = ["--directory", str(instance), "timing", "--expect", before, "--cooldown-seconds"]
     assert configure.main([*args, "nan"]) == 1
     assert revision(instance) == before
+    assert settings.read_settings(instance, text_only=True).timing == settings.DialogueTiming()
     assert configure.main([*args, "0"]) == 0
     assert settings.read_settings(instance).timing.cooldown_seconds == 0
 

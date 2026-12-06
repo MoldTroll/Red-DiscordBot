@@ -3,7 +3,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 import aiohttp
 from aiohttp import web
@@ -12,7 +12,8 @@ import pytest
 
 from redbot.cogs.voicechat import session as voice
 from redbot.cogs.voicechat.names import match_name, spoken_names
-from redbot.cogs.voicechat.services import Reply, WorkerClient
+from redbot.cogs.voicechat.services import PlayedTurn, Reply, VoiceDecision, WorkerClient
+from redbot.cogs.voicechat.settings import DialogueTiming
 
 
 TRIGGER = "야, 레드 말 좀 해봐!"
@@ -35,8 +36,10 @@ async def voice_bot(monkeypatch):
     guild = channel(1)
     services = SimpleNamespace(
         stt=SimpleNamespace(transcribe=AsyncMock(return_value=TRIGGER)),
-        engine=SimpleNamespace(respond=AsyncMock(return_value=Reply("그래.", "happy"))),
-        tts=SimpleNamespace(synthesize=AsyncMock(return_value=b"wav")),
+        engine=SimpleNamespace(
+            respond_voice=AsyncMock(return_value=VoiceDecision(Reply("그래.", "happy"), False))
+        ),
+        tts=SimpleNamespace(health=AsyncMock(), synthesize=AsyncMock(return_value=b"wav")),
     )
     allowed = {1, 2, 3}
     can_process = AsyncMock(return_value=True)
@@ -120,9 +123,9 @@ async def test_turn_limit_timestamps_pseudonyms_and_duplicate_calls(voice_bot):
     await asyncio.gather(*(first.receive(n, PCM) for n in (1, 2)))
     await until(lambda: h.services.stt.transcribe.await_count == 24)
     first.play_wav.assert_awaited_once_with(b"wav")
-    h.services.tts.synthesize.assert_awaited_once_with(Reply("그래.", "happy"))
-    h.services.engine.respond.assert_awaited_once()
-    character, turns = h.services.engine.respond.await_args.args
+    h.services.tts.synthesize.assert_awaited_once_with(Reply("그래.", "happy"), can_send=ANY)
+    h.services.engine.respond_voice.assert_awaited_once()
+    character, turns = h.services.engine.respond_voice.await_args.args
     assert character == "한국어로 대답."
     assert len(turns) == 20
     assert turns[-1].text == TRIGGER
@@ -154,16 +157,24 @@ async def test_oversized_transcript_after_playback_does_not_block_next_turn(voic
         h.services.stt = WorkerClient(client, str(server.make_url("/")), "test-token")
         handle = await h.start()
         session = h.manager.sessions[1]
-        for i, expected_plays in enumerate((1, 1, 1, 1, 2)):
-            if i == 1:
-                # 첫 답변의 재호출 제한 시간이 지났다고 가정한다.
-                session.next_call = 0
+        session.timing = DialogueTiming(cooldown_seconds=0, followup_seconds=0)
+        for expected_plays in (1, 1, 1, 1, 2):
             await handle.receive(1, PCM)
             await asyncio.wait_for(session.queue.join(), 3)
             assert session.stt_backoff_until == 0
             assert handle.play_wav.await_count == expected_plays
-        assert [turn.text for _, turn, _ in session.history] == [TRIGGER, valid, TRIGGER]
-        assert h.services.engine.respond.await_count == h.services.tts.synthesize.await_count == 2
+        assert [turn.text for _, turn, _ in session.history] == [
+            TRIGGER,
+            "그래.",
+            valid,
+            TRIGGER,
+            "그래.",
+        ]
+        assert (
+            h.services.engine.respond_voice.await_count
+            == h.services.tts.synthesize.await_count
+            == 2
+        )
     assert caplog.text.count("Voice STT transcript discarded") == 2
     assert "Voice utterance processing failed" not in caplog.text
     assert all(text not in caplog.text for text in (TRIGGER, valid, oversized, "test-token"))
@@ -194,7 +205,7 @@ async def test_idle_expiry_and_stale_queued_recordings(voice_bot, monkeypatch):
     await until(lambda: h.manager.sessions[1].queue.empty())
     assert h.services.stt.transcribe.await_count == 2
     assert not history
-    h.services.engine.respond.assert_not_awaited()
+    h.services.engine.respond_voice.assert_not_awaited()
 
 
 async def test_bad_pcm_overload_and_closed_session(voice_bot):
@@ -220,9 +231,9 @@ async def test_bad_pcm_overload_and_closed_session(voice_bot):
 async def test_quota_denial_and_service_backoff(voice_bot):
     h = voice_bot
     handle = await h.start()
-    h.services.engine.respond.side_effect = RuntimeError("Budget exhausted")
+    h.services.engine.respond_voice.side_effect = RuntimeError("Budget exhausted")
     await handle.receive(1, PCM)
-    await until(lambda: h.services.engine.respond.await_count == 1)
+    await until(lambda: h.services.engine.respond_voice.await_count == 1)
     h.services.tts.synthesize.assert_not_awaited()
     h.services.stt.transcribe.side_effect = RuntimeError("STT offline")
     await handle.receive(1, PCM)
@@ -239,13 +250,13 @@ async def test_permission_and_retention_checked_after_budget_wait(voice_bot, cha
     reserved, resume = asyncio.Event(), asyncio.Event()
     decisions = []
 
-    async def pending(*args, can_send):
+    async def pending(*args, can_send, **kwargs):
         reserved.set()
         await resume.wait()
         decisions.append(await can_send())
         raise RuntimeError("전송 중단")
 
-    h.services.engine.respond.side_effect = pending
+    h.services.engine.respond_voice.side_effect = pending
     await handle.receive(1, PCM)
     await reserved.wait()
     if change == "revoke":
@@ -270,7 +281,7 @@ async def test_permission_checked_after_each_await(voice_bot, boundary, change):
     handle = await h.start()
     steps = {
         "stt": h.services.stt.transcribe,
-        "gpt": h.services.engine.respond,
+        "gpt": h.services.engine.respond_voice,
         "tts": h.services.tts.synthesize,
         "play": handle.play_wav,
     }
@@ -371,7 +382,8 @@ async def test_streaming_session_closes_player_and_response(voice_bot, monkeypat
     entered, stopped, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     @asynccontextmanager
-    async def stream(reply):
+    async def stream(reply, *, can_send):
+        assert await can_send()
         try:
             yield object()
         finally:
@@ -428,23 +440,23 @@ async def test_playback_echo_and_cancellation(voice_bot):
 
 async def test_duplicate_captured_during_slow_answer(voice_bot, monkeypatch):
     h = voice_bot
-    monkeypatch.setattr(voice, "CALL_COOLDOWN", 0)
     handle = await h.start()
+    h.manager.sessions[1].timing = DialogueTiming(cooldown_seconds=0)
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def slow_answer(*args, **kwargs):
         entered.set()
         await release.wait()
-        return Reply("들었어.", "happy")
+        return VoiceDecision(Reply("들었어.", "happy"), False)
 
-    h.services.engine.respond.side_effect = slow_answer
+    h.services.engine.respond_voice.side_effect = slow_answer
     await handle.receive(1, PCM)
     await entered.wait()
     await handle.receive(2, PCM)
     release.set()
     await asyncio.wait_for(h.manager.sessions[1].queue.join(), timeout=3)
     assert h.services.stt.transcribe.await_count == 2
-    h.services.engine.respond.assert_awaited_once()
+    h.services.engine.respond_voice.assert_awaited_once()
     handle.play_wav.assert_awaited_once()
 
 
@@ -466,9 +478,9 @@ async def test_pcm_released_during_a_long_response(voice_bot, monkeypatch):
     async def slow_answer(*args, **kwargs):
         entered.set()
         await release.wait()
-        return Reply("좋아.", "happy")
+        return VoiceDecision(Reply("좋아.", "happy"), False)
 
-    h.services.engine.respond.side_effect = slow_answer
+    h.services.engine.respond_voice.side_effect = slow_answer
     await handle.receive(1, PCM)
     await entered.wait()
     assert not recordings[0].pcm
@@ -506,10 +518,10 @@ async def test_names_are_fixed_when_utterances_enter_the_queue(voice_bot):
     resume.set()
     await asyncio.wait_for(active.queue.join(), 3)
     assert h.services.stt.transcribe.await_count == 2
-    h.services.engine.respond.assert_not_awaited()
+    h.services.engine.respond_voice.assert_not_awaited()
     await handle.receive(1, PCM)
     await asyncio.wait_for(active.queue.join(), 3)
-    h.services.engine.respond.assert_awaited_once()
+    h.services.engine.respond_voice.assert_awaited_once()
 
 
 async def test_consent_is_bound_to_speaker_session_and_generation(voice_bot):
@@ -572,7 +584,7 @@ async def test_withdrawal_drops_queued_audio_and_rechecks_upload(voice_bot):
         await checks[0]()
     await asyncio.wait_for(session.queue.join(), 2)
     assert len(checks) == 2
-    assert [t.user_id for _, _, t in session.history] == [2]
+    assert [t.user_id for _, _, tokens in session.history for t in tokens] == [2]
 
 
 @pytest.mark.parametrize("stage", ["gpt", "tts", "play"])
@@ -594,7 +606,7 @@ async def test_withdrawal_of_context_speaker_cancels_other_speakers_answer(voice
             stopped.set()
 
     steps = {
-        "gpt": h.services.engine.respond,
+        "gpt": h.services.engine.respond_voice,
         "tts": h.services.tts.synthesize,
         "play": handle.play_wav,
     }
@@ -606,7 +618,7 @@ async def test_withdrawal_of_context_speaker_cancels_other_speakers_answer(voice
     assert await session.change_consent(1, session.version(1), "join")
     await asyncio.wait_for(session.queue.join(), 2)
     assert stopped.is_set() and session.live()
-    assert [t.user_id for _, _, t in session.history] == [2]
+    assert [t.user_id for _, _, tokens in session.history for t in tokens] == [2]
     handle.stop_playback.assert_called_once()
     if guards:
         assert not await guards[0]()
@@ -639,3 +651,316 @@ async def test_concurrent_join_and_stale_policy_fail_closed(voice_bot):
     assert not await session.permitted((token,))
     session.present = lambda *args: True
     assert session.consent_for(1) is None
+
+
+async def say(bot, handle, text, user_id=1):
+    bot.services.stt.transcribe.return_value = text
+    await handle.receive(user_id, PCM)
+    await asyncio.wait_for(bot.manager.sessions[1].queue.join(), 3)
+
+
+async def test_followup_requires_completed_reply_to_this_speaker(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    engine = h.services.engine.respond_voice
+    await say(h, handle, "점심 추천 좀")
+    engine.assert_not_awaited()
+    engine.return_value = VoiceDecision(Reply("라면 어때?", "happy"), False)
+    await say(h, handle, "오늘은 레드가 추천해 줘")
+    assert engine.await_args.kwargs["followup"] is False
+    await say(h, handle, "어제 먹었어", 2)
+    # 재생이 끝난 뒤 돌아온 반향도 후속 질문으로 보내지 않는다.
+    await say(h, handle, "라면 어때.")
+    engine.assert_awaited_once()
+    await say(h, handle, "나는 어제 먹었어")
+    assert engine.await_count == 2 and engine.await_args.kwargs["followup"]
+    turns = engine.await_args.args[1]
+    assert [t.text for t in turns] == ["점심 추천 좀", "오늘은 레드가 추천해 줘", "라면 어때?", "어제 먹었어", "나는 어제 먹었어"]
+    assert isinstance(turns[2], PlayedTurn)
+    assert turns[2].speaker == turns[-1].speaker != turns[-2].speaker
+
+
+async def test_silence_does_not_open_or_extend_followup_and_cooldown_is_per_speaker(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    engine = h.services.engine.respond_voice
+    engine.return_value = VoiceDecision(None, False)
+    await say(h, handle, "레드 얘기하던 중이야")
+    await say(h, handle, "무슨 얘기?")
+    await say(h, handle, "레드 듣고 있어?")
+    engine.assert_awaited_once()
+    handle.play_wav.assert_not_awaited()
+    assert not session.followups
+    engine.return_value = VoiceDecision(Reply("그래.", "happy"), False)
+    await say(h, handle, "레드 나는?", 2)
+    assert engine.await_count == 2
+    windows = session.followups.copy()
+    engine.return_value = VoiceDecision(None, False)
+    await say(h, handle, "친구한테 한 말이야", 2)
+    assert engine.await_count == 3
+    assert session.followups == windows
+    handle.play_wav.assert_awaited_once()
+
+
+@pytest.mark.parametrize("farewell", [None, Reply("잘 가.", "neutral")])
+async def test_end_closes_followup_even_if_farewell_playback_fails(voice_bot, farewell):
+    h = voice_bot
+    handle = await h.start()
+    engine = h.services.engine.respond_voice
+    await say(h, handle, TRIGGER)
+    handle.play_wav.side_effect = RuntimeError()
+    engine.return_value = VoiceDecision(farewell, True)
+    await say(h, handle, "이제 그만")
+    await say(h, handle, "다른 이야기")
+    assert engine.await_count == 2
+    assert not h.manager.sessions[1].followups
+    assert [
+        item[1].text for item in h.manager.sessions[1].history if isinstance(item[1], PlayedTurn)
+    ] == ["그래."]
+
+
+async def test_offline_tts_skips_gpt_and_recovers_without_cooldown(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    h.services.tts.health.side_effect = [RuntimeError(), None]
+    await say(h, handle, TRIGGER)
+    h.services.engine.respond_voice.assert_not_awaited()
+    await say(h, handle, TRIGGER)
+    h.services.engine.respond_voice.assert_awaited_once()
+    handle.play_wav.assert_awaited_once()
+
+
+async def test_failed_playback_never_opens_followup(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    handle.play_wav.side_effect = RuntimeError()
+    await say(h, handle, TRIGGER)
+    await say(h, handle, "못 들었어")
+    h.services.engine.respond_voice.assert_awaited_once()
+    assert not h.manager.sessions[1].followups
+    assert not any(isinstance(item[1], PlayedTurn) for item in h.manager.sessions[1].history)
+
+
+async def test_followup_uses_receipt_time_across_stt_delay(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    session.timing = DialogueTiming(followup_seconds=0.15)
+    await say(h, handle, TRIGGER)
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args, **kwargs):
+        started.set()
+        await resume.wait()
+        return "다른 음식은?"
+
+    h.services.stt.transcribe.side_effect = delayed
+    await handle.receive(1, PCM)
+    await started.wait()
+    await until(lambda: not session.followups)
+    resume.set()
+    await session.queue.join()
+    assert h.services.engine.respond_voice.await_count == 2
+    assert session.followups
+    await until(lambda: not session.followups)
+    h.services.stt.transcribe.side_effect = None
+    await say(h, handle, "이제는?")
+    assert h.services.engine.respond_voice.await_count == 2
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_split_name_uses_same_speaker_and_receipt_times(voice_bot, late):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    session.timing = DialogueTiming(split_wait_seconds=0.12)
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def transcribe(pcm, **kwargs):
+        if pcm == PCM:
+            started.set()
+            await resume.wait()
+            return "레드야!"
+        return {b"aa": "점심 추천 좀", b"bb": "다른 사람"}[pcm]
+
+    h.services.stt.transcribe.side_effect = transcribe
+    await handle.receive(1, PCM)
+    await started.wait()
+    await handle.receive(2, b"bb")
+    if not late:
+        await handle.receive(1, b"aa")
+    await asyncio.sleep(0.15)
+    if late:
+        await handle.receive(1, b"aa")
+    resume.set()
+    await asyncio.wait_for(session.queue.join(), 3)
+    engine = h.services.engine.respond_voice
+    engine.assert_awaited_once()
+    turns = engine.await_args.args[1]
+    assert turns[-1].text == ("레드야!" if late else "점심 추천 좀")
+    assert all(t.speaker == turns[-1].speaker for t in turns)
+    assert h.services.stt.transcribe.await_count == 3
+
+
+async def test_wait_for_split_after_name_stt(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    h.services.stt.transcribe.side_effect = ["레드야!", "추천 좀"]
+    await handle.receive(1, PCM)
+    await until(lambda: bool(session.history))
+    h.services.engine.respond_voice.assert_not_awaited()
+    await handle.receive(1, PCM)
+    await asyncio.wait_for(session.queue.join(), 3)
+    h.services.engine.respond_voice.assert_awaited_once()
+    assert [t.text for t in h.services.engine.respond_voice.await_args.args[1]] == ["레드야!", "추천 좀"]
+
+
+async def test_withdrawal_erases_derived_replies_even_after_original_turn_eviction(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    await say(h, handle, "참고 의견", 2)
+    await say(h, handle, TRIGGER)
+    for _ in range(voice.MAX_TURNS - 2):
+        await say(h, handle, "다른 대화", 3)
+    assert all(item[1].text != "참고 의견" for item in session.history)
+    await say(h, handle, "한 가지 더 물어볼게")
+    assert h.services.engine.respond_voice.await_count == 2
+    session.invalidate(2)
+    assert not session.followups
+    assert not any(isinstance(item[1], PlayedTurn) for item in session.history)
+    await say(h, handle, "무슨 뜻이야?")
+    assert h.services.engine.respond_voice.await_count == 2
+
+
+async def test_rejoin_does_not_restore_followup_or_cooldown(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    await say(h, handle, TRIGGER)
+    session.invalidate(1)
+    assert not session.followups and not session.handled
+    assert not session.history
+    assert await session.change_consent(1, session.version(1), "join")
+    await say(h, handle, "어제 먹었어")
+    h.services.engine.respond_voice.assert_awaited_once()
+    await say(h, handle, TRIGGER)
+    assert h.services.engine.respond_voice.await_count == 2
+    await h.manager.stop(1)
+    assert not session.followups and not session.handled
+
+
+async def test_name_change_during_budget_wait_suppresses_send_and_playback(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    checks = []
+
+    async def pending(*args, can_send, **kwargs):
+        session.current_names = lambda: ("새 별명",)
+        checks.append(await can_send())
+        return VoiceDecision(Reply("말하면 안 돼.", "neutral"), False)
+
+    h.services.engine.respond_voice.side_effect = pending
+    await say(h, handle, TRIGGER)
+    assert checks == [False]
+    h.services.tts.synthesize.assert_not_awaited()
+    assert not session.followups
+
+
+async def test_revocation_aborts_split_wait(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    h.services.stt.transcribe.return_value = "레드야!"
+    await handle.receive(1, PCM)
+    await until(lambda: bool(session.history))
+    session.invalidate(1)
+    await asyncio.wait_for(session.queue.join(), 3)
+    h.services.engine.respond_voice.assert_not_awaited()
+    assert not session.history and not session.followups
+
+
+async def test_distinct_concurrent_speakers_and_zero_timing(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    session.timing = DialogueTiming(0, 0, 0)
+    engine = h.services.engine.respond_voice
+    h.services.stt.transcribe.side_effect = ["레드", "나는 레드에게 물어볼래"]
+    await handle.receive(1, PCM)
+    await handle.receive(2, PCM)
+    await asyncio.wait_for(session.queue.join(), 3)
+    assert engine.await_count == 2
+    assert not session.followups
+    h.services.stt.transcribe.side_effect = None
+    await say(h, handle, "나는 레드에게 물어볼래", 2)
+    assert engine.await_count == 3
+    await say(h, handle, "어제 먹었어", 2)
+    assert engine.await_count == 3
+
+
+async def test_health_is_rechecked_after_long_dispatch_wait(voice_bot, monkeypatch):
+    h = voice_bot
+    handle = await h.start()
+    h.services.tts.health.side_effect = [None, RuntimeError("offline")]
+    sent = []
+
+    async def dispatch(*args, can_send, **kwargs):
+        monkeypatch.setattr(voice, "TTS_CHECK_SECONDS", 0)
+        if await can_send():
+            sent.append(True)
+        return VoiceDecision(None, False)
+
+    h.services.engine.respond_voice.side_effect = dispatch
+    await say(h, handle, TRIGGER)
+    assert h.services.tts.health.await_count == 2
+    assert not sent
+    h.services.tts.synthesize.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_only_complete_stream_opens_followup(voice_bot, failed):
+    h = voice_bot
+    handle = await h.start()
+
+    @asynccontextmanager
+    async def stream(reply, *, can_send):
+        assert await can_send()
+        yield object()
+        if failed:
+            raise RuntimeError("stream failure")
+
+    h.services.tts.synthesize_stream = stream
+    handle.play_pcm = AsyncMock()
+    await say(h, handle, TRIGGER)
+    session = h.manager.sessions[1]
+    assert bool(session.followups) is not failed
+    assert isinstance(session.history[-1][1], PlayedTurn) is not failed
+    handle.play_pcm.assert_awaited_once()
+    handle.play_wav.assert_not_awaited()
+
+
+async def test_followup_arriving_during_post_playback_checks(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    h.services.stt.transcribe.side_effect = [TRIGGER, "어제 먹었어"]
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def confirm(*args):
+        if handle.play_wav.await_count and not entered.is_set():
+            entered.set()
+            await resume.wait()
+        return True
+
+    h.can_process.side_effect = confirm
+    await handle.receive(1, PCM)
+    await asyncio.wait_for(entered.wait(), 2)
+    await handle.receive(1, PCM)
+    resume.set()
+    await asyncio.wait_for(session.queue.join(), 3)
+    assert h.services.engine.respond_voice.await_count == 2
+    assert h.services.engine.respond_voice.await_args.kwargs["followup"] is True

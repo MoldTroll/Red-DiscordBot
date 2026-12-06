@@ -253,7 +253,9 @@ def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
         raw["tts_url"],
         raw["model"],
         budget_group=_budget_group(raw),
-        timing=DialogueTiming(**{key: raw[key] for key in TIMING_LIMITS}),
+        timing=DialogueTiming()
+        if text_only
+        else DialogueTiming(**{key: raw[key] for key in TIMING_LIMITS}),
         **credential_paths(directory, raw),
     )
 

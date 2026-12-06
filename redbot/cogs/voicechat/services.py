@@ -72,8 +72,13 @@ class _RequestProgress:
     body_started: bool = False
 
 
+@dataclass(frozen=True)
+class _Synthesis:
+    can_send: Callable[[], Awaitable[bool]]
+
+
 def request_trace_config() -> aiohttp.TraceConfig:
-    """Responses 헤더와 본문 송신 전에 예약 월과 최신 권한을 확인한다."""
+    """합성·Responses의 헤더와 본문을 보내기 전에 권한과 Responses 예약 월을 확인한다."""
     trace = aiohttp.TraceConfig()
 
     async def started(session, ctx, params):
@@ -82,6 +87,8 @@ def request_trace_config() -> aiohttp.TraceConfig:
 
     async def sending_headers(session, ctx, params):
         progress = ctx.trace_request_ctx
+        if isinstance(progress, _Synthesis) and not await progress.can_send():
+            raise ServiceError("Synthesis request is no longer permitted.")
         if isinstance(progress, _RequestProgress):
             if progress.can_send is not None and not await progress.can_send():
                 raise ServiceError("Character request is no longer permitted.")
@@ -92,6 +99,8 @@ def request_trace_config() -> aiohttp.TraceConfig:
 
     async def sending_chunk(session, ctx, params):
         progress = ctx.trace_request_ctx
+        if isinstance(progress, _Synthesis) and not await progress.can_send():
+            raise ServiceError("Synthesis request is no longer permitted.")
         if not isinstance(progress, _RequestProgress):
             return
         # aiohttp는 별도 작업에서 본문을 쓸 수 있다. 이 훅은 실제 쓰기 직전에 호출된다.
@@ -339,7 +348,7 @@ class WorkerClient:
             raise TranscriptTooLong("Transcription exceeded the character limit.")
         return text.strip()
 
-    async def synthesize(self, reply: Reply) -> bytes:
+    async def synthesize(self, reply: Reply, *, can_send=None) -> bytes:
         _check_reply(reply)
         data = await _request(
             self.session,
@@ -350,12 +359,15 @@ class WorkerClient:
             max_bytes=MAX_WAV_BYTES,
             timeout=75,
             json=asdict(reply),
+            trace_request_ctx=_Synthesis(can_send) if can_send is not None else None,
         )
         _check_wav(data)
         return data
 
     @asynccontextmanager
-    async def synthesize_stream(self, reply: Reply) -> AsyncIterator[bytes | AsyncIterator[bytes]]:
+    async def synthesize_stream(
+        self, reply: Reply, *, can_send=None
+    ) -> AsyncIterator[bytes | AsyncIterator[bytes]]:
         """한 번만 요청한다. 워커가 WAV로 응답하면 그 응답을 그대로 사용한다."""
         _check_reply(reply)
         async with _response(
@@ -367,6 +379,7 @@ class WorkerClient:
             accept=(PCM_TYPE, "audio/wav;q=0.9"),
             timeout=75,
             json=asdict(reply),
+            trace_request_ctx=_Synthesis(can_send) if can_send is not None else None,
         ) as response:
             if response.content_type == PCM_TYPE:
                 async with aclosing(_pcm_blocks(response.content)) as blocks:

@@ -230,6 +230,14 @@ async def test_voice_trigger_and_text_mention_compete_for_last_request(chat, mon
     uid = chat.author.id
     assert await session.change_consent(uid, session.version(uid), "join")
 
+    def respond(*args, **kwargs):
+        if kwargs["json"]["text"]["format"]["name"] == "voice_decision":
+            output = model_response({"reply": asdict(REPLY), "end": False})
+            return json.dumps({**output, **reported_usage()}).encode()
+        return chat.request.return_value
+
+    chat.request.side_effect = respond
+
     # 실제 두 경로가 모두 원장 앞에 도착했을 때 마지막 자리를 동시에 요청한다.
     barrier = Barrier(2)
     reserve = cog._budget.reserve
