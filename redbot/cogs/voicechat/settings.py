@@ -8,7 +8,7 @@ import aiohttp
 
 from .budget import BudgetError, validate_group
 from .names import MAX_NAMES, valid_name, valid_phonetic_name
-from .services import MAX_CHARACTER_CHARS, CharacterEngine, WorkerClient
+from .services import MAX_CHARACTER_CHARS, MAX_VOICE_POLICY_CHARS, CharacterEngine, WorkerClient
 
 
 MAX_FILE_BYTES = 16 * 1024
@@ -66,6 +66,7 @@ class Settings:
     budget_group: str = "default"
     timing: DialogueTiming = DialogueTiming()
     phonetic_names: tuple[str, ...] = ()
+    voice_policy: str = ""
 
 
 @dataclass(frozen=True)
@@ -224,6 +225,50 @@ def parse_character(data: bytes) -> str:
     return character
 
 
+def _check_policy_files(path: Path, metadata: os.stat_result, protected: tuple[Path, ...]):
+    """인증 파일이 교체되더라도 같은 경로를 공통 지침으로 읽지 않는다."""
+    resolved = path.resolve(strict=True)
+    for other in protected:
+        if other.resolve() == resolved:
+            raise SettingsError("공통 음성 지침은 캐릭터·설정·인증 파일과 분리하세요.")
+        try:
+            info = other.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        if os.path.samestat(metadata, info):
+            raise SettingsError("공통 음성 지침은 캐릭터·설정·인증 파일과 분리하세요.")
+
+
+def _read_voice_policy(directory: Path, credentials: dict[str, Path]) -> str:
+    """호스트 운영자가 명시한 공통 지침만 읽고 Markdown 안의 링크는 해석하지 않는다."""
+    source = os.environ.get("RED_VOICECHAT_POLICY_FILE")
+    if source is None:
+        return ""
+    path = Path(source)
+    if not path.is_absolute() or path.suffix.lower() != ".md":
+        raise SettingsError("RED_VOICECHAT_POLICY_FILE에 Markdown 파일의 절대 경로를 지정하세요.")
+    try:
+        files = (directory / "character.md", directory / "voicechat.json", *credentials.values())
+        initial = path.lstat()
+        _check_single_file(initial)
+        _check_policy_files(path, initial, files)
+        data, metadata = read_bounded_file(path, single_file=True)
+        _check_policy_files(path, metadata, files)
+        current = path.lstat()
+        _check_single_file(current)
+        if any(
+            not os.path.samestat(metadata, info) or metadata.st_mtime_ns != info.st_mtime_ns
+            for info in (initial, current)
+        ):
+            raise SettingsError("공통 음성 지침이 변경되었습니다. 다시 시도하세요.")
+        policy = data.decode("utf-8-sig").strip()
+    except (OSError, UnicodeError, RuntimeError):
+        raise SettingsError("공통 음성 지침의 읽기 권한과 UTF-8 인코딩을 확인하세요.") from None
+    if not 1 <= len(policy) <= MAX_VOICE_POLICY_CHARS:
+        raise SettingsError(f"공통 음성 지침은 1~{MAX_VOICE_POLICY_CHARS}자여야 합니다.")
+    return policy
+
+
 def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
     raw = _read_values(directory) if values is None else values
     if not isinstance(raw, dict):
@@ -262,6 +307,7 @@ def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
         not isinstance(raw[k], str) or not raw[k].strip() for k in ("stt_url", "tts_url", "model")
     ):
         raise SettingsError("STT/TTS URL과 모델 이름을 확인하세요.")
+    credentials = credential_paths(directory, raw)
     return Settings(
         tuple(n.strip() for n in names),
         character,
@@ -273,7 +319,8 @@ def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
         timing=DialogueTiming()
         if text_only
         else DialogueTiming(**{key: raw[key] for key in TIMING_LIMITS}),
-        **credential_paths(directory, raw),
+        voice_policy="" if text_only else _read_voice_policy(directory, credentials),
+        **credentials,
     )
 
 
@@ -303,6 +350,7 @@ def build_engine(
         _read(settings.openai_key_file, "openai_key_file").rstrip("\r\n"),
         settings.model,
         budget=budget,
+        voice_policy=settings.voice_policy,
     )
 
 
