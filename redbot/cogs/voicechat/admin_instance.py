@@ -1,7 +1,6 @@
 """일반 채팅 추론 수준, 캐릭터 파일, 공유 예산을 관리한다."""
 
 import asyncio
-import re
 
 from .budget import BudgetError, dollar_limit_micros, validate_request_limit
 from .budget_admin import budget_report, format_budget
@@ -133,9 +132,7 @@ def _character_change(intent, original):
 
 def _budget_value(intent):
     if intent.key == "limit":
-        if not re.fullmatch(r"[0-9]{1,5}", intent.value):
-            raise BudgetError("월 요청 한도는 0~20000회로 지정하세요.")
-        return validate_request_limit(int(intent.value))
+        return validate_request_limit(intent.value)
     usd = None if intent.value == "off" else intent.value
     dollar_limit_micros(usd)
     return usd
@@ -143,7 +140,7 @@ def _budget_value(intent):
 
 def _budget_label(key, value):
     if key == "limit":
-        return f"{value:,}회"
+        return "요청 횟수 무제한" if value is None else f"{value:,}회"
     return "달러 한도 없음" if value is None else f"${value}"
 
 
@@ -216,6 +213,7 @@ async def write_instance(cog, ctx, intent, snapshot) -> str:
         if group != ledger.group:
             raise BudgetError("공유 예산 그룹이 바뀌었습니다. 다시 요청하세요.")
         setter = ledger.set_limit if key == "limit" else ledger.set_dollar_limit
-        await asyncio.to_thread(setter, value, expected=expected)
+        argument = intent.value if key == "limit" else value
+        await asyncio.to_thread(setter, argument, expected=expected)
         return f"공유 그룹 {group} 전체에 월간 한도를 적용했어요. {_budget_label(key, value)}"
     raise SettingsError("변경할 수 없는 설정입니다.")

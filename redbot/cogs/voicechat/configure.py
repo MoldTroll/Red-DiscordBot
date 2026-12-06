@@ -346,7 +346,7 @@ def _budget_parser(actions):
     operations = budget.add_subparsers(dest="operation", required=True)
     operations.add_parser("usage", help="VoiceChat을 로드한 인스턴스 수와 이번 UTC 월의 전체·인스턴스별·모델별 사용량")
     limit = operations.add_parser("limit", help="그룹 전체 월 요청 상한 변경")
-    limit.add_argument("requests", type=int)
+    limit.add_argument("requests", help="0~20000회 또는 off(무제한). 0은 새 요청을 차단합니다.")
     usd = operations.add_parser("usd", help="그룹 전체 월 달러 상한 변경")
     usd.add_argument("amount", help="미국 달러 금액 또는 off")
     price = operations.add_parser("price", help="백만 토큰당 모델 단가 변경(미국 달러)")

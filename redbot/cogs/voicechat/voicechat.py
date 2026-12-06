@@ -676,10 +676,14 @@ class VoiceChat(commands.Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @voicechat.command()
+    @voicechat.command(ignore_extra=False)
     @commands.is_owner()
-    async def limit(self, ctx, requests: Optional[int] = None):
-        """이번 UTC 월의 GPT 요청 사용량을 보거나 그룹 전체의 요청 상한을 바꿉니다."""
+    async def limit(self, ctx, requests: Optional[str] = None):
+        """이번 UTC 월의 GPT 요청 사용량을 보거나 그룹 전체의 요청 상한을 바꿉니다.
+
+        0~20000회 또는 off(무제한)를 지정하세요. 0은 새 요청을 차단합니다.
+        횟수 제한을 해제해도 사용량 집계와 달러 상한은 유지됩니다.
+        """
         if requests is None:
             await self._show_budget(ctx, "usage", detailed=False)
         else:

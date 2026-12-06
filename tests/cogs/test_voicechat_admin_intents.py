@@ -309,6 +309,12 @@ def test_read(text, key):
         ("채팅 추론 수준을 기본값으로 되돌려줘", "chat_effort", "default"),
         ("일일 조회 한도를 15회로 바꿔줘", "daily", "15"),
         ("월 요청 한도를 1,000회로 설정해 줘", "limit", "1000"),
+        ("GPT 월간 요청 한도를 0회로 바꿔줘", "limit", "0"),
+        ("월 GPT 요청 한도를 무제한으로 설정해줘", "limit", "off"),
+        ("GPT 요청 제한 풀어줘", "limit", "off"),
+        ("월 요청 한도 해제해줘", "limit", "off"),
+        ("GPT 월간 호출 횟수 상한을 없애 줄래?", "limit", "off"),
+        ("이번 달 요청 횟수를 무제한으로 바꿔 주세요", "limit", "off"),
         ("월 비용 한도를 10.50달러로 설정해줘", "usd", "10.50"),
         ("달러 상한 꺼 줘", "usd", "off"),
         ("앞으로 존댓말로 말해줘", "character_add", "존댓말로 말하세요."),
@@ -339,6 +345,12 @@ def test_proposal(text, key, value):
         "접두사와별명을루비로 바꿔줘",
         "임베드 꺼줘\n대화 허용해줘",
         "월 요청 한도를 1,20회로 설정해줘",
+        "월 요청 한도 해제해?",
+        "GPT 요청 제한 풀지 마",
+        "월 GPT 요청 한도를 무제한으로 바꾸면 어떻게 돼?",
+        "요청 한도랑 달러 한도 해제해줘",
+        "일일 조회 한도를 무제한으로 해줘",
+        "한도 꺼줘",
         "웹 검색을 켜지 마",
         "공식 공지 조회 꺼줘, 웹 검색도 꺼줘",
         "검색 엔진을 https://example.org로 바꿔줘",
@@ -360,6 +372,11 @@ def test_proposal(text, key, value):
 )
 def test_no_proposal_for_ambiguous_requests(text):
     assert parse_intent(text) == Intent("unclear")
+
+
+def test_stopping_requests_does_not_lift_the_request_limit():
+    assert parse_intent("GPT 요청 꺼줘") != Intent("limit", "off")
+    assert parse_intent("GPT 요청 한도 꺼줘") == Intent("limit", "off")
 
 
 @pytest.mark.parametrize("text", ["안녕", "오늘 뭐 해?", "!set prefix !", "예를 들어 임베드 꺼줘"])
