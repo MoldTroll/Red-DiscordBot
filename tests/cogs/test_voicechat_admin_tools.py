@@ -10,7 +10,7 @@ import pytest
 from redbot.cogs.voicechat import services
 from redbot.cogs.voicechat.setting_tools import SettingTool
 
-from .test_voicechat_admin_dm import ask, click, dm_cog
+from .test_voicechat_admin_dm import ask, click, dm_cog, set_dm_chat_model
 from .test_voicechat_services import model_response
 
 
@@ -155,6 +155,127 @@ async def auto_setting(dm_cog, monkeypatch):
 
 
 _UNKNOWN = "어떤 엔진으로 얘기 중이니?"
+_AVAILABLE_MODELS = "쓸 수 있는 모델과 추론깊이 알려줘"
+
+
+async def test_dm_available_models_lists_only_live_known_models_without_generation(
+    dm_cog, greeting, auto_setting
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    await ask(dm_cog, "서버 123 요약 모델 알려줘")
+    ids = ("gpt-6.1-terra", "gpt-6.2-sol", "ft:private-project", "gpt-999-private")
+    greeting.request.return_value = json.dumps(
+        {"object": "list", "data": [{"id": model, "owned_by": "private-owner"} for model in ids]}
+    ).encode()
+    ctx = await ask(dm_cog, _AVAILABLE_MODELS)
+    greeting.request.assert_awaited_once()
+    args, kwargs = greeting.request.await_args
+    assert args[1] == "GET" and str(args[2]) == "https://api.openai.com/v1/models"
+    assert not {"json", "data", "params"}.intersection(kwargs)
+    assert dm_cog._budget.report()["totals"]["requests"] == 0
+    response = "\n".join(call.args[0] for call in ctx.send.await_args_list)
+    assert all(model in response for model in ids[:2])
+    assert all(level in response for level in ("none", "low", "medium", "high", "xhigh", "max"))
+    for hidden in (*ids[2:], "gpt-6.2-astra", "private-owner", "test-only"):
+        assert hidden not in response
+    assert "view" not in ctx.send.await_args.kwargs
+
+
+async def test_dm_available_models_checks_owner_and_command_before_request(dm_cog, greeting):
+    ctx = await ask(dm_cog, _AVAILABLE_MODELS, user=8)
+    ctx.send.assert_not_awaited()
+    tool = dm_cog._assistant.tools["available_models"]
+    assert tool.apply is None
+    dm_cog.bot.get_command(tool.global_command).enabled = False
+    await ask(dm_cog, _AVAILABLE_MODELS)
+    greeting.request.assert_not_awaited()
+
+
+async def test_dm_available_models_rechecks_owner_after_request(dm_cog, greeting):
+    async def revoke(*args, **kwargs):
+        dm_cog.bot.owner_ids.remove(7)
+        return b'{"object":"list","data":[{"id":"gpt-6.1-terra"}]}'
+
+    greeting.request.side_effect = revoke
+    ctx = await ask(dm_cog, _AVAILABLE_MODELS)
+    greeting.request.assert_awaited_once()
+    ctx.send.assert_not_awaited()
+
+
+async def test_dm_available_models_failure_does_not_reveal_credentials(dm_cog, greeting):
+    greeting.request.side_effect = services.ServiceError("private-owner: test-only")
+    ctx = await ask(dm_cog, _AVAILABLE_MODELS)
+    greeting.request.assert_awaited_once()
+    response = ctx.send.await_args.args[0]
+    assert "모델" in response
+    assert "private-owner" not in response and "test-only" not in response
+    assert dm_cog._budget.report()["totals"]["requests"] == 0
+
+
+async def test_dm_chat_model_effort_and_global_status_stay_local(dm_cog, greeting, auto_setting):
+    model = "gpt-6.1-terra"
+    set_dm_chat_model(dm_cog, model)
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    assert await auto_setting()
+    for question in (
+        "너 지금 채팅 대화 모델 알고싶어",
+        "생각 깊이는 어느정도야",
+        "전역설정 보고싶은데",
+        "너 지금 채팅 대화 모델, 생각 깊이까지 알고싶어",
+        "추론 수준은 어느정도야",
+    ):
+        ctx = await ask(dm_cog, question)
+        ctx.send.assert_awaited_once()
+        response = ctx.send.await_args.args[0]
+        assert model in response and "추론 수준" in response and "기본" in response
+        assert "(medium)" in response and "view" not in ctx.send.await_args.kwargs
+        if question == "전역설정 보고싶은데":
+            assert "접두사" in response
+    greeting.request.assert_not_awaited()
+    assert dm_cog._budget.report()["totals"]["requests"] == 0
+
+
+async def test_dm_chat_effort_write_cannot_be_reinterpreted_as_summary_write(
+    dm_cog, greeting, auto_setting
+):
+    set_dm_chat_model(dm_cog, "gpt-6.1-terra")
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    await ask(dm_cog, "서버 123 요약 모델 알려줘")
+    greeting.propose("effort", "low")
+    ctx = await ask(dm_cog, "일반 채팅 추론 수준을 낮게 설정해줘")
+    assert "일반 채팅" in ctx.send.await_args.args[0]
+    await click(ctx)
+    assert await dm_cog.config.chat_effort_override() == {
+        "model": "gpt-6.1-terra",
+        "effort": "low",
+    }
+    ctx = await ask(dm_cog, "서버 123 요약 추론 수준 알려줘")
+    assert "high" in ctx.send.await_args.args[0]
+    greeting.request.assert_not_awaited()
+
+
+async def test_dm_ai_chat_effort_requires_explicit_scope_and_current_consent(
+    dm_cog, greeting, auto_setting
+):
+    set_dm_chat_model(dm_cog, "gpt-6.1-terra")
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    greeting.propose("chat_effort", "high")
+    ctx = await ask(dm_cog, "일반 채팅 모델을 gpt-6.2-sol로 바꿔줘")
+    assert "view" not in ctx.send.await_args.kwargs
+    greeting.request.assert_not_awaited()
+
+    await ask(dm_cog, "일반 채팅 모델 알려줘")
+    ctx = await ask(dm_cog, "생각 깊이가 더 높았으면 좋겠어")
+    assert "chat_effort" not in advertised_keys(greeting)
+    assert "view" not in ctx.send.await_args.kwargs
+
+    pending = await ask(dm_cog, "채팅의 추론 수준이 높았으면 좋겠어")
+    assert "chat_effort" in advertised_keys(greeting)
+    assert "effort" not in advertised_keys(greeting)
+    assert await dm_cog.config.chat_effort_override() is None
+    await ask(dm_cog, "DM 자동 해석 꺼줘")
+    await click(pending)
+    assert await dm_cog.config.chat_effort_override() is None
 
 
 async def test_auto_interpretation_needs_opt_in_and_only_sends_current_dm(

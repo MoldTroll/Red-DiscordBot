@@ -1,11 +1,97 @@
-"""봇 소유자에게 채팅 모델을 알리고 캐릭터 파일과 공유 예산을 관리한다."""
+"""일반 채팅 추론 수준, 캐릭터 파일, 공유 예산을 관리한다."""
 
 import asyncio
 import re
 
 from .budget import BudgetError, dollar_limit_micros, validate_request_limit
 from .budget_admin import budget_report, format_budget
-from .settings import SettingsError, parse_character, read_chat_model
+from .chat_reasoning import default_effort, effective_effort, supported_efforts
+from .services import ServiceError
+from .settings import SettingsError, build_engine, parse_character, read_chat_model, read_settings
+
+
+_LEVELS = {
+    "none": "없음",
+    "low": "낮음",
+    "medium": "중간",
+    "high": "높음",
+    "xhigh": "매우 높음",
+    "max": "최대",
+}
+
+
+def _effort_label(model, override):
+    level = effective_effort(model, override)
+    if level is not None:
+        return f"{_LEVELS[level]} ({level}) · 직접 지정"
+    default = default_effort(model)
+    label = f"{_LEVELS[default]} ({default}) · " if default else ""
+    label += "모델 기본값 (API 요청에서 미지정)"
+    if override is not None:
+        label += "\n저장된 추론 수준은 현재 모델에 적용되지 않아요."
+    return label
+
+
+def _effort_override(model, value):
+    if value == "default":
+        return None
+    choices = supported_efforts(model)
+    if not choices:
+        raise SettingsError(f"{model}의 추론 수준은 모델 기본값만 사용할 수 있어요.")
+    if value not in choices:
+        raise SettingsError(f"{model}에서 선택할 수 있는 값은 기본값, {', '.join(choices)}예요.")
+    return {"model": model, "effort": value}
+
+
+async def _inspect_chat(cog, intent):
+    model = await asyncio.to_thread(read_chat_model, cog.directory)
+    override = await cog.config.chat_effort_override()
+    level = _effort_label(model, override)
+    if intent.value is None:
+        choices = supported_efforts(model)
+        current = f"{model}\n일반 채팅 추론 수준 · {level}"
+        if choices:
+            current += f"\n선택 가능 · 기본값 / {' / '.join(choices)}"
+        return current, None, None
+    new = _effort_override(model, intent.value)
+    return f"{model} · {level}", _effort_label(model, new), (model, override)
+
+
+async def _available_models(cog):
+    try:
+        settings = await asyncio.to_thread(read_settings, cog.directory, text_only=True)
+        engine = await asyncio.to_thread(build_engine, settings, cog._http, budget=cog._budget)
+        models = await engine.available_chat_models()
+    except (ServiceError, SettingsError, OSError):
+        raise SettingsError(
+            "지금은 OpenAI 모델 목록을 확인할 수 없어요. 연결과 모델 목록 조회 권한을 확인해 주세요. "
+            "‘채팅 모델 알려줘’로 현재 설정은 따로 볼 수 있어요."
+        ) from None
+
+    level = _effort_label(settings.model, await cog.config.chat_effort_override())
+    lines = [f"현재 일반 채팅 · {settings.model}\n추론 수준 · {level}"]
+    if settings.model not in models:
+        lines.append("현재 모델은 이번 API 조회 결과에 없어요.")
+        if not supported_efforts(settings.model):
+            lines.append("현재 모델의 지원 단계를 확인하지 못해 기본값만 사용해요.")
+    groups = {}
+    for model in models:
+        groups.setdefault(supported_efforts(model), []).append(model)
+    if groups:
+        lines.append("\n이 봇의 OpenAI API에서 조회된 채팅 모델과 선택 가능한 추론 수준")
+        for levels, names in groups.items():
+            choices = "기본값 / " + " / ".join(levels) if levels else "기본값만 사용 (지원 단계 미확인)"
+            lines.append(f"\n• {', '.join(names)}\n↳ {choices}")
+    else:
+        lines.append("\n이 봇이 안내할 수 있는 채팅 모델이 API 목록에 없어요.")
+    lines.extend(
+        (
+            "\n현재 모델과 봇에 등록된 채팅 모델만 표시해요. 실제 호출 가능 여부와 요금은 별도로 확인해야 해요.",
+            "일반 채팅 모델 이름은 조회 전용이에요. 추론 수준은 바꿀 수 있어요.",
+            "서버별 공지·검색 요약은 low / medium / high / xhigh 중에서 설정해요.",
+        )
+    )
+    return "\n".join(lines)
 
 
 def _character_change(intent, original):
@@ -38,9 +124,10 @@ def _budget_label(key, value):
 
 async def inspect_instance(cog, intent) -> tuple[str, str | None, object]:
     key = intent.key
-    if key == "chat_model" and intent.value is None:
-        model = await asyncio.to_thread(read_chat_model, cog.directory)
-        return model, None, None
+    if key == "available_models" and intent.value is None:
+        return await _available_models(cog), None, None
+    if key == "chat_effort" or (key == "chat_model" and intent.value is None):
+        return await _inspect_chat(cog, intent)
     if key in ("character", "character_add", "character_replace"):
         from .configure import read_character
 
@@ -70,6 +157,18 @@ async def write_instance(cog, ctx, intent, snapshot) -> str:
     key = intent.key
     if intent.value is None:
         raise SettingsError("변경할 값을 입력해 주세요.")
+    if key == "chat_effort":
+        setting = cog.config.chat_effort_override
+        async with setting.get_lock():
+            current = await setting()
+            model = await asyncio.to_thread(read_chat_model, cog.directory)
+            if (model, current) != snapshot:
+                raise SettingsError("채팅 모델이나 추론 수준이 바뀌었어요. 현재 값을 확인하고 다시 요청하세요.")
+            new = _effort_override(model, intent.value)
+            await cog._require_owner(ctx)
+            cog._check_open()
+            await setting.set(new)
+        return f"일반 채팅 추론 수준을 저장했어요.\n{model} · {_effort_label(model, new)}"
     if key in ("character_add", "character_replace"):
         from .configure import RevisionChanged, apply_character
 

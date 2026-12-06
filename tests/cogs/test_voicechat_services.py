@@ -325,6 +325,7 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
         assert request.headers["Authorization"] == "Bearer cloud-secret"
         body = await request.json()
         assert body["model"] == "test-model"
+        assert "reasoning" not in body
         assert body["service_tier"] == "default"
         assert body["store"] is False
         assert "tools" not in body and "tool_choice" not in body
@@ -391,6 +392,7 @@ async def test_character_chooses_reply_or_function_in_one_turn(monkeypatch, uses
     assert body["tools"] == [NEWS_TOOL] and body["tool_choice"] == "auto"
     assert body["parallel_tool_calls"] is False
     assert body["model"] == "test-model" and body["max_output_tokens"] == 200
+    assert "reasoning" not in body
     assert body["text"]["format"]["name"] == "character_reply"
     assert "공식 공지 도구" in body["instructions"]
     assert question not in body["instructions"]

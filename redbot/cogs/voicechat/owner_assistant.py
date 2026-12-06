@@ -13,7 +13,14 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
-from .admin_intents import Intent, looks_like_setting, parse_intent
+from .admin_intents import (
+    Intent,
+    is_chat_effort_request,
+    is_chat_model_request,
+    is_unqualified_effort,
+    looks_like_setting,
+    parse_intent,
+)
 from .budget import BudgetError
 from .services import MAX_TRANSCRIPT_CHARS, ServiceError
 from .setting_tools import TOOLS, guild_name
@@ -23,7 +30,9 @@ from .text import _dedicated_role, _question
 log = logging.getLogger("red.cogs.voicechat")
 _HELP = (
     "설정을 한 번에 하나씩 물어보거나 바꿔 달라고 해 주세요.\n"
-    "• 설정 알려줘 / 서버 목록 보여줘 / 성격 보여줘 / 지금 채팅 모델 알려줘\n"
+    "• 전역 설정 보여줘 / 서버 목록 보여줘 / 성격 보여줘 / 채팅 모델과 생각 깊이 알려줘\n"
+    "• 쓸 수 있는 모델과 추론 깊이 알려줘\n"
+    "• 채팅 추론 수준을 높음으로 바꿔줘 / 채팅 추론 수준을 기본값으로 돌려줘\n"
     "• DM 자동 해석 켜줘 / DM 자동 해석 꺼줘 (이 봇에 DM으로만 요청)\n"
     "• 앞으로 존댓말로 말해줘 / 성격을 “짧고 친절하게 답해.”로 교체해줘\n"
     "• 전역 접두사를 !로 바꿔줘 / 임베드 꺼줘 / 언어를 한국어로 바꿔줘\n"
@@ -36,6 +45,7 @@ _HELP = (
 )
 _EXPIRED = "이 메뉴를 사용할 수 없어요. 봇 소유자가 새로 요청해 주세요."
 _LIFETIME = 120
+_MODEL_READ_TTL = 120
 _AUTO = re.compile(
     r"(?:dm|디엠)?\s*(?:ai\s*)?자동\s*해석(?:을|은)?\s*"
     r"(?:(?P<on>켜|켜기|활성화해|on)|(?P<off>꺼|끄기|끄고\s*싶어|해제해|중지해|off)|상태|조회)?"
@@ -71,7 +81,7 @@ def _sensitive(text):
 def _scope(text):
     """서버를 추측하거나 이전 대화에서 가져오지 않는다."""
     text = re.sub(r"^(?:지금|현재) +", "", text)
-    match = re.match(r"^(?:전역|봇 *기본값?|봇 *전체)(?:에서|의)? +(.+)$", text)
+    match = re.match(r"^(?:전역|봇 *기본값?|봇 *전체)(?:에서|의)?(?: +|(?=설정))(.+)$", text)
     if match:
         return "global", None, match[1]
     match = re.match(r"^서버 *(?:ID *)?([0-9]{1,20})(?:에서|의|에)? +(.+)$", text, re.I)
@@ -120,7 +130,7 @@ class _Menu(discord.ui.View):
 
     async def on_timeout(self):
         if self.assistant.menus.get(self.ctx.author.id) is self:
-            self.assistant.forget(self.ctx.author.id)
+            self.assistant._close_menu(self.ctx.author.id)
 
     def add(self, item, action):
         async def clicked(interaction):
@@ -153,7 +163,7 @@ class _Menu(discord.ui.View):
                 await self.assistant.run(self.ctx, run_current)
             finally:
                 if self.assistant.menus.get(user_id) is self:
-                    self.assistant.forget(user_id)
+                    self.assistant._close_menu(user_id)
 
         item.callback = clicked
         self.add_item(item)
@@ -175,13 +185,24 @@ class OwnerAssistant:
         }:
             raise ValueError("설정 도구 이름이 중복됩니다.")
         self.menus = {}
+        self._summary_reads = {}
         self._lock = asyncio.Lock()
         self._auto_blocked = set()
 
+    def _close_menu(self, user_id):
+        if menu := self.menus.pop(user_id, None):
+            menu.stop()
+
+    def _clear_summary(self, user_id):
+        if read := self._summary_reads.pop(user_id, None):
+            read[1].cancel()
+
     def forget(self, user_id=None):
-        for uid in list(self.menus) if user_id is None else (user_id,):
-            if menu := self.menus.pop(uid, None):
-                menu.stop()
+        for uid in (
+            self.menus.keys() | self._summary_reads.keys() if user_id is None else (user_id,)
+        ):
+            self._close_menu(uid)
+            self._clear_summary(uid)
 
     async def drain(self):
         async with self._lock:
@@ -273,6 +294,7 @@ class OwnerAssistant:
                 if options:
                     self.forget(ctx.author.id)
                 raise
+        return True
 
     async def run(self, ctx, action):
         async with self._lock:
@@ -332,6 +354,10 @@ class OwnerAssistant:
             return True
         scope, target, question = _scope(text)
         intent = parse_intent(question)
+        if scope == "global" and is_unqualified_effort(question):
+            global_intent = parse_intent("채팅 " + question)
+            if global_intent and global_intent.key == "chat_effort":
+                intent = global_intent
         unclear = intent is None or intent.key == "unclear"
         secret = _SECRET.search(text)
         auto = dm and unclear and await self._auto_enabled(request)
@@ -345,10 +371,21 @@ class OwnerAssistant:
             return True
         if secret or re.search(r"토큰|token", question, re.I) or (unclear and _sensitive(text)):
             action = partial(self._send, request, "인증 정보는 설정 도우미에서 다룰 수 없어요.")
+        elif (
+            unclear
+            and is_chat_model_request(question)
+            and not is_chat_effort_request(question)
+            and re.search(r"바꿔|설정해|변경|높여|낮춰", question)
+        ):
+            action = partial(
+                self._send,
+                request,
+                "일반 채팅 모델은 조회만 할 수 있어요. 추론 수준은 ‘채팅 추론 수준을 높음으로 바꿔줘’처럼 요청하세요.",
+            )
         elif unclear:
             action = partial(self._offer_ai, request, scope, target, question, auto=auto)
         else:
-            action = partial(self._route, request, scope, target, intent)
+            action = partial(self._route, request, scope, target, intent, question)
         if message.guild is None:
             await self.run(ctx, action)
         else:
@@ -412,11 +449,16 @@ class OwnerAssistant:
                 build_engine, settings, self.cog._http, budget=self.cog._budget
             )
             tools = await self._offers(ctx, scope, target)
+            if is_chat_model_request(question):
+                tools.pop("model", None)
+                tools.pop("effort", None)
+            if not is_chat_effort_request(question):
+                tools.pop("chat_effort", None)
             intent = await engine.interpret_setting(question, tools=tools, can_send=permitted)
             if intent.key in tools and self._tool(intent.key) is not tools[intent.key]:
                 raise SettingsError("설정 도구가 바뀌었어요. 다시 요청해 주세요.")
             if await permitted():
-                await self._route(ctx, scope, target, intent)
+                await self._route(ctx, scope, target, intent, question)
 
         if auto:
             return await interpret()
@@ -432,14 +474,37 @@ class OwnerAssistant:
             menu,
         )
 
-    async def _route(self, ctx, scope, target, intent):
+    async def _route(self, ctx, scope, target, intent, question=""):
+        if (
+            ctx.guild is None
+            and scope is None
+            and intent.key == "effort"
+            and intent.value is not None
+            and is_unqualified_effort(question)
+        ):
+            return await self._send(
+                ctx, "변경할 대상을 적어 주세요.\n• 채팅 추론 수준을 높음으로 바꿔줘\n• 요약 추론 수준을 높음으로 바꿔줘"
+            )
+        # 범위를 생략한 후속 조회에만 직전 요약 서버를 사용한다. 변경 대상은 추측하지 않는다.
+        if (
+            intent.value is None
+            and intent.key in ("effort", "chat_model")
+            and is_unqualified_effort(question)
+            and (scope == "global" or (scope is None and ctx.guild is None))
+        ):
+            read = self._summary_reads.get(ctx.author.id) if scope is None else None
+            if read and asyncio.get_running_loop().time() < read[1].when():
+                scope, target = "id", str(read[0])
+                intent = Intent("model" if intent.key == "chat_model" else "effort")
+            else:
+                intent = Intent("chat_model")
         key = intent.key
         if key in ("help", "unclear"):
             help_text = _HELP
             if self.bot.get_command("voicechat lookup"):
                 help_text += (
                     "\n• 웹 검색 켜줘 / 공식 공지 조회 꺼줘 / 검색 엔진을 SearXNG로 바꿔줘"
-                    "\n• 요약 모델 알려줘 / 추론 수준을 높음으로 바꿔줘 / 일일 조회 한도를 15회로 바꿔줘"
+                    "\n• 요약 모델 알려줘 / 요약 추론 수준을 높음으로 바꿔줘 / 일일 조회 한도를 15회로 바꿔줘"
                 )
             return await self._send(ctx, help_text)
         if key == "guilds":
@@ -525,21 +590,45 @@ class OwnerAssistant:
         return await tool.inspect(self.cog, guild, intent)
 
     async def _preview(self, ctx, guild, intent):
+        uid = ctx.author.id
+        self._clear_summary(uid)
+        if (
+            ctx.guild is not None
+            or guild is None
+            or intent.value is not None
+            or intent.key not in ("model", "effort", "status")
+        ):
+            return await self._preview_setting(ctx, guild, intent)
+
+        # 응답 중 삭제 요청이 들어와도 문맥을 복원하지 않는다. 원문과 설정값은 보관하지 않는다.
+        timer = asyncio.get_running_loop().call_later(_MODEL_READ_TTL, self._clear_summary, uid)
+        self._summary_reads[uid] = (guild.id, timer)
+        sent = False
+        try:
+            sent = await self._preview_setting(ctx, guild, intent)
+        finally:
+            if not sent:
+                self._clear_summary(uid)
+
+    async def _preview_setting(self, ctx, guild, intent):
         key = intent.key
         scope = "서버 " + guild_name(guild) if guild else "이 봇 전체"
         if key == "status":
             lines = [scope]
+            has_summary = False
             for tool in self.tools.values():
                 name = tool.guild_command if guild else tool.global_command
                 if not tool.overview or not name or not self.bot.get_command(name):
                     continue
                 try:
                     current, _, _ = await self._inspect(guild, Intent(tool.key), tool)
+                    if tool.key == "model":
+                        has_summary = True
                 except SettingsError:
                     current = "사용 불가"
                 lines.append(f"{tool.label} · {current}")
             lines.append("다른 설정은 ‘설정 도움말’로 확인하세요.")
-            return await self._send(ctx, "\n".join(lines))
+            return await self._send(ctx, "\n".join(lines)) and has_summary
 
         tool = self._tool(key)
         if not guild and tool.guild_command:

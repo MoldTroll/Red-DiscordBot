@@ -8,7 +8,7 @@ import discord
 import pytest
 
 from redbot.cogs import voicechat
-from redbot.cogs.voicechat import services
+from redbot.cogs.voicechat import owner_assistant, services
 from redbot.core import data_manager
 from redbot.core.core_commands import Core
 
@@ -69,6 +69,12 @@ def view(ctx):
     return ctx.send.await_args.kwargs["view"]
 
 
+def set_dm_chat_model(cog, model):
+    path = cog.directory / "voicechat.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**config, "model": model}), encoding="utf-8")
+
+
 async def click(ctx, label="적용", *, menu=None, **changes):
     interaction = SimpleNamespace(
         guild_id=None,
@@ -92,6 +98,9 @@ async def test_dm_requires_bot_owner_and_ignores_commands_and_unrelated_messages
     for text, kwargs in [
         ("설정 알려줘", {"user": 8}),
         ("채팅 모델 알려줘", {"user": 8}),
+        ("생각 깊이는 어느정도야", {"user": 8}),
+        ("전역설정 보고싶은데", {"user": 8}),
+        ("일반 채팅 추론 수준을 high로 변경해줘", {"user": 8}),
         ("전역 임베드 꺼줘", {"user": 8}),
         ("설정 알려줘", {"prefix": "!"}),
         ("설정 알려줘", {"attachments": [object()]}),
@@ -117,6 +126,7 @@ async def test_dm_chat_model_reads_instance_setting_without_key_or_changes(dm_co
     assert "view" not in ctx.send.await_args.kwargs
     ctx = await ask(dm_cog, "서버 123 검색 요약 모델은 뭐야?")
     assert "gpt-6.2-sol" in ctx.send.await_args.args[0]
+    assert "high" in ctx.send.await_args.args[0]
     assert path.read_bytes() == original
     config["model"] = "invalid @everyone"
     path.write_text(json.dumps(config), encoding="utf-8")
@@ -124,6 +134,108 @@ async def test_dm_chat_model_reads_instance_setting_without_key_or_changes(dm_co
     assert "모델 이름" in ctx.send.await_args.args[0]
     assert "invalid" not in ctx.send.await_args.args[0]
     assert dm_cog._budget.report()["totals"]["requests"] == 0
+
+
+async def test_dm_effort_follows_summary_reads_only_for_the_same_owner(dm_cog):
+    dm_cog.bot.owner_ids.add(8)
+    ctx = await ask(dm_cog, "요약 모델 알려줘")
+    await click(ctx, 456)
+    ctx = await ask(dm_cog, "생각 깊이는 어느정도야")
+    response = ctx.send.await_args.args[0]
+    assert "456" in response and "요약" in response and "high" in response
+    assert "view" not in ctx.send.await_args.kwargs
+
+    ctx = await ask(dm_cog, "추론 수준은 어느정도야", user=8)
+    assert "채팅" in ctx.send.await_args.args[0] and "456" not in ctx.send.await_args.args[0]
+    ctx = await ask(dm_cog, "추론 수준을 낮게 설정해줘")
+    assert "대상" in ctx.send.await_args.args[0] and "view" not in ctx.send.await_args.kwargs
+    ctx = await ask(dm_cog, "요약 추론 수준을 낮게 설정해줘")
+    select = next(i for i in view(ctx).children if isinstance(i, discord.ui.Select))
+    assert {opt.value for opt in select.options} == {"123", "456"}
+
+
+async def test_dm_explicit_scope_overrides_effort_context(dm_cog):
+    await ask(dm_cog, "서버 123 요약 모델 알려줘")
+    ctx = await ask(dm_cog, "전역 추론 수준 알려줘")
+    assert "채팅" in ctx.send.await_args.args[0]
+    ctx = await ask(dm_cog, "서버 456 추론 수준 알려줘")
+    assert "456" in ctx.send.await_args.args[0] and "요약" in ctx.send.await_args.args[0]
+    await ask(dm_cog, "지금 무슨 모델 써?")
+    ctx = await ask(dm_cog, "추론 수준은 어느정도야")
+    assert "채팅" in ctx.send.await_args.args[0]
+    ctx = await ask(dm_cog, "요약 추론 수준 알려줘")
+    assert any(isinstance(i, discord.ui.Select) for i in view(ctx).children)
+
+
+async def test_dm_effort_followup_rechecks_server_command_permission(dm_cog):
+    await ask(dm_cog, "서버 123 요약 모델 알려줘")
+    dm_cog.bot.get_command("voicechat lookup").disable_in(dm_cog.bot.get_guild(123))
+    ctx = await ask(dm_cog, "생각 깊이는 어느정도야")
+    assert "high" not in ctx.send.await_args.args[0]
+    assert "비활성" in ctx.send.await_args.args[0]
+
+
+@pytest.mark.parametrize("reason", ["expired", "erased"])
+async def test_dm_summary_read_context_is_temporary(dm_cog, monkeypatch, reason):
+    if reason == "expired":
+        monkeypatch.setattr(owner_assistant, "_MODEL_READ_TTL", 0.01)
+    await ask(dm_cog, "서버 123 요약 모델 알려줘")
+    if reason == "expired":
+        await asyncio.sleep(0.03)
+    else:
+        await dm_cog.red_delete_data_for_user(requester="user_strict", user_id=7)
+    assert 7 not in dm_cog._assistant._summary_reads
+    ctx = await ask(dm_cog, "생각 깊이는 어느정도야")
+    assert "채팅" in ctx.send.await_args.args[0]
+
+
+async def test_dm_chat_effort_levels_and_reset_need_confirmation(dm_cog):
+    model = "gpt-6.1-terra"
+    set_dm_chat_model(dm_cog, model)
+    setting = dm_cog.config.chat_effort_override
+    previous = None
+    for level in ("none", "low", "medium", "high", "xhigh", "max"):
+        ctx = await ask(dm_cog, f"일반 채팅 추론 수준을 {level}로 바꿔줘")
+        assert level in ctx.send.await_args.args[0]
+        assert await setting() == previous
+        await click(ctx)
+        previous = {"model": model, "effort": level}
+        assert await setting() == previous
+        ctx = await ask(dm_cog, "채팅 모델과 생각 깊이 알려줘")
+        response = ctx.send.await_args.args[0]
+        assert model in response and "추론 수준" in response
+        assert f"({level}) · 직접 지정" in response
+
+    ctx = await ask(dm_cog, "전역 추론 수준을 기본값으로 되돌려줘")
+    assert await setting() == previous
+    await click(ctx)
+    assert await setting() is None
+    ctx = await ask(dm_cog, "생각 깊이는 어느정도야")
+    assert "(medium)" in ctx.send.await_args.args[0] and "기본" in ctx.send.await_args.args[0]
+    assert dm_cog._budget.report()["totals"]["requests"] == 0
+
+
+async def test_dm_chat_effort_rejects_unsupported_model(dm_cog):
+    set_dm_chat_model(dm_cog, "gpt-4.1-mini")
+    ctx = await ask(dm_cog, "일반 채팅 추론 수준을 high로 바꿔줘")
+    assert "기본값" in ctx.send.await_args.args[0]
+    assert "view" not in ctx.send.await_args.kwargs
+    assert await dm_cog.config.chat_effort_override() is None
+
+
+@pytest.mark.parametrize("cause", ["model_changed", "setting_changed", "owner_revoked"])
+async def test_dm_chat_effort_rechecks_model_setting_and_owner(dm_cog, cause):
+    set_dm_chat_model(dm_cog, "gpt-6.1-terra")
+    ctx = await ask(dm_cog, "일반 채팅 추론 수준을 high로 바꿔줘")
+    if cause == "model_changed":
+        set_dm_chat_model(dm_cog, "gpt-6.2-sol")
+    elif cause == "setting_changed":
+        await dm_cog.config.chat_effort_override.set({"model": "gpt-6.1-terra", "effort": "low"})
+    else:
+        dm_cog.bot.owner_ids.remove(ctx.author.id)
+    expected = await dm_cog.config.chat_effort_override()
+    await click(ctx)
+    assert await dm_cog.config.chat_effort_override() == expected
 
 
 async def test_dm_confirmation_is_single_use_and_bound_to_requester_and_channel(dm_cog):
