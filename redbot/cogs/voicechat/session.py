@@ -43,6 +43,7 @@ class _Utterance:
     timestamp: str
     speaker: str
     pcm: bytes
+    names: tuple[str, ...]
 
     def forget_audio(self):
         self.pcm = b""
@@ -115,7 +116,11 @@ class _Session:
             user_id.to_bytes(8, "big"), key=self.speaker_key, digest_size=5
         ).hexdigest()
         recording = _Utterance(
-            self.loop.time(), datetime.now(timezone.utc).isoformat(), speaker, pcm
+            self.loop.time(),
+            datetime.now(timezone.utc).isoformat(),
+            speaker,
+            pcm,
+            names=tuple(self.current_names()),
         )
         expiry = self.loop.call_at(recording.received + HISTORY_SECONDS, recording.forget_audio)
         self.queue.put_nowait((recording, expiry))
@@ -186,7 +191,7 @@ class _Session:
         if (
             not self.history
             or recording.received <= self.next_call
-            or not match_name(text, self.current_names()).explicit_call
+            or not match_name(text, recording.names).explicit_call
         ):
             return
         # 대기열의 호출은 발화 수신 시각을 기준으로 판정한다. 응답 처리가 길어져도

@@ -192,7 +192,7 @@ def _replace(
 
 
 def _validate(directory: Path, text_only: bool, *, values=None):
-    settings = read_settings(directory, values=values)
+    settings = read_settings(directory, values=values, text_only=text_only)
     if text_only:
         build_engine(settings)
     else:

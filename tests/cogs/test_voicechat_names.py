@@ -32,6 +32,8 @@ def test_empty_invalid_and_regex_names_cannot_widen_matches():
     assert match_name("야 말 좀 해봐", invalid) == NameMatch()
     assert not match_name("야 " + "a" * 1000 + " 말 좀 해봐", ["(a+)+", "a.*"]).mentioned
     assert match_name("야 (A+)+ 말 좀 해봐", ["(a+)+"]).explicit_call
+    assert match_name("야 ++ 말 좀 해봐", ["++"]).explicit_call
+    assert not match_name("야 + 말 좀 해봐", ["++"]).mentioned
     assert match_name("앞R.ed뒤", ["Ｒ.ＥＤ"]).mentioned
     assert not match_name("앞Rxed뒤", ["Ｒ.ＥＤ"]).mentioned
 

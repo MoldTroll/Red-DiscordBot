@@ -432,8 +432,8 @@ async def test_pcm_released_during_a_long_response(voice_bot, monkeypatch):
     recordings = []
     utterance = voice._Utterance
 
-    def capture(*args):
-        recording = utterance(*args)
+    def capture(*args, **kwargs):
+        recording = utterance(*args, **kwargs)
         recordings.append(recording)
         return recording
 
@@ -460,3 +460,31 @@ async def test_pcm_released_during_a_long_response(voice_bot, monkeypatch):
 
 def test_normalized_duplicate_invocation_names_keep_first_spelling():
     assert spoken_names("Ａ B", "a   b", ("예비", "a b")) == ("Ａ B",)
+
+
+async def test_names_are_fixed_when_utterances_enter_the_queue(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    active = h.manager.sessions[h.guild.guild.id]
+    names = ["구름"]
+    active.current_names = lambda: names
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def transcribe(pcm):
+        entered.set()
+        await resume.wait()
+        return "산호야!"
+
+    h.services.stt.transcribe.side_effect = transcribe
+    await handle.receive(1, PCM)
+    await asyncio.wait_for(entered.wait(), 3)
+    await handle.receive(1, PCM)
+    names[0] = "산호"
+    resume.set()
+    await asyncio.wait_for(active.queue.join(), 3)
+    assert h.services.stt.transcribe.await_count == 2
+    h.services.engine.respond.assert_not_awaited()
+    await handle.receive(1, PCM)
+    await asyncio.wait_for(active.queue.join(), 3)
+    h.services.engine.respond.assert_awaited_once()

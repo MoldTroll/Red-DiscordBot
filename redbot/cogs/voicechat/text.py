@@ -48,7 +48,7 @@ def _question(message):
 
 
 def _load_character(directory, http, budget):
-    settings = read_settings(directory)
+    settings = read_settings(directory, text_only=True)
     return settings.character, build_engine(settings, http, budget=budget)
 
 
