@@ -59,6 +59,7 @@ def test_length_requests(request_text, key, value):
         "채팅 출력 토큰 한도를 512로 바꿔줘",
         "월 요청 한도를 300회로 바꿔줘",
         "음성 답변 길이를 90자로 바꾸지 마",
+        "음성 답변 180자?!",
         "채팅 답변을 10,20자로 해줘",
         "음성은 100자, 검색은 800자로",
         "성격을 '300자로 대답해줘'로 바꿔줘",
@@ -71,10 +72,33 @@ def test_unrelated_or_ambiguous_content_cannot_set_length(text):
 
 @pytest.mark.parametrize(
     "text",
-    ["음성 답변이 지금 180자로 돼 있는지 확인해줘", "음성 답변을 180자로 바꾸지 마"],
+    [
+        "음성 답변이 지금 180자로 돼 있는지 확인해줘",
+        "음성 답변을 180자로 바꾸지 마",
+        "음성 길이를 180자 이상으로 해줘",
+        "음성은 최소 180자로 해줘",
+        "음성 답변이 180자를 초과하게 해줘",
+        "음성 답변은 180자보다 길게 해줘",
+        "음성은 120~180자로 해줘",
+        "음성 답변 길이 중 180자라는 게 무슨 말인지 설명해 줘",
+        "음성 답변 180자야?!",
+    ],
 )
-def test_ai_cannot_confirm_or_negate_an_existing_length_as_a_write(text):
+def test_ai_cannot_use_a_number_without_a_requested_upper_limit(text):
     assert checked_reply_proposal(text, Intent("reply_voice", "180")).value is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "음성 답변이 180자를 초과하지 않도록 해줘",
+        "음성으로 읽는 내용은 180자 안에서 끝내 줘",
+        "음성으로 읽는 내용은 180자 안에 들어오면 좋겠어",
+    ],
+)
+def test_ai_can_propose_a_clear_upper_limit(text):
+    intent = Intent("reply_voice", "180")
+    assert checked_reply_proposal(text, intent) == intent
 
 
 async def test_dm_length_read_followup_confirm_and_reset_are_local(dm_cog, greeting, auto_setting):

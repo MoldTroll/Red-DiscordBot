@@ -7,4 +7,6 @@
 
 ## 재검증
 
+Windows에서 두 Python 버전 모두 VoiceChat 회귀 테스트를 통과했다. 배포용 wheel 안의 Python 파일과 지침 네 개도 원본과 일치했다. 외부 서비스 검증 범위와 남은 작업은 [운영 확인 항목](TODO.md)에 기록했다.
+
 Python 3.11과 3.15 환경에서 `tests/cogs/test_voicechat*.py`를 실행한다. 서버의 일회성 요청, 오너 DM 후속 질문, 동시 수정, 파일 교체, 검색 횟수와 글자 수 경계를 확인한다. 빌드한 wheel의 지침 네 개가 저장소 파일과 일치하는지 비교한다. 사용법과 기본값은 [VoiceChat 안내](../../cog_guides/voicechat.rst)에 있다.

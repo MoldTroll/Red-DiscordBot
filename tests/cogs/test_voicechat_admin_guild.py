@@ -67,12 +67,12 @@ async def test_server_distinguishes_one_reply_from_length_settings(
     env = owner_channel
     character = AsyncMock()
     monkeypatch.setattr(env.cog._text, "handle", character)
-    for text in ("더 길게 답해줘", "답변은 좀 더 짧게 해줘"):
+    for text in ("더 길게 답해줘", "답변은 좀 더 짧게 해줘", "답변을 300자로 해줘", "채팅 답변을 300자로 해줘"):
         message = env.message(f"{MENTION} {text}")
         await gateway(message)
         character.assert_awaited_with(message)
     env.public.assert_not_awaited()
-    for text in ("채팅 답변 길이를 800자로 바꿔줘", "앞으로 더 길게 답해줘"):
+    for text in ("채팅 답변 길이를 800자로 바꿔줘", "앞으로 더 길게 답해줘", "채팅 답변을 300자로 설정해줘"):
         await gateway(env.message(f"{MENTION} {text}"))
         reply = private_message(await click(env.public.await_args.kwargs["view"]))
         assert "DM" in reply.args[0] and "view" not in reply.kwargs

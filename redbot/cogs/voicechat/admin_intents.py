@@ -215,8 +215,13 @@ def reply_length_intent(
     )
     explicit = match["length"] and (purpose or match["answer"] or "글자" in match["length"])
     with_unit = (purpose or match["answer"]) and (amount or (change and change["unit"]))
-    # 서버에서 이번 답변만 더 길게 또는 짧게 해 달라는 말은 일반 대화로 넘긴다.
-    if in_chat and direction and not match["length"] and not re.search(r"앞으로|항상|설정", body):
+    # 서버에서 이번 답변의 분량만 지정하면 일반 대화로 넘긴다.
+    if (
+        in_chat
+        and (direction or change)
+        and not match["length"]
+        and not re.search(r"앞으로|항상|설정|변경|바꿔", body)
+    ):
         return None
     if not (recent or explicit or direction or with_unit):
         return None
@@ -227,7 +232,7 @@ def reply_length_intent(
         return Intent(key)
     if is_hypothetical(request):
         return Intent("explain", key) if explicit else None
-    if text.strip().endswith(("?", "？")) and not request.endswith(
+    if re.search(r"[?？]", text.strip()[len(body) :]) and not request.endswith(
         ("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요")
     ):
         return None
@@ -244,12 +249,20 @@ def checked_reply_proposal(question: str, intent: Intent) -> Intent:
         return Intent(intent.value)
     if intent.key not in _REPLY_PURPOSES or intent.value is None:
         return intent
-    request = re.sub(r"넘(?:기)?지 *않(?:게|도록)", "", question)
-    if re.search(r"지 *마|지 *말|지 *않|(?:^| )안 *|말고", request):
+    request = re.sub(r"(?:넘기?|초과하)지 *않(?:게|도록)", "", question.strip())
+    if re.search(r"지 *마|지 *말|지 *않|(?:^| )안(?!에)|말고", request):
         return Intent("unclear")
-    if re.search(r"확인해|조회해|알려|아니야|이었지", request) or (
-        request.endswith(("?", "？"))
-        and not request.rstrip("?？").endswith(("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요"))
+    # 하한이나 범위, 현재 값의 의미를 물을 때 나온 숫자는 새 상한이 아니다.
+    if re.search(
+        r"최소|하한|적어도|이상|초과|미만|짧아도|[0-9] *[~～–-] *[0-9]|"
+        r"자(?:를|는)? *(?:넘|보다|부터|만큼)|"
+        r"확인|조회해|알려|설명|무슨 *(?:뜻|말)|의미|아니야|이었지",
+        request,
+    ) or is_hypothetical(request):
+        return Intent(intent.key)
+    body = request.rstrip(" .!?。！？~")
+    if re.search(r"[?？]", request[len(body) :]) and not body.endswith(
+        ("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요")
     ):
         return Intent(intent.key)
     numbers = re.findall(rf"(?<![-+\d.,])({_REPLY_NUMBER}) *{_REPLY_UNIT}", question)
