@@ -1,0 +1,289 @@
+"""봇 소유자에게 제공하는 설정 도구와 기존 명령의 설정 처리 함수."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from functools import partial
+from typing import TYPE_CHECKING, Any
+
+import discord
+
+from .admin_instance import inspect_instance, write_instance
+from .admin_intents import Intent
+from .admin_settings import (
+    COMMANDS,
+    GLOBAL_COMMANDS,
+    proposed_setting,
+    read_setting,
+    write_setting,
+)
+from .settings import SettingsError
+from .text import valid_history_limits
+
+if TYPE_CHECKING:
+    from .voicechat import VoiceChat
+
+
+@dataclass(frozen=True)
+class SettingTool:
+    """inspect는 현재 값, 변경 제안, 확인용 원본을 반환하고 apply만 저장한다.
+
+    명령이 없는 범위는 지원하지 않는다. apply가 없으면 조회만 가능하며,
+    ai가 비어 있으면 모델에 공개하지 않는다. trigger는 해석을 제안할 문장을 고른다.
+    """
+
+    key: str
+    label: str
+    inspect: Callable[
+        [VoiceChat, discord.Guild | None, Intent], Awaitable[tuple[str, str | None, object]]
+    ]
+    apply: Callable[
+        [VoiceChat, Any, discord.Guild | None, Intent, object], Awaitable[str]
+    ] | None = None
+    guild_command: str = ""
+    global_command: str = ""
+    off_command: str = ""
+    ai: str = ""
+    literal: bool = False
+    note: str = ""
+    overview: bool = False
+    trigger: Callable[[str], bool] | None = None
+
+
+def guild_name(guild):
+    return f"{guild.name!r} ({guild.id})"
+
+
+async def _inspect_core(cog, guild, intent):
+    key, value = intent.key, intent.value
+    current = await read_setting(cog.bot, guild, key)
+    if (
+        key == "prefix"
+        and value
+        and guild is None
+        and cog.bot._prefix_cache._global_prefix_override
+    ):
+        raise SettingsError("실행 옵션으로 고정된 기본 접두사는 바꿀 수 없어요.")
+    try:
+        after = None if value is None else proposed_setting(key, value)
+    except ValueError as exc:
+        raise SettingsError(str(exc)) from None
+    return current, after, current
+
+
+async def _apply_core(label, cog, ctx, guild, intent, snapshot):
+    await write_setting(cog.bot, guild, intent.key, intent.value)
+    scope = guild_name(guild) if guild else "봇 기본값"
+    return f"{scope}의 {label} 설정을 저장했어요. {proposed_setting(intent.key, intent.value)}"
+
+
+def _core(key, label, ai, **options):
+    return SettingTool(
+        key,
+        label,
+        _inspect_core,
+        partial(_apply_core, label),
+        guild_command=COMMANDS[key],
+        global_command=GLOBAL_COMMANDS.get(key, ""),
+        overview=True,
+        ai=ai,
+        **options,
+    )
+
+
+async def _inspect_policy(cog, guild, intent):
+    if intent.key == "allowed":
+        state = "on" if cog._is_allowed(guild.id) else "off"
+        choices = {"on": "허용", "off": "차단"}
+    else:
+        state = await cog.config.guild(guild).audience()
+        choices = {"owner": "봇 소유자만", "participants": "음성 채널 참여자"}
+    if intent.value is not None and intent.value not in choices:
+        raise SettingsError("사용할 수 없는 설정값이에요.")
+    return choices[state], choices.get(intent.value), state
+
+
+async def _apply_policy(cog, ctx, guild, intent, snapshot):
+    if intent.key == "allowed":
+        return await cog._set_allowed(
+            ctx, guild.id, intent.value == "on", expected=snapshot == "on"
+        )
+    return await cog._set_audience(ctx, guild.id, intent.value, expected=snapshot)
+
+
+async def _inspect_history(cog, guild, intent):
+    current = await cog.config.guild(guild).text_history()
+    before = f"{current['minutes']}분 · {current['pairs']}쌍"
+    after = None
+    if intent.value is not None:
+        if not re.fullmatch(r"[0-9]{1,2},[0-9]{1,2}", intent.value):
+            raise SettingsError("대화 기록 시간을 분으로, 개수를 쌍으로 지정해 주세요.")
+        minutes, pairs = map(int, intent.value.split(","))
+        if not valid_history_limits(minutes, pairs):
+            raise SettingsError("지원하지 않는 기록 시간이나 개수예요.")
+        after = f"{minutes}분 · {pairs}쌍" if pairs else "텍스트 기록 끄기"
+    return before, after, current
+
+
+async def _apply_history(cog, ctx, guild, intent, snapshot):
+    minutes, pairs = map(int, intent.value.split(","))
+    return await cog._set_history(ctx, guild.id, minutes, pairs, expected=snapshot)
+
+
+def _lookup_value(key, value):
+    if key in ("official", "web"):
+        if value not in ("on", "off"):
+            raise SettingsError("켜짐 또는 꺼짐을 선택해 주세요.")
+        return value == "on"
+    if key == "daily":
+        if not re.fullmatch(r"[0-9]{1,3}", value):
+            raise SettingsError("하루 조회 한도는 0~100회로 지정해 주세요.")
+        return int(value)
+    return value
+
+
+def _display(value):
+    if type(value) is bool:
+        return "켜짐" if value else "꺼짐"
+    return str(value)
+
+
+async def _inspect_lookup(cog, guild, intent):
+    from .lookup import read_lookup, validate_lookup
+
+    current = await read_lookup(cog, guild)
+    after = None
+    if intent.value is not None:
+        new = _lookup_value(intent.key, intent.value)
+        try:
+            validate_lookup({**current, intent.key: new})
+        except ValueError:
+            raise SettingsError("지원하지 않는 조회 설정값이에요.") from None
+        after = _display(new)
+    return _display(current[intent.key]), after, current
+
+
+async def _apply_lookup(label, cog, ctx, guild, intent, snapshot):
+    from .lookup import write_lookup
+
+    new = _lookup_value(intent.key, intent.value)
+    try:
+        await write_lookup(cog, guild, {intent.key: new}, expected=snapshot)
+    except ValueError:
+        raise SettingsError("조회 설정을 저장할 수 없어요. 현재 값을 확인해 주세요.") from None
+    return f"{guild_name(guild)}의 {label} 설정을 저장했어요. {_display(new)}"
+
+
+def _lookup(key, label, argument, **options):
+    return SettingTool(
+        key,
+        label,
+        _inspect_lookup,
+        partial(_apply_lookup, label),
+        guild_command="voicechat lookup",
+        overview=True,
+        ai=f"{label}({argument})",
+        **options,
+    )
+
+
+async def _inspect_instance(cog, guild, intent):
+    return await inspect_instance(cog, intent)
+
+
+async def _apply_instance(cog, ctx, guild, intent, snapshot):
+    return await write_instance(cog, ctx, intent, snapshot)
+
+
+def _instance(key, label, subcommand, ai="", *, writable=True, **options):
+    return SettingTool(
+        key,
+        label,
+        _inspect_instance,
+        _apply_instance if writable else None,
+        global_command=f"voicechat {subcommand}",
+        ai=ai,
+        **options,
+    )
+
+
+TOOLS = (
+    _core(
+        "prefix",
+        "명령 접두사",
+        "명령 접두사(원문)",
+        literal=True,
+        note="선택한 범위의 접두사 목록을 이 값 하나로 교체해요.",
+    ),
+    _core("nickname", "봇 별명", "서버 별명(원문)", literal=True),
+    _core("embeds", "임베드 응답", "임베드(on/off)"),
+    _core("locale", "명령 응답 언어", "명령 응답 언어(ko-KR/en-US)"),
+    SettingTool(
+        "allowed",
+        "텍스트 멘션과 음성 대화",
+        _inspect_policy,
+        _apply_policy,
+        guild_command="voicechat allow",
+        off_command="voicechat revoke",
+        overview=True,
+        ai="서버 텍스트·음성 대화 허용(on/off)",
+        note="서버 전체에 적용돼요. 차단하면 진행 중인 텍스트·음성 대화도 종료해요.",
+    ),
+    SettingTool(
+        "audience",
+        "음성 참여 범위",
+        _inspect_policy,
+        _apply_policy,
+        guild_command="voicechat audience",
+        overview=True,
+        ai="음성 참여 범위(owner/participants)",
+        note="범위가 바뀌면 연결이 종료돼요. 다음 연결에서도 각자 동의해야 해요.",
+    ),
+    SettingTool(
+        "history",
+        "텍스트 대화 기록",
+        _inspect_history,
+        _apply_history,
+        guild_command="voicechat history",
+        overview=True,
+        ai="텍스트 대화 기록(분,쌍)",
+        note="한도를 바꾸면 이 서버의 임시 대화 기록을 비우고 진행 중인 답변을 중단해요.",
+    ),
+    _lookup(
+        "web",
+        "웹 검색",
+        "on/off",
+        note="켜면 검색어가 외부 검색 서비스로 전송되고 비용이 발생할 수 있어요.",
+    ),
+    _lookup("official", "공식 공지 조회", "on/off"),
+    _lookup("model", "요약 모델", "원문", literal=True),
+    _lookup("effort", "요약 추론 수준", "low/medium/high/xhigh"),
+    _lookup("daily", "하루 정보 조회 한도 (한국 시간)", "정수"),
+    _lookup("provider", "웹 검색 엔진", "openai/searxng"),
+    _instance("limit", "공유 월 요청 한도", "limit", "월 GPT 요청 한도(정수)", overview=True),
+    _instance(
+        "usd",
+        "공유 월 달러 한도",
+        "usd",
+        "월 달러 한도(숫자/off)",
+        overview=True,
+        note="달러 한도가 켜져 있으면 단가나 사용 금액을 모를 때 새 요청이 차단될 수 있어요.",
+    ),
+    _instance("usage", "공유 사용량", "usage", "월 사용량 조회", writable=False),
+    _instance("character", "성격", "character download", "성격 조회", writable=False),
+    _instance(
+        "character_add",
+        "성격에 지침 추가",
+        "character upload",
+        "말투 지침 추가(짧은 한국어 지침)",
+        note="추가한 지침은 다음 캐릭터 대화 때 OpenAI에 전송돼요.",
+    ),
+    _instance(
+        "character_replace",
+        "성격 전체 교체",
+        "character upload",
+        note="기존 성격 전체를 덮어써요. 새 성격은 캐릭터 대화 때 OpenAI에 전송돼요.",
+    ),
+)

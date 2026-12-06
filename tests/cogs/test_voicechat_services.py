@@ -16,6 +16,7 @@ import pytest
 from redbot.cogs import voicechat
 from redbot.cogs.voicechat import services
 from redbot.cogs.voicechat.admin_intents import Intent
+from redbot.cogs.voicechat.setting_tools import TOOLS
 from redbot.cogs.voicechat.budget import BudgetError, BudgetLedger
 from redbot.cogs.voicechat.services import CharacterEngine, Reply, ServiceError, Turn, WorkerClient
 from redbot.core import data_manager
@@ -442,6 +443,9 @@ async def test_voice_task_followup_applies_only_to_the_refused_speaker(monkeypat
     request.assert_awaited_once()
 
 
+SETTING_TOOLS = {tool.key: tool for tool in TOOLS if tool.ai}
+
+
 @pytest.mark.parametrize(
     ("question", "intent"),
     [
@@ -465,7 +469,7 @@ async def test_owner_setting_sends_only_approved_question_with_guard(
     request.reset_mock()
     budget.reset_mock()
     guard = AsyncMock(return_value=True)
-    assert await engine.interpret_setting(question, can_send=guard) == intent
+    assert await engine.interpret_setting(question, tools=SETTING_TOOLS, can_send=guard) == intent
     request.assert_awaited_once()
     assert request.await_args.kwargs["trace_request_ctx"].can_send is guard
     payload = request.await_args.kwargs["json"]
@@ -504,7 +508,9 @@ async def test_rejects_unexpected_owner_setting_output_without_retry(monkeypatch
     budget = Mock()
     engine = CharacterEngine(None, "mock", "test-model", budget=budget)
     with pytest.raises(ServiceError):
-        await engine.interpret_setting("설정 알려줘", can_send=AsyncMock(return_value=True))
+        await engine.interpret_setting(
+            "설정 알려줘", tools=SETTING_TOOLS, can_send=AsyncMock(return_value=True)
+        )
     request.assert_awaited_once()
     budget.finish.assert_called_once()
     budget.release.assert_not_called()
@@ -517,10 +523,10 @@ async def test_owner_setting_limits_input_and_rechecks_permission_before_dispatc
     guard = AsyncMock(side_effect=[True, False])
     for question in ("", "가" * (services.MAX_TRANSCRIPT_CHARS + 1)):
         with pytest.raises(ServiceError):
-            await engine.interpret_setting(question, can_send=guard)
+            await engine.interpret_setting(question, tools=SETTING_TOOLS, can_send=guard)
     budget.reserve.assert_not_called()
     with pytest.raises(ServiceError, match="permitted"):
-        await engine.interpret_setting("설정 알려줘", can_send=guard)
+        await engine.interpret_setting("설정 알려줘", tools=SETTING_TOOLS, can_send=guard)
     request.assert_not_awaited()
     budget.release.assert_called_once_with(budget.reserve.return_value)
     budget.finish.assert_not_called()
