@@ -51,6 +51,7 @@ class SettingTool:
     note: str = ""
     overview: bool = False
     trigger: Callable[[str], bool] | None = None
+    choices: tuple[tuple[str, str], ...] = ()
 
 
 def guild_name(guild):
@@ -340,7 +341,16 @@ TOOLS = (
     _lookup("model", "요약 모델", "서버별 공지·검색 요약, 추론 수준도 함께 조회, 원문", literal=True),
     _lookup("effort", "요약 추론 수준", "서버별 공지·검색 요약, low/medium/high/xhigh", overview=False),
     _lookup("daily", "하루 정보 조회 한도 (한국 시간)", "정수"),
-    _lookup("provider", "웹 검색 엔진", "openai/searxng"),
+    _lookup(
+        "provider",
+        "웹 검색 엔진",
+        "OpenAI/GPT/ChatGPT/지피티 검색은 openai, 자체 검색은 searxng",
+        choices=(("OpenAI (GPT)", "openai"), ("SearXNG", "searxng")),
+        note=(
+            "OpenAI 검색은 검색어를 OpenAI로 보내며 비용이 발생할 수 있어요. "
+            "SearXNG는 별도로 연결된 검색 서버를 사용해요. 웹 검색 켜짐·꺼짐은 그대로예요."
+        ),
+    ),
     _instance("limit", "공유 월 요청 한도", "limit", "월 GPT 요청 한도(정수)", overview=True),
     _instance(
         "usd",

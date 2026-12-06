@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sys
+from itertools import count
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,6 +18,8 @@ from .test_voicechat_services import model_response
 
 @pytest.fixture
 async def dm_cog(red, monkeypatch, tmp_path):
+    # 진행 표시 테스트에서만 실제로 중간 메시지를 기다린다.
+    monkeypatch.setattr("redbot.cogs.voicechat.text.PROGRESS_DELAY", 60)
     monkeypatch.setattr(data_manager, "config_file", tmp_path / "config.json")
     monkeypatch.setattr(data_manager, "_instance_name", "dm-test")
     red.owner_ids.add(7)
@@ -38,11 +41,15 @@ async def dm_cog(red, monkeypatch, tmp_path):
         await cog.config.clear_all_guilds()
 
 
-async def ask(cog, text, *, user=7, prefix=None, attachments=()):
+_MESSAGE_IDS = count(1)
+
+
+async def ask(cog, text, *, user=7, prefix=None, attachments=(), message_id=None):
     author = SimpleNamespace(id=user, bot=False)
     channel = MagicMock(spec=discord.DMChannel)
     channel.id = 10
     message = SimpleNamespace(
+        id=next(_MESSAGE_IDS) if message_id is None else message_id,
         guild=None,
         author=author,
         channel=channel,

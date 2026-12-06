@@ -15,6 +15,16 @@ _LOOKUP = r"(?:(?:웹 *)?검색|(?:(?:공지|정보) *)?조회)"
 _DAY = r"(?:일일|하루)"
 _TOGGLE_INFO = r"설정|기능|상태|(?:허용|사용|활성화) *여부"
 _TOGGLES = {"allowed", "embeds", "web", "official"}
+_PROVIDERS = {
+    "openai": "openai",
+    "오픈에이아이": "openai",
+    "gpt": "openai",
+    "지피티": "openai",
+    "chatgpt": "openai",
+    "챗지피티": "openai",
+    "searxng": "searxng",
+    "자체 검색": "searxng",
+}
 _MODEL = r"(?:모델|모형)"
 _EFFORT = r"(?:추론 *(?:강도|수준|노력|깊이|레벨)|생각의? *(?:깊이|수준))"
 _CHAT = r"(?:(?:일반 *)?(?:채팅(?: *대화)?|대화)|일반)"
@@ -206,6 +216,16 @@ def _quoted(value: str) -> str | None:
     return None
 
 
+def named_provider(text: str) -> str | None:
+    """AI가 제안한 엔진 이름을 요청에서 하나로 확인할 수 있는지 검사한다."""
+    names = {
+        provider
+        for name, provider in _PROVIDERS.items()
+        if re.search(rf"(?<![a-z0-9_-]){re.escape(name)}(?![a-z0-9_-])", text, re.I)
+    }
+    return names.pop() if len(names) == 1 else None
+
+
 def _target(key: str, value: str) -> str | None:
     if key in ("nickname", "prefix"):
         # 여러 단어, 조사와 혼동되는 값은 따옴표로 경계를 명시해야 한다.
@@ -235,8 +255,7 @@ def _target(key: str, value: str) -> str | None:
             return value
     if key == "provider":
         value = (_quoted(value) or value).lower()
-        if value in ("openai", "searxng"):
-            return value
+        return _PROVIDERS.get(value)
     if key in ("effort", "chat_effort"):
         levels = _CHAT_EFFORTS if key == "chat_effort" else _EFFORTS
         value = value.lower()
@@ -259,6 +278,8 @@ def _target(key: str, value: str) -> str | None:
 
 
 def _change(key: str, request: str) -> Intent | None:
+    if key == "provider" and re.fullmatch(_CHANGE, request):
+        return Intent("needs_value", key)
     if key in _TOGGLES or key == "usd":
         if re.fullmatch(rf"(?:꺼|비활성화해){_PLEASE}", request):
             return Intent(key, "off")

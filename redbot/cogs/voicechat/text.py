@@ -36,6 +36,9 @@ _STAGES = {
     "official": "🔎 게임 공식 공지를 확인하고 있어.",
     "search": "🔍 웹에서 자료를 검색하고 있어.",
     "summarize": "📝 자료를 읽고 답변을 정리하고 있어.",
+    "settings": "🔨 AI로 설정 요청을 해석하고 있어요.",
+    "settings_result": "📝 설정 답변을 준비하고 있어요.",
+    "models": "🔍 OpenAI에서 모델 목록을 조회하고 있어요.",
 }
 _FAILURES = {
     "budget": "사용 한도를 확인할 수 없거나 남은 예산이 부족해. 봇 오너가 확인해 줘.",
@@ -163,9 +166,10 @@ async def _delete_invalid_reply(posted):
 class _MentionReply:
     """진행 표시와 최종 답변을 같은 메시지에 순서대로 쓴다."""
 
-    def __init__(self, channel, permitted):
+    def __init__(self, channel, permitted, *, suppress_embeds=False):
         self.channel = channel
         self.permitted = permitted
+        self.suppress_embeds = suppress_embeds
         self.posted = None
         self.stage = None
         self.worker = None
@@ -180,15 +184,19 @@ class _MentionReply:
         if self.worker is None:
             self.worker = asyncio.create_task(self._updates())
 
-    async def write(self, content):
+    async def write(self, content, **options):
         async with asyncio.timeout(DISCORD_TIMEOUT):
             if self.posted is None:
                 self.posted = await self.channel.send(
-                    content, allowed_mentions=discord.AllowedMentions.none(), silent=True
+                    content,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                    silent=True,
+                    suppress_embeds=self.suppress_embeds,
+                    **options,
                 )
             else:
                 await self.posted.edit(
-                    content=content, allowed_mentions=discord.AllowedMentions.none()
+                    content=content, allowed_mentions=discord.AllowedMentions.none(), **options
                 )
 
     async def _updates(self):

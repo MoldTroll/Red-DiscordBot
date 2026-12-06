@@ -55,6 +55,50 @@ def advertised_keys(greeting):
     return payload["text"]["format"]["schema"]["properties"]["key"]["enum"]
 
 
+@pytest.mark.parametrize("outcome", ["preview", "failure", "revoked"])
+async def test_slow_ai_edits_progress_with_menu_or_error(dm_cog, greeting, monkeypatch, outcome):
+    monkeypatch.setattr("redbot.cogs.voicechat.text.PROGRESS_DELAY", 0)
+    greeting.propose("greeting", "반가워")
+    ctx = await ask(dm_cog, "환영 문구를 반가워로 바꿔줘")
+    appeared = asyncio.Event()
+    posted = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
+
+    async def send(*args, **kwargs):
+        appeared.set()
+        return posted
+
+    async def interpret(*args, **kwargs):
+        await appeared.wait()
+        if outcome == "revoked":
+            dm_cog.bot.owner_ids.remove(7)
+        if outcome == "failure":
+            raise services.ServiceError("비공개 오류")
+        return greeting.request.return_value
+
+    ctx.send.side_effect = send
+    greeting.request.side_effect = interpret
+    async with asyncio.timeout(5):
+        await click(ctx, "AI로 해석")
+    assert ctx.send.await_count == 2  # 전송 동의 안내와 진행 표시
+    assert ctx.send.await_args.args[0].startswith("-# 🔨")
+    assert ctx.send.await_args.kwargs["suppress_embeds"]
+    greeting.tool.apply.assert_not_awaited()
+    if outcome == "revoked":
+        posted.delete.assert_awaited_once()
+        posted.edit.assert_not_awaited()
+        return
+    posted.delete.assert_not_awaited()
+    final = posted.edit.await_args.kwargs
+    assert final["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
+    if outcome == "failure":
+        assert "해석" in final["content"] and "비공개 오류" not in final["content"]
+        assert "view" not in final
+    else:
+        assert "반가워" in final["content"]
+        await click(ctx, menu=final["view"])
+        assert greeting.state.current == "반가워"
+
+
 async def test_registered_tool_can_answer_without_sending_current_value(dm_cog, greeting):
     question = "환영 문구가 뭐였지?"
     greeting.propose("greeting", None)
@@ -259,6 +303,62 @@ async def test_ambiguous_ai_result_is_brief_but_explicit_help_lists_commands(
     greeting.request.assert_awaited_once()
 
 
+async def test_search_engine_dm_asks_only_for_missing_choices(dm_cog, greeting, auto_setting):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    setting = dm_cog.config.guild_from_id(456).lookup
+    before = await setting()
+    ctx = await ask(dm_cog, "검색 엔진 바꿔줘")
+    menu = ctx.send.await_args.kwargs["view"]
+    assert {item.label for item in menu.children} == {"OpenAI (GPT)", "SearXNG", "취소"}
+    await click(ctx, "SearXNG")
+    await click(ctx, 456)
+    assert await setting() == before
+    await click(ctx)
+    assert await setting() == {**before, "provider": "searxng"}
+
+    ctx = await ask(dm_cog, "검색 엔진을 gpt로 바꿔줘")
+    assert "OpenAI" in ctx.send.await_args.args[0]
+    await click(ctx, 456)
+    text = ctx.send.await_args.args[0]
+    assert all(word in text for word in ("openai", "searxng", "비용", "꺼져"))
+    assert (await setting())["provider"] == "searxng"
+    await click(ctx)
+    assert await setting() == before
+    greeting.request.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("needs_value", "provider"), ("provider", "unsupported"), ("provider", "openai")],
+)
+async def test_ai_can_ask_for_a_missing_engine_without_guessing_scope(
+    dm_cog, greeting, auto_setting, key, value
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    greeting.propose(key, value)
+    question = "자료 찾을 때 다른 엔진을 쓰고 싶은데"
+    ctx = await ask(dm_cog, "서버 123 " + question)
+    payload = greeting.request.await_args.kwargs["json"]
+    assert json.loads(payload["input"]) == {"question": question}
+    assert "needs_value" in advertised_keys(greeting)
+    await click(ctx, "SearXNG")
+    assert "123" in ctx.send.await_args.args[0]
+    setting = dm_cog.config.guild_from_id(123).lookup
+    assert (await setting())["provider"] == "openai"
+    await click(ctx)
+    assert (await setting())["provider"] == "searxng"
+    greeting.request.assert_awaited_once()
+
+
+async def test_ai_asks_for_missing_custom_tool_value(dm_cog, greeting):
+    greeting.propose("needs_value", "greeting")
+    ctx = await ask(dm_cog, "환영 문구 바꿔줘")
+    await click(ctx, "AI로 해석")
+    assert "환영 문구" in ctx.send.await_args.args[0]
+    assert "새 값" in ctx.send.await_args.args[0]
+    greeting.tool.apply.assert_not_awaited()
+
+
 async def test_ai_cannot_turn_a_hypothetical_request_into_a_write(dm_cog, greeting, auto_setting):
     await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
     greeting.propose("greeting", "반가워")
@@ -299,6 +399,18 @@ async def test_dm_available_models_lists_only_live_known_models_without_generati
     for hidden in (*ids[2:], "gpt-6.2-astra", "private-owner", "test-only"):
         assert hidden not in response
     assert "view" not in ctx.send.await_args.kwargs
+
+
+async def test_dm_available_models_updates_progress_without_generation(
+    dm_cog, greeting, monkeypatch
+):
+    monkeypatch.setattr("redbot.cogs.voicechat.text.PROGRESS_DELAY", 0)
+    greeting.request.return_value = b'{"object":"list","data":[{"id":"gpt-6.1-terra"}]}'
+    ctx = await ask(dm_cog, _AVAILABLE_MODELS)
+    ctx.send.assert_awaited_once()
+    assert ctx.send.await_args.args[0].startswith("-# 🔍")
+    assert "gpt-6.1-terra" in ctx.send.return_value.edit.await_args.kwargs["content"]
+    assert dm_cog._budget.report()["totals"]["requests"] == 0
 
 
 async def test_dm_available_models_checks_owner_and_command_before_request(dm_cog, greeting):
@@ -429,6 +541,22 @@ async def test_auto_interpretation_needs_opt_in_and_only_sends_current_dm(
     assert not await auto_setting()
     await ask(dm_cog, _UNKNOWN)
     greeting.request.assert_awaited_once()
+
+
+async def test_owner_dm_replay_charges_and_replies_only_once(dm_cog, greeting, auto_setting):
+    greeting.propose("chat_model", None)
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    requests = await asyncio.gather(*(ask(dm_cog, _UNKNOWN, message_id=999999) for _ in range(2)))
+    assert sum(bool(ctx.send.await_count) for ctx in requests) == 1
+    await dm_cog.on_disconnect()
+    replay = await ask(dm_cog, _UNKNOWN, message_id=999999)
+    replay.send.assert_not_awaited()
+    greeting.request.assert_awaited_once()
+    assert dm_cog._budget.report()["totals"]["requests"] == 1
+
+    again = await ask(dm_cog, _UNKNOWN)
+    again.send.assert_awaited()
+    assert greeting.request.await_count == 2
 
 
 async def test_auto_interpretation_still_requires_confirmation_to_write(
