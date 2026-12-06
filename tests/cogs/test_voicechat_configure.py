@@ -71,6 +71,84 @@ def test_cli_revision_check_and_partial_apply(instance, capsys):
     assert capsys.readouterr().out.strip() == after
 
 
+def test_timing_query_includes_legacy_defaults_without_reading_tokens(instance, capsys):
+    config = instance / "voicechat.json"
+    values = json.loads(config.read_bytes())
+    for key in settings.TIMING_LIMITS:
+        values.pop(key)
+    config.write_text(json.dumps(values), encoding="utf-8")
+    for name in settings.CREDENTIAL_FILES.values():
+        (instance / name).unlink()
+    before = revision(instance)
+    assert configure.main(["--directory", str(instance), "timing"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "revision": before,
+        "cooldown_seconds": 3,
+        "followup_seconds": 45,
+        "split_wait_seconds": 1,
+    }
+    assert settings.read_settings(instance).timing == settings.DialogueTiming()
+    assert revision(instance) == before
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_timing_command_and_json_patch_preserve_each_others_changes(instance, capsys):
+    config = instance / "voicechat.json"
+    initial = json.loads(config.read_bytes())
+    before = revision(instance)
+    args = ["--directory", str(instance), "timing", "--cooldown-seconds", "0"]
+    assert configure.main(args) == 1
+    assert configure.main([*args, "--expect", before]) == 0
+    assert capsys.readouterr().out.strip() == revision(instance)
+    changes = {"followup_seconds": 120, "split_wait_seconds": 0.25}
+    patch = write_patch(instance, changes)
+    assert apply(instance, patch, before) == 1
+    assert apply(instance, patch, revision(instance), "--text-only") == 1
+    assert apply(instance, patch, revision(instance)) == 0
+    assert configure.main([*args, "--expect", before]) == 1
+    assert json.loads(config.read_bytes()) == {**initial, "cooldown_seconds": 0, **changes}
+    assert settings.read_settings(instance).timing == settings.DialogueTiming(0, 120, 0.25)
+    assert settings.DialogueTiming(60, 0, 0).followup_seconds == 0
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("cooldown_seconds", 61),
+        ("cooldown_seconds", -0.1),
+        ("cooldown_seconds", False),
+        ("followup_seconds", 121),
+        ("followup_seconds", None),
+        ("followup_seconds", "45"),
+        ("split_wait_seconds", 1.01),
+        ("split_wait_seconds", True),
+        ("split_wait_seconds", float("nan")),
+        ("split_wait_seconds", float("inf")),
+        ("cooldown_seconds", 10**400),
+    ],
+)
+def test_invalid_timing_never_replaces_settings(instance, field, value):
+    before = revision(instance)
+    with pytest.raises(settings.SettingsError):
+        settings.DialogueTiming(**{field: value})
+    assert apply(instance, write_patch(instance, {field: value}), before) == 1
+    assert revision(instance) == before
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_timing_command_rejects_nan_and_repairs_invalid_boolean(instance):
+    config = instance / "voicechat.json"
+    values = json.loads(config.read_bytes())
+    values["cooldown_seconds"] = False
+    config.write_text(json.dumps(values), encoding="utf-8")
+    before = revision(instance)
+    args = ["--directory", str(instance), "timing", "--expect", before, "--cooldown-seconds"]
+    assert configure.main([*args, "nan"]) == 1
+    assert revision(instance) == before
+    assert configure.main([*args, "0"]) == 0
+    assert settings.read_settings(instance).timing.cooldown_seconds == 0
+
+
 def test_cli_module_entry_point_redacts_values_paths_and_invalid_arguments(instance):
     args = [sys.executable, "-m", "redbot.cogs.voicechat.configure", "--directory", str(instance)]
     result = subprocess.run([*args, "revision"], capture_output=True, check=True)

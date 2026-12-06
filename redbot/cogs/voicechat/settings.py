@@ -1,7 +1,7 @@
 import json
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import aiohttp
@@ -17,6 +17,29 @@ CREDENTIAL_FILES = {
     "tts_token_file": "secrets/tts.token",
     "openai_key_file": "secrets/openai.key",
 }
+TIMING_LIMITS = {"cooldown_seconds": 60, "followup_seconds": 120, "split_wait_seconds": 1}
+
+
+class SettingsError(ValueError):
+    """수신을 시작하기 전에 인스턴스 설정을 수정해야 합니다."""
+
+
+@dataclass(frozen=True)
+class DialogueTiming:
+    """음성 세션에 적용할 시간(초). 0은 해당 기능을 끈다."""
+
+    cooldown_seconds: float = 3.0
+    followup_seconds: float = 45.0
+    split_wait_seconds: float = 1.0
+
+    def __post_init__(self):
+        for name, maximum in TIMING_LIMITS.items():
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not 0 <= value <= maximum:
+                raise SettingsError(f"{name}에는 0~{maximum}초 사이의 수를 지정하세요.")
+
+
+TIMING_DEFAULTS = asdict(DialogueTiming())
 DEFAULT_SETTINGS = {
     "name": "레드",
     "aliases": [],
@@ -25,11 +48,8 @@ DEFAULT_SETTINGS = {
     "model": "gpt-4.1-mini",
     "budget_group": "default",
     **CREDENTIAL_FILES,
+    **TIMING_DEFAULTS,
 }
-
-
-class SettingsError(ValueError):
-    """수신을 시작하기 전에 인스턴스 설정을 수정해야 합니다."""
 
 
 @dataclass(frozen=True)
@@ -43,6 +63,7 @@ class Settings:
     tts_token_file: Path
     openai_key_file: Path
     budget_group: str = "default"
+    timing: DialogueTiming = DialogueTiming()
 
 
 @dataclass(frozen=True)
@@ -210,7 +231,7 @@ def read_settings(directory: Path, *, values=None) -> Settings:
     except OSError:
         raise SettingsError("character.md를 읽을 수 없습니다.") from None
     # 기존 JSON은 유지하고 생략된 선택 항목의 기본값만 채운다.
-    raw = {**CREDENTIAL_FILES, "budget_group": "default", "aliases": [], **raw}
+    raw = {**CREDENTIAL_FILES, **TIMING_DEFAULTS, "budget_group": "default", "aliases": [], **raw}
     if raw.keys() != DEFAULT_SETTINGS.keys():
         raise SettingsError("voicechat.json 항목을 운영 가이드의 예시와 맞춰 주세요.")
     aliases = raw["aliases"]
@@ -230,6 +251,7 @@ def read_settings(directory: Path, *, values=None) -> Settings:
         raw["tts_url"],
         raw["model"],
         budget_group=_budget_group(raw),
+        timing=DialogueTiming(**{key: raw[key] for key in TIMING_LIMITS}),
         **credential_paths(directory, raw),
     )
 

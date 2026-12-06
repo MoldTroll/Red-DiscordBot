@@ -189,6 +189,26 @@ Linux에서는 소유자·그룹·모드와 POSIX 접근 ACL을 보존합니다.
 음성 설정 변경은 다음 음성 수신 시작부터 적용됩니다. 예산 그룹을 변경한 경우에는 두 방식 모두
 VoiceChat을 다시 로드해야 새 그룹으로 요청할 수 있습니다.
 
+호스트 관리자와 위임받은 AI는 같은 명령으로 해당 인스턴스의 대화 시간을 변경합니다.
+``timing``\ 은 인증 파일을 열지 않고 현재 시간 세 개와 설정 파일의 SHA-256을 출력합니다.
+조회한 ``revision``\ 을 ``--expect``\ 에 넣고 변경할 시간만 지정하세요.
+
+.. code-block:: console
+
+   $ python -m redbot.cogs.voicechat.configure --directory ./instance/cogs/VoiceChat timing
+   $ python -m redbot.cogs.voicechat.configure --directory ./instance/cogs/VoiceChat timing --expect <revision> --cooldown-seconds 0 --followup-seconds 30 --split-wait-seconds 0.5
+
+``cooldown_seconds``\ 는 화자별 새 호출 간격(기본 3초, 최대 60초),
+``followup_seconds``\ 는 답변 재생을 마친 뒤 같은 화자의 후속 발화를 받는 시간(기본 45초, 최대 120초),
+``split_wait_seconds``\ 는 호출명만 들었을 때 같은 화자의 뒷말을 기다리는 시간(기본 1초, 최대 1초)입니다.
+소수 초를 쓸 수 있습니다. 0으로 설정하면 각각 새 호출 간격 제한, 후속 대화, 뒷말 대기를 해제합니다.
+항목을 생략한 기존 파일에는 기본값이 적용됩니다.
+
+저장할 때는 ``apply``\ 와 동일하게 인증 파일과 설정을 오프라인으로 검사합니다.
+버전이 달라졌다면 최신 값을 다시 조회하고 다른 작성자의 변경을 확인하세요.
+시간은 다음 음성 세션부터 적용합니다.
+Windows 워커의 설정 창과 MCP는 별도 파일을 관리하므로 변경할 필요가 없습니다.
+
 기존 ``voicechat.json``\ 에 새 경로 항목이 없으면 각각 ``secrets/stt.token``, ``secrets/tts.token``,
 ``secrets/openai.key``\ 를 사용합니다. 로더는 원본 JSON을 수정하지 않습니다.
 Red 공유 API 토큰을 사용하던 인스턴스는 아래 순서로 전환합니다.

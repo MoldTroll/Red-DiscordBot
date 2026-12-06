@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing
+from dataclasses import asdict
 import errno
 import hashlib
 import json
@@ -31,6 +32,8 @@ from .services import ServiceError
 from .settings import (
     CREDENTIAL_FILES,
     MAX_FILE_BYTES,
+    TIMING_DEFAULTS,
+    TIMING_LIMITS,
     SettingsError,
     build_clients,
     build_engine,
@@ -273,13 +276,13 @@ def apply_character(directory: Path | CharacterDirectory, data: bytes, expected:
         return hashlib.sha256(data).hexdigest()
 
 
-def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> str:
+def _apply(directory: Path, patch: Path | dict, expected: str, *, text_only: bool) -> str:
     path = (directory / "voicechat.json").resolve(strict=True)
     with FileLock(str(path) + ".lock", timeout=10):
         original, metadata = read_bounded_file(path)
         revision = _check_revision(original, expected)
         current = _object(original)
-        changes = _object(read_bounded_file(patch)[0])
+        changes = patch if isinstance(patch, dict) else _object(read_bounded_file(patch)[0])
         if text_only and changes.keys() - {"model", "openai_key_file", "budget_group"}:
             raise SettingsError("텍스트 전용 변경에는 model, openai_key_file, budget_group을 지정하세요.")
         updated = {**current, **changes}
@@ -295,7 +298,10 @@ def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> s
             _check_character_credentials(character, character.stat(), paths=changed_paths)
             check_lock_credentials(directory, changed_paths)
         _validate(directory, text_only, values=updated)
-        if updated == current:
+        # 잘못 저장한 true/false를 1/0으로 고칠 때는 값이 같아 보여도 교체한다.
+        if updated == current and not any(
+            isinstance(current.get(key), bool) for key in changes.keys() & TIMING_LIMITS.keys()
+        ):
             _confirm(path, original, metadata)
             return revision
         data = (json.dumps(updated, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
@@ -303,6 +309,36 @@ def _apply(directory: Path, patch: Path, expected: str, *, text_only: bool) -> s
             raise SettingsError("변경 결과가 파일 크기 상한을 초과했습니다.")
         _replace(path, data, original, metadata)
         return hashlib.sha256(data).hexdigest()
+
+
+def _timing_parser(actions):
+    timing = actions.add_parser(
+        "timing", help="음성 대화 시간과 설정 버전 조회 또는 지정한 시간만 변경", allow_abbrev=False
+    )
+    timing.add_argument("--expect", help="시간을 변경할 때 필요한 voicechat.json의 SHA-256")
+    for field, label in (
+        ("cooldown_seconds", "화자별 새 호출 간격"),
+        ("followup_seconds", "답변 재생 후 같은 화자의 후속 대화 시간"),
+        ("split_wait_seconds", "호출명만 들은 뒤 같은 화자의 뒷말을 기다리는 시간"),
+    ):
+        timing.add_argument(
+            "--" + field.replace("_", "-"),
+            type=float,
+            help=f"{label} (0~{TIMING_LIMITS[field]}초, 기본 {TIMING_DEFAULTS[field]:g}초, 0으로 해제)",
+        )
+
+
+def _timing(args) -> str:
+    changes = {key: value for key in TIMING_LIMITS if (value := getattr(args, key)) is not None}
+    if changes:
+        if args.expect is None:
+            raise SettingsError("변경 전 설정 버전이 필요합니다.")
+        return _apply(args.directory, changes, args.expect, text_only=False)
+    if args.expect is not None:
+        raise SettingsError("변경할 시간을 지정하세요.")
+    original, _ = read_bounded_file(args.directory / "voicechat.json")
+    timing = read_settings(args.directory, values=_object(original)).timing
+    return json.dumps({"revision": hashlib.sha256(original).hexdigest(), **asdict(timing)})
 
 
 def _budget_parser(actions):
@@ -347,6 +383,7 @@ def main(argv=None) -> int:
     upload.add_argument("--file", type=Path, required=True, help="새 성격을 담은 Markdown 파일")
     upload.add_argument("--expect", required=True, help="편집 전 character.md의 SHA-256")
     _budget_parser(actions)
+    _timing_parser(actions)
     apply = actions.add_parser("apply", help="지정한 버전에 부분 변경 적용", allow_abbrev=False)
     apply.add_argument("--patch", type=Path, required=True, help="변경할 항목을 담은 JSON 파일")
     apply.add_argument("--expect", required=True, help="변경 전 파일의 SHA-256")
@@ -363,6 +400,8 @@ def main(argv=None) -> int:
         elif args.action == "check":
             _validate(args.directory, args.text_only)
             result = "OK"
+        elif args.action == "timing":
+            result = _timing(args)
         elif args.action == "budget":
             result = _budget(args)
         elif args.action == "character":
