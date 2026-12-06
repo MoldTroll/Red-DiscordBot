@@ -360,10 +360,12 @@ def bot_role(chat, monkeypatch):
         member._roles = discord.utils.SnowflakeList([])
         member.get_role.side_effect = discord.Member.get_role.__get__(member)
 
-    def assign(*, managed_by=None, role_id=BOT_ID + 2):
+    def assign(*, managed_by=None, role_id=BOT_ID + 2, tags=None):
         data = {"id": str(role_id), "name": "대화", "managed": managed_by is not None}
         if managed_by is not None:
             data["tags"] = {"bot_id": str(managed_by)}
+        elif tags is not None:
+            data["tags"] = tags
         role = discord.Role(state=state, guild=guild, data=data)
         guild.get_role.side_effect = {role.id: role}.get
         guild.me._roles.add(role.id)
@@ -372,9 +374,9 @@ def bot_role(chat, monkeypatch):
     return assign
 
 
-@pytest.mark.parametrize("managed_by", [BOT_ID, None])
-async def test_dedicated_role_mention_through_gateway(chat, gateway, bot_role, managed_by):
-    role = bot_role(managed_by=managed_by)
+@pytest.mark.parametrize(("managed_by", "tags"), [(BOT_ID, None), (None, None), (None, {})])
+async def test_dedicated_role_mention_through_gateway(chat, gateway, bot_role, managed_by, tags):
+    role = bot_role(managed_by=managed_by, tags=tags)
     if managed_by == BOT_ID:
         # Discord가 관리하는 봇 전용 역할은 멤버 목록이 불완전해도 식별할 수 있다.
         chat.guild.chunked = False
@@ -409,6 +411,7 @@ async def test_rejected_role_mentions_never_use_budget(chat, bot_role, case):
     role = bot_role(
         managed_by=OTHER_ID if case == "other_bot" else None,
         role_id=guild.id if case == "default" else BOT_ID + 2,
+        tags={} if case in ("shared", "incomplete_cache") else None,
     )
     content = f"<@&{role.id}> 질문"
     if case == "shared":
@@ -427,6 +430,28 @@ async def test_rejected_role_mentions_never_use_budget(chat, bot_role, case):
         chat.channel.permissions_for.return_value.send_messages = False
     msg = chat.message(content, role_ids=[] if case == "unresolved" else [role.id])
     await cog._text.handle(msg)
+    chat.request.assert_not_awaited()
+    chat.channel.send.assert_not_awaited()
+    assert cog._budget.report()["totals"]["requests"] == 0
+
+
+@pytest.mark.parametrize(
+    "tags",
+    [
+        {"bot_id": str(OTHER_ID)},
+        {"integration_id": str(OTHER_ID)},
+        {"subscription_listing_id": str(OTHER_ID)},
+        # Discord는 이 세 속성이 활성화되면 키를 넣고 값을 null로 보낸다.
+        {"premium_subscriber": None},
+        {"available_for_purchase": None},
+        {"guild_connections": None},
+    ],
+)
+async def test_unmanaged_role_with_special_tags_is_rejected(chat, bot_role, tags):
+    cog, guild = chat.cog, chat.guild
+    await cog.allow.callback(cog, chat.owner, guild.id)
+    role = bot_role(tags=tags)
+    await cog._text.handle(chat.message(f"{role.mention} 질문", role_ids=[role.id]))
     chat.request.assert_not_awaited()
     chat.channel.send.assert_not_awaited()
     assert cog._budget.report()["totals"]["requests"] == 0
