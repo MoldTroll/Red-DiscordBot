@@ -5,7 +5,7 @@ param(
     [string] $WorkerSource,
     [string] $Python = 'python.exe',
     [Alias('Profile')]
-    [ValidateSet('CPU', 'CUDA', 'WhisperCppCPU', 'SparkCUDA', 'CLOVA', 'Local')]
+    [ValidateSet('CPU', 'CUDA', 'WhisperCppCPU', 'SparkCUDA', 'CLOVA', 'Local', 'Piper')]
     [string] $WorkerProfile,
     [string] $Wheelhouse,
     [switch] $UseExistingVenv
@@ -37,7 +37,7 @@ if ($winUI) {
     }
 }
 $slug = $role.ToLowerInvariant()
-$profiles = if ($role -eq 'STT') { 'CPU', 'CUDA', 'WhisperCppCPU', 'SparkCUDA' } else { 'CLOVA', 'Local' }
+$profiles = if ($role -eq 'STT') { 'CPU', 'CUDA', 'WhisperCppCPU', 'SparkCUDA' } else { 'CLOVA', 'Local', 'Piper' }
 if (-not $WorkerProfile) { $WorkerProfile = $profiles[0] }
 if ($profiles -notcontains $WorkerProfile) {
     throw "Valid $role profiles are $($profiles -join ', ')."
@@ -66,11 +66,17 @@ if ($nativeStt) {
 } elseif ($WorkerProfile -eq 'Local') {
     $files += $manifest
     $manifest = 'requirements-tts-local.txt'
+} elseif ($WorkerProfile -eq 'Piper') {
+    $files += $manifest, 'piper_plus.py'
+    $manifest = 'requirements-tts-piper.txt'
 }
 $files += $manifest
 if ($winUI -and $role -eq 'STT') { $files += 'stt_diagnostics.py' }
 if (-not $WorkerSource) { $WorkerSource = $PSScriptRoot }
 $source = (Get-Item -LiteralPath $WorkerSource).FullName
+if ($WorkerProfile -eq 'Local' -and (Test-Path -LiteralPath (Join-Path $source 'piper_plus.py'))) {
+    $files += 'piper_plus.py', 'requirements-tts-piper.txt'
+}
 foreach ($file in $files) {
     if (-not (Test-Path -LiteralPath (Join-Path $source $file) -PathType Leaf)) {
         throw "Missing $file. Supply the matching worker release with -WorkerSource."

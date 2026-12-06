@@ -14,6 +14,10 @@ internal sealed record Snapshot(string Revision, Dictionary<string, string> Valu
 internal static class Settings
 {
     internal static readonly string[] Speakers = ["vara", "vmikyung", "vdain", "vyuna", "vgoeun", "vdaeseong"];
+    internal static readonly string[] QwenSpeakers = [
+        "Sohee", "Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric", "Ryan", "Aiden", "Ono_Anna"
+    ];
+    internal static readonly string[] PiperSpeakers = ["nangdok", "seungwoo", "joyjjang", "seungchul", "소라", "지우"];
     internal static readonly string[] ComputeTypes = [
         "int8", "float16", "float32", "auto", "default", "int16", "bfloat16",
         "int8_float16", "int8_float32", "int8_bfloat16"
@@ -22,6 +26,24 @@ internal static class Settings
     private static bool Stt => Tray.Role == "STT";
     internal static IEnumerable<string> Keys => Defaults(Stt ? "cpu" : "clova").Keys;
     internal static bool SupportsQwen => !Stt && Profile() == "local";
+    internal static bool SupportsPiper => !Stt && Profile() is "local" or "piper";
+    internal static bool PiperReady
+    {
+        get
+        {
+            // 설정 창에서는 설치 여부만 확인한다. 모델 검증과 로드는 워커가 담당한다.
+            string[] files = [
+                "piper_plus.py", ".venv/Lib/site-packages/numpy/__init__.py",
+                ".venv/Lib/site-packages/onnxruntime/__init__.py", "piper-plus/piper-plus.onnx",
+                "piper-plus/piper-plus.onnx.json", "piper-plus/emotion/emotion_resonance.json"
+            ];
+            return Array.TrueForAll(files, name =>
+            {
+                var file = new FileInfo(Path.Combine(Tray.DirectoryPath, name));
+                return file.Exists && file.Length > 0;
+            });
+        }
+    }
     private static string ConfigPath => Path.Combine(Tray.DirectoryPath, "voice-settings.json");
 
     private static string Profile()
@@ -29,7 +51,7 @@ internal static class Settings
         string path = Path.Combine(Tray.DirectoryPath, "voice-profile.txt");
         if (!File.Exists(path)) return Stt ? "cpu" : "clova";
         string profile = File.ReadAllText(path).Trim().ToLowerInvariant();
-        if (Stt ? profile is "cpu" or "cuda" or "whispercppcpu" or "sparkcuda" : profile is "clova" or "local")
+        if (Stt ? profile is "cpu" or "cuda" or "whispercppcpu" or "sparkcuda" : profile is "clova" or "local" or "piper")
             return profile;
         throw new SetupError("설치 폴더의 voice-profile.txt를 확인하세요.");
     }
@@ -55,9 +77,11 @@ internal static class Settings
         }
         else
         {
-            values["TTS_BACKEND"] = profile == "local" ? "qwen" : "clova";
+            values["TTS_BACKEND"] = profile == "local" ? "qwen" : profile;
             values["TTS_MAX_REQUESTS_PER_MINUTE"] = "30";
             values["TTS_TIMEOUT_SECONDS"] = "60";
+            values["TTS_QWEN_SPEAKER"] = "Sohee";
+            values["TTS_PIPER_SPEAKER"] = "nangdok";
             values["CLOVA_SPEAKER"] = "vara";
             values["CLOVA_CLIENT_ID_FILE"] = "";
             values["CLOVA_CLIENT_SECRET_FILE"] = "";
@@ -146,8 +170,8 @@ internal static class Settings
         var current = Effective(expectedRevision, stored);
         Validate(current);
         if (patch.Count == 0) return current;
-        // Qwen은 CLOVA 파일을 읽지 않는다. 저장할 때만 비활성 필드에 원문이 섞이지 않았는지 확인한다.
-        if (!Stt && current.Values["TTS_BACKEND"] == "qwen")
+        // 로컬 합성 엔진은 CLOVA 파일을 읽지 않는다. 저장할 때만 비활성 필드에 원문이 섞이지 않았는지 확인한다.
+        if (!Stt && current.Values["TTS_BACKEND"] != "clova")
         {
             foreach (string field in new[] { "CLOVA_CLIENT_ID_FILE", "CLOVA_CLIENT_SECRET_FILE" })
                 if (stored.TryGetValue(field, out string value) && value != "" && !File.Exists(LocalPath(field, value)))
@@ -274,6 +298,8 @@ internal static class Settings
         }
         Positive("TTS_MAX_REQUESTS_PER_MINUTE");
         Positive("TTS_TIMEOUT_SECONDS");
+        if (profile == "piper" && values["TTS_BACKEND"] != "piper")
+            throw new SetupError("Piper 프로필에서는 Piper Plus만 사용할 수 있습니다.");
         if (values["TTS_BACKEND"] == "clova")
         {
             if (Array.IndexOf(Speakers, values["CLOVA_SPEAKER"]) < 0)
@@ -284,11 +310,22 @@ internal static class Settings
         else if (values["TTS_BACKEND"] == "qwen")
         {
             if (profile != "local") throw new SetupError("Qwen3-TTS를 사용하려면 Local 프로필로 설치하세요.");
+            if (Array.IndexOf(QwenSpeakers, values["TTS_QWEN_SPEAKER"]) < 0)
+                throw new SetupError("Qwen3-TTS 기본 화자를 선택하세요.");
             if (values["HF_HUB_OFFLINE"] is not ("0" or "1"))
                 throw new SetupError("오프라인 모드를 0 또는 1로 지정하세요.");
             if (values["HF_HOME"] != "") LocalPath("HF_HOME", values["HF_HOME"]);
         }
-        else throw new SetupError("TTS 엔진을 CLOVA 또는 Qwen으로 지정하세요.");
+        else if (values["TTS_BACKEND"] == "piper")
+        {
+            if (profile is not ("local" or "piper"))
+                throw new SetupError("Piper Plus를 사용하려면 Piper 또는 Local 프로필로 설치하세요.");
+            if (Array.IndexOf(PiperSpeakers, values["TTS_PIPER_SPEAKER"]) < 0)
+                throw new SetupError("Piper Plus 한국어 화자를 선택하세요.");
+            if (!PiperReady)
+                throw new SetupError("Piper Plus 실행 환경과 한국어 모델을 먼저 설치하세요.");
+        }
+        else throw new SetupError("TTS 엔진을 CLOVA, Qwen 또는 Piper로 지정하세요.");
     }
 
     internal static SortedDictionary<string, string> EnvironmentFor(Snapshot snapshot)

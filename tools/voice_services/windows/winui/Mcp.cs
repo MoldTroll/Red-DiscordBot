@@ -68,10 +68,12 @@ internal static class Mcp
 
     internal static async Task<int> RunAsync(bool write)
     {
+        using var updating = new EventWaitHandle(false, EventResetMode.ManualReset, Tray.UpdatingMcp);
+        if (Tray.InstallLocked || updating.WaitOne(0)) return 2;
         var tools = Tools(write);
         var options = new McpServerOptions
         {
-            ServerInfo = new Implementation { Name = "RedVoice" + Tray.Role, Version = "1.0" },
+            ServerInfo = new Implementation { Name = "RedVoice" + Tray.Role, Version = VoiceReleases.CurrentVersion.ToString() },
             Handlers = new McpServerHandlers
             {
                 ListToolsHandler = (_, _) => ValueTask.FromResult(new ListToolsResult { Tools = tools }),
@@ -79,7 +81,14 @@ internal static class Mcp
             }
         };
         await using var server = McpServer.Create(new StdioServerTransport(options), options);
-        await server.RunAsync();
+        using var stop = new CancellationTokenSource();
+        var wait = ThreadPool.RegisterWaitForSingleObject(updating, (_, _) =>
+        {
+            try { stop.Cancel(); } catch (ObjectDisposedException) { }
+        }, null, Timeout.Infinite, true);
+        try { await server.RunAsync(stop.Token); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        finally { wait.Unregister(null); }
         return 0;
     }
 
@@ -112,7 +121,9 @@ internal static class Mcp
             else
             {
                 Include("TTS_BACKEND", "TTS_TIMEOUT_SECONDS", "TTS_MAX_REQUESTS_PER_MINUTE");
-                Include(values["TTS_BACKEND"] == "clova" ? "CLOVA_SPEAKER" : "HF_HUB_OFFLINE");
+                if (values["TTS_BACKEND"] == "clova") Include("CLOVA_SPEAKER");
+                else if (values["TTS_BACKEND"] == "piper") Include("TTS_PIPER_SPEAKER");
+                else Include("TTS_QWEN_SPEAKER", "HF_HUB_OFFLINE");
             }
         }
         catch (SetupError) { values = null; }

@@ -132,7 +132,51 @@ class ConfigTests(unittest.TestCase):
             },
             clear=True,
         ):
-            self.assertEqual(tts.Config.from_env().backend, "qwen")
+            config = tts.Config.from_env()
+            self.assertEqual((config.backend, config.speaker), ("qwen", "Sohee"))
+
+    def test_qwen_speaker_allowlist_is_independent_of_clova(self):
+        env = {**self.files, "TTS_BACKEND": "qwen", "CLOVA_SPEAKER": "invalid"}
+        with patch.dict(os.environ, env, clear=True):
+            for speaker in tts.QWEN_SPEAKERS:
+                with self.subTest(speaker=speaker):
+                    os.environ["TTS_QWEN_SPEAKER"] = speaker
+                    self.assertEqual(tts.Config.from_env().speaker, speaker)
+            for speaker in ("", "sohee", "Ryan ", "vara", "../private-marker"):
+                with self.subTest(speaker=speaker):
+                    os.environ["TTS_QWEN_SPEAKER"] = speaker
+                    with self.assertRaisesRegex(ValueError, "TTS_QWEN_SPEAKER") as error:
+                        tts.Config.from_env()
+                    self.assertNotIn("private-marker", str(error.exception))
+        with patch.dict(os.environ, {**self.files, "TTS_QWEN_SPEAKER": "invalid"}, clear=True):
+            self.assertEqual(tts.Config.from_env().speaker, "vara")
+
+    def test_piper_checks_speakers_and_assets_without_loading_models(self):
+        env = {
+            "TTS_BACKEND": "piper",
+            "TTS_QWEN_SPEAKER": "invalid",
+            "VOICE_SERVICE_TOKEN_FILE": self.files["VOICE_SERVICE_TOKEN_FILE"],
+        }
+        piper = tts.piper_module()
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["service_tts.py", "--check-config"]),
+            patch.object(piper, "check_assets", side_effect=ValueError("missing")) as check,
+            patch.object(piper, "PiperBackend") as backend,
+        ):
+            self.assertEqual(tts.Config.from_env().speaker, "nangdok")
+            for speaker in ("nangdok", "seungwoo", "joyjjang", "seungchul", "소라", "지우"):
+                os.environ["TTS_PIPER_SPEAKER"] = speaker
+                self.assertEqual(tts.Config.from_env().speaker, speaker)
+            with self.assertRaisesRegex(SystemExit, "missing"):
+                tts.main()
+            check.assert_called_once_with()
+            backend.assert_not_called()
+            for speaker in ("", "Sohee", "../private-marker"):
+                os.environ["TTS_PIPER_SPEAKER"] = speaker
+                with self.assertRaisesRegex(ValueError, "TTS_PIPER_SPEAKER") as error:
+                    tts.Config.from_env()
+                self.assertNotIn("private-marker", str(error.exception))
 
 
 class WorkerTests(unittest.IsolatedAsyncioTestCase):
@@ -190,6 +234,61 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.get("/health", headers=AUTH) as result:
             self.assertEqual(result.status, 200)
             self.assertEqual((await result.json())["status"], "ok")
+        self.assertFalse(self.calls)
+
+    async def test_qwen_uses_configured_speaker_for_wav_and_stream(self):
+        model = Mock()
+        model.generate_custom_voice.return_value = ([[0]], 24000)
+
+        def generate(**kwargs):
+            yield [0], 24000, {}
+
+        def load(backend):
+            backend.model = model
+            backend.stream = backend._stream
+
+        model.generate_custom_voice_streaming.side_effect = generate
+        config = replace(self.config, backend="qwen", speaker="Ono_Anna")
+        with patch.object(tts.QwenBackend, "load", load):
+            client = await self.start_worker(config)
+        with patch.object(tts.QwenBackend, "_pcm", return_value=bytes(2)):
+            async with client.post(
+                "/synthesize", json={**UTTERANCE, "speaker": "Sohee"}, headers=AUTH
+            ) as result:
+                self.assertEqual(result.status, 400)
+            for headers, method in (
+                (AUTH, model.generate_custom_voice),
+                (STREAM_AUTH, model.generate_custom_voice_streaming),
+            ):
+                async with client.post("/synthesize", json=UTTERANCE, headers=headers) as result:
+                    self.assertEqual(result.status, 200)
+                    await result.read()
+                method.assert_called_once()
+                self.assertEqual(method.call_args.kwargs["speaker"], "Ono_Anna")
+                self.assertEqual(method.call_args.kwargs["language"], "Korean")
+
+    async def test_piper_returns_wav_even_when_stream_requested(self):
+        config = replace(self.config, backend="piper", speaker="소라")
+        piper = tts.piper_module()
+        with patch.object(piper, "PiperBackend") as factory:
+            client = await self.start_worker(config)
+        factory.assert_called_once_with("소라")
+        backend = factory.return_value
+        backend.load.assert_called_once_with()
+        wav = tts.pcm16_wav(bytes(6), 22050)
+        backend.synthesize.return_value = wav
+        for tone in ("neutral", "happy", "sad", "angry"):
+            payload = {**UTTERANCE, "tone": tone}
+            async with client.post("/synthesize", json=payload, headers=STREAM_AUTH) as result:
+                self.assertEqual(result.status, 200)
+                self.assertEqual(result.content_type, "audio/wav")
+                self.assertEqual(await result.read(), wav)
+            backend.synthesize.assert_called_with(UTTERANCE["text"], tone)
+        for exception, expected in ((piper.UnpronounceableText, 400), (ValueError, 502)):
+            backend.synthesize.side_effect = exception("private-marker")
+            async with client.post("/synthesize", json=UTTERANCE, headers=AUTH) as result:
+                self.assertEqual(result.status, expected)
+                self.assertNotIn("private-marker", await result.text())
         self.assertFalse(self.calls)
 
     async def test_four_premium_forms_and_binary_wav(self):
@@ -571,6 +670,10 @@ class LocalModelLoadingTests(unittest.TestCase):
                         dtype=torch.bfloat16,
                         attn_implementation="eager",
                     )
+            (folder / "qwen-fast.enabled").touch()
+            backend = tts.QwenBackend()
+            backend.load(allow_fast=False)
+            self.assertIsNone(backend.stream)
             qwen.reset_mock()
             (folder / "speech_tokenizer/model.safetensors").unlink()
             with self.assertRaisesRegex(RuntimeError, "캐시"):
@@ -601,6 +704,7 @@ class LocalModelLoadingTests(unittest.TestCase):
 
         def probe(**kwargs):
             graph_model.warmup.assert_called_once_with()
+            self.assertEqual(kwargs["speaker"], "Ryan")
             try:
                 yield [0.25], 24000, {}
                 self.fail("The startup probe requested a second block")
@@ -608,7 +712,7 @@ class LocalModelLoadingTests(unittest.TestCase):
                 closed.append(True)
 
         graph_model.generate_custom_voice_streaming.side_effect = probe
-        backend = tts.QwenBackend()
+        backend = tts.QwenBackend("Ryan")
         self.assertIsNone(backend.stream)
         with (
             patch.object(tts, "__file__", str(folder / "service_tts.py")),
