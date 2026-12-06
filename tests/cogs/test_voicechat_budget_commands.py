@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import discord
 import pytest
+from discord.ext.commands.view import StringView
 
 from redbot.core import commands, data_manager
 from redbot.cogs.voicechat import configure, settings
@@ -137,6 +138,40 @@ def test_cli_concurrent_group_changes_and_reports_remain_separate(budget_paths):
         assert json.loads(configure._budget(query))["dollar_limit"] == amount
 
 
+async def test_cli_and_discord_toggle_unlimited_requests(red, budget_paths, monkeypatch, capsys):
+    instance, directory = budget_paths
+    monkeypatch.setattr("redbot.cogs.voicechat.budget.utc_month", lambda: "2030-01")
+    args = ["--directory", str(instance), "budget"]
+    cog = VoiceChat(red)
+    cog.limit.cog = cog
+    ctx = SimpleNamespace(
+        author=object(), send=AsyncMock(), message=SimpleNamespace(attachments=[])
+    )
+    monkeypatch.setattr(red, "is_owner", AsyncMock(return_value=True))
+
+    async def limit(argument):
+        ctx.view = StringView(argument)
+        await cog.limit._parse_arguments(ctx)
+        await cog.limit.callback(*ctx.args, **ctx.kwargs)
+        return ctx.send.await_args.args[0]
+
+    with closing(BudgetLedger(directory)) as ledger:
+        ledger.start("red", {"month": "2030-01", "used": 105, "limit": 300})
+        cog._budget = ledger
+        assert configure.main([*args, "limit", "off"]) == 0
+        assert json.loads(capsys.readouterr().out)["limit"] is None
+        message = await limit("")
+        assert "GPT 요청 105" in message and "무제한" in message
+        assert "105/300회" in await limit("300")
+        with pytest.raises(commands.TooManyArguments):
+            await limit("off 300")
+        assert "무제한" in await limit("off")
+        assert configure.main([*args, "usage"]) == 0
+        assert json.loads(capsys.readouterr().out)["limit"] is None
+        assert configure.main([*args, "limit", "0"]) == 0
+        assert json.loads(capsys.readouterr().out)["limit"] == 0
+
+
 async def test_cli_and_owner_use_same_group_without_registering_cli(
     red, budget_paths, monkeypatch, capsys
 ):
@@ -186,6 +221,7 @@ async def test_cli_and_owner_use_same_group_without_registering_cli(
         assert report["totals"]["unpriced"] == 1
         monkeypatch.setattr(red, "is_owner", AsyncMock(return_value=False))
         for command, values in (
+            (cog.limit, ("off",)),
             (cog.usage, ()),
             (cog.usd, ("200",)),
             (cog.price, ("gpt-4.1-mini", "1", "1", "1")),

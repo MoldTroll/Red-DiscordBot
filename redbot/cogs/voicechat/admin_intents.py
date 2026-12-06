@@ -10,7 +10,8 @@ class Intent:
     value: str | None = None
 
 
-_MONTH = r"(?:(?:이번 *달|월간?) *)?(?:GPT *)?"
+_MONTH = r"(?:(?:이번 *달|월간?) *(?:GPT *)?|GPT *(?:월간? *)?)?"
+_REQUEST_COUNT = r"(?:요청|호출)(?: *횟수)?"
 _LOOKUP = r"(?:(?:웹 *)?검색|(?:(?:공지|정보) *)?조회)"
 _DAY = r"(?:일일|하루)"
 _TOGGLE_INFO = r"설정|기능|상태|(?:허용|사용|활성화) *여부"
@@ -64,13 +65,18 @@ _TOPICS = {
     "web": rf"웹 *검색(?: *(?:{_TOGGLE_INFO}))?",
     "official": rf"공식 *공지(?: *(?:조회|검색))?(?: *(?:{_TOGGLE_INFO}))?",
     "usd": _MONTH + r"(?:(?:달러|비용|금액|요금) *(?:상한|한도|제한)|예산)",
-    "limit": _MONTH + r"(?:요청 *(?:횟수 *)?|횟수 *)?(?:상한|한도|제한)",
+    "limit": _MONTH + rf"(?:(?:{_REQUEST_COUNT}|횟수) *)?(?:상한|한도|제한)",
     "usage": _MONTH + r"(?:사용량|요청 *횟수)",
 }
 _TOPIC = re.compile("|".join(f"(?P<{key}>{expr})" for key, expr in _TOPICS.items()), re.I)
 _INTRO = re.compile(r"^(?:(?:현재|지금|봇의?) +)+")
 _PLEASE = r"(?: *(?:줘요?|주세요|주실래요|줄래요?))?"
 _CHANGE = rf"(?:좀 *)?(?:바꿔|설정해|변경해|해){_PLEASE}"
+_UNLIMITED_REQUESTS = re.compile(
+    rf"{_MONTH}{_REQUEST_COUNT}(?: *(?P<cap>상한|한도|제한))?(?:을|를|은|는)? *(?:좀 *)?"
+    rf"(?:(?:무제한 *으?로|제한 *없이) *{_CHANGE}|(?P<remove>꺼|풀어|해제해|없애){_PLEASE})",
+    re.I,
+)
 _QUERY = (
     rf"(?:(?:현재|지금|좀) *)?(?:(?:알려|보여|조회해|확인해){_PLEASE}|"
     r"(?:보고|알고) *싶(?:어|은데)요?|궁금해요?|어느 *정도(?:야|예요|지|인가요)?|"
@@ -445,6 +451,10 @@ def parse_intent(text: str) -> Intent | None:
     # 물음표로 끝나는 문장에서는 '바꿔줄래?'처럼 명시적인 부탁만 제안한다.
     can_change = not question or text.endswith(("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요"))
     if can_change:
+        match = _UNLIMITED_REQUESTS.fullmatch(text)
+        # '요청 꺼줘'와 '요청 한도 꺼줘'는 반대 의미다.
+        if match and (match["cap"] or not match["remove"]):
+            return Intent("limit", "off")
         match = re.fullmatch(rf"앞으로는? *({_STYLE}) *(?:말해|대답해|답해){_PLEASE}", text)
         if match:
             return Intent("character_add", f"{match[1]} 말하세요.")

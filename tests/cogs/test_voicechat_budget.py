@@ -135,6 +135,42 @@ def test_join_keeps_first_limit_and_imports_each_instance_only_once(tmp_path, mo
         first.close()
 
 
+def test_unlimited_requests_survive_restart_and_count_towards_restored_limit(
+    tmp_path, monkeypatch
+):
+    month = "2030-01"
+    monkeypatch.setattr(budget, "utc_month", lambda: month)
+    path = tmp_path / "shared"
+    with closing(BudgetLedger(path)) as first:
+        first.start("first", {"month": month, "used": 20_000, "limit": 20_000})
+        first.set_limit("off")
+    with closing(BudgetLedger(path)) as second:
+        second.start("second", {"month": "", "used": 0, "limit": 300})
+        assert second.report()["limit"] is None
+        ticket = second.reserve("model", 1, 1)
+        assert second.dispatch(ticket, month)
+        second.finish(ticket)
+        with pytest.raises(BudgetError):
+            second.set_limit(100, expected=20_000)
+        second.set_limit(20_000, expected=None)
+        assert second.report()["totals"]["requests"] == 20_001
+        with pytest.raises(BudgetError, match="요청 한도"):
+            second.reserve("model", 1, 1)
+
+
+def test_zero_still_blocks_and_invalid_limits_never_enable_unlimited(tmp_path):
+    with closing(BudgetLedger(tmp_path / "shared")) as ledger:
+        ledger.start("red", {"month": "", "used": 0, "limit": 300})
+        ledger.set_limit("off")
+        ledger.set_limit(0)
+        for invalid in (-1, "-1", 20_001, "of", None, False):
+            with pytest.raises(BudgetError):
+                ledger.set_limit(invalid)
+        assert ledger.report()["limit"] == 0
+        with pytest.raises(BudgetError, match="요청 한도"):
+            ledger.reserve("model", 1, 1)
+
+
 def test_two_backups_with_same_name_and_different_migration_ids(tmp_path):
     ledger = BudgetLedger(tmp_path / "shared")
     old = {"month": budget.utc_month(), "used": 2, "limit": 50}
@@ -170,17 +206,19 @@ def test_busy_close_releases_presence_and_stops_reserving(tmp_path):
     assert recovered["totals"]["unknown_usage"] == 1
 
 
-def test_dollar_holds_and_rate_snapshot_at_utc_rollover(tmp_path, monkeypatch):
+@pytest.mark.parametrize("request_limit", [10, "off"])
+def test_dollar_holds_and_rate_snapshot_at_utc_rollover(tmp_path, monkeypatch, request_limit):
     month = "2030-01"
     monkeypatch.setattr(budget, "utc_month", lambda: month)
     ledger = BudgetLedger(tmp_path / "shared")
     ledger.start("first", {"month": "", "used": 0, "limit": 10})
     try:
         ledger.set_dollar_limit("0.001")
+        ledger.set_limit(request_limit)
         ledger.set_price("gpt-4.1-mini", "10", "2", "20")
         first = ledger.reserve("gpt-4.1-mini", 60, 20)
         assert ledger.report()["totals"]["held_usd"] == "0.001"
-        with pytest.raises(BudgetError):
+        with pytest.raises(BudgetError, match="달러 예산"):
             ledger.reserve("gpt-4.1-mini", 1, 1)
         ledger.set_price("gpt-4.1-mini", "20", "4", "40")
         assert ledger.dispatch(first, month)

@@ -20,7 +20,7 @@ def budget_report(ledger: BudgetLedger, action: str, *values) -> dict:
     if report["dollar_limit"] is not None and report["totals"]["unpriced"]:
         report["dollar_notice"] = (
             "이번 달에 금액을 산정할 수 없는 요청이 있어 새 GPT 요청이 차단됩니다. "
-            "usd off로 달러 상한을 끄면 횟수 상한은 유지됩니다. "
+            "usd off로 달러 상한을 꺼도 요청 횟수 설정은 그대로 유지됩니다. "
             "다음 UTC 월이 시작되기 전에 사용할 모델 단가를 입력하세요."
         )
     return report
@@ -51,9 +51,11 @@ def _usage_line(usage: dict) -> str:
 
 def format_budget(report: dict, *, detailed: bool) -> str:
     totals = report["totals"]
+    limit = report["limit"]
+    suffix = "회 · 무제한" if limit is None else f"/{limit:,}회"
     lines = [
         f"{report['month']} UTC · 그룹 {_label(report['group'])} · "
-        f"GPT 요청 {totals['requests']:,}/{report['limit']:,}회"
+        f"GPT 요청 {totals['requests']:,}{suffix}"
     ]
     if not detailed:
         return lines[0]

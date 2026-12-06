@@ -245,6 +245,51 @@ def short_reply(ctx):
     return text
 
 
+async def test_owner_can_lift_and_restore_request_limit_locally_when_blocked(
+    dm_cog, greeting, auto_setting
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    ledger = dm_cog._budget
+    ledger.set_limit(0)
+    ledger.set_dollar_limit("5")
+    request = "월 GPT 요청 한도를 무제한으로 설정해줘"
+    blocked = await ask(dm_cog, _UNKNOWN)
+    assert request in short_reply(blocked)
+    ctx = await ask(dm_cog, request)
+    preview = ctx.send.await_args.args[0]
+    assert all(word in preview for word in ("default", "0회", "무제한", "비용"))
+    assert ledger.report()["limit"] == 0
+    await click(ctx)
+    assert ledger.report()["limit"] is None
+    assert "무제한" in short_reply(await ask(dm_cog, "월 GPT 요청 한도가 몇 회야?"))
+    await click(await ask(dm_cog, "월 요청 한도를 300회로 바꿔줘"))
+    assert ledger.report()["limit"] == 300
+    assert ledger.report()["dollar_limit"] == "5"
+    assert ledger.report()["totals"]["requests"] == 0
+    greeting.request.assert_not_awaited()
+
+
+@pytest.mark.parametrize("auto", [False, True])
+async def test_gpt_can_propose_unlimited_requests_but_owner_must_confirm(
+    dm_cog, greeting, auto_setting, auto
+):
+    if auto:
+        await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    greeting.propose("limit", "off")
+    ctx = await ask(dm_cog, "이제 매달 GPT를 몇 번 쓰든 횟수 때문에 막히지 않게 해줘")
+    if not auto:
+        greeting.request.assert_not_awaited()
+        await click(ctx, "AI로 해석")
+    assert "limit" in advertised_keys(greeting)
+    assert "off" in dm_cog._assistant.tools["limit"].ai
+    assert "무제한" in ctx.send.await_args.args[0]
+    assert dm_cog._budget.report()["limit"] == 300
+    await click(ctx)
+    report = dm_cog._budget.report()
+    assert report["limit"] is None and report["totals"]["requests"] == 1
+    greeting.request.assert_awaited_once()
+
+
 @pytest.mark.parametrize("auto", [False, True])
 async def test_dm_scope_followup_after_effort_read_stays_local(
     dm_cog, greeting, auto_setting, auto

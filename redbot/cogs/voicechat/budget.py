@@ -109,8 +109,13 @@ def _usd(value):
 
 
 def validate_request_limit(requests):
+    if isinstance(requests, str):
+        if requests.lower() == "off":
+            return None
+        if re.fullmatch(r"[0-9]{1,5}", requests):
+            requests = int(requests)
     if not _count(requests, 20_000):
-        raise BudgetError("월 요청 한도는 0~20000회로 지정하세요.")
+        raise BudgetError("월 요청 한도는 0~20000회 또는 off(무제한)로 지정하세요.")
     return requests
 
 
@@ -119,6 +124,8 @@ def dollar_limit_micros(usd):
 
 
 _ANY_LIMIT = object()
+# 기존 원장의 NOT NULL 열을 유지한다. 구버전 봇은 이 값에서 새 요청을 차단한다.
+_UNLIMITED_REQUESTS = -1
 
 
 _PAID_WRITES = frozenset(
@@ -521,13 +528,15 @@ class BudgetLedger:
             raise BudgetError("공유 예산 한도가 먼저 바뀌었습니다. 현재 한도를 확인하고 다시 요청하세요.")
 
     def set_limit(self, requests, *, expected=_ANY_LIMIT):
-        validate_request_limit(requests)
+        limit = validate_request_limit(requests)
         with self._write() as db:
             if expected is not _ANY_LIMIT:
-                self._check_limit(db, "request_limit", expected)
+                self._check_limit(
+                    db, "request_limit", _UNLIMITED_REQUESTS if expected is None else expected
+                )
             db.execute(
                 "UPDATE groups SET request_limit=?,limit_source='owner' WHERE name=?",
-                (requests, self.group),
+                (_UNLIMITED_REQUESTS if limit is None else limit, self.group),
             )
 
     def set_dollar_limit(self, usd, *, expected=_ANY_LIMIT):
@@ -577,14 +586,17 @@ class BudgetLedger:
             group = db.execute("SELECT * FROM groups WHERE name=?", (self.group,)).fetchone()
             if month < group["latest_month"]:
                 raise BudgetError("UTC 월이 마지막으로 기록한 월보다 이릅니다.")
-            totals = db.execute(
-                """SELECT COALESCE(SUM(requests),0), COALESCE(SUM(cost),0)+COALESCE(SUM(hold),0),
-                   SUM(CASE WHEN cost IS NULL AND hold IS NULL THEN 1 ELSE 0 END)
-                   FROM calls WHERE grp=? AND month=?""",
-                (self.group, month),
-            ).fetchone()
-            if totals[0] >= group["request_limit"]:
-                raise BudgetError("이번 UTC 월의 공유 GPT 요청 한도에 도달했습니다.")
+            request_limit = group["request_limit"]
+            limit = group["dollar_limit"]
+            if request_limit != _UNLIMITED_REQUESTS or limit is not None:
+                totals = db.execute(
+                    """SELECT COALESCE(SUM(requests),0), COALESCE(SUM(cost),0)+COALESCE(SUM(hold),0),
+                       SUM(CASE WHEN cost IS NULL AND hold IS NULL THEN 1 ELSE 0 END)
+                       FROM calls WHERE grp=? AND month=?""",
+                    (self.group, month),
+                ).fetchone()
+                if request_limit != _UNLIMITED_REQUESTS and totals[0] >= request_limit:
+                    raise BudgetError("이번 UTC 월의 공유 GPT 요청 한도에 도달했습니다.")
             if lookup and model == "gpt-6.2-sol":
                 # 오너가 등록한 단가와 이전 요청의 요금 버전은 그대로 둔다.
                 db.execute(
@@ -607,14 +619,13 @@ class BudgetLedger:
                     for name, rates in prices.items()
                     if name == model or self._snapshot(name, model)
                 )
-            limit = group["dollar_limit"]
             if limit is not None:
                 if paid_writes is None:
                     raise BudgetError("이 모델의 표준 캐시 쓰기 과금 방식을 확인할 수 없어 달러 예산으로 예약할 수 없습니다.")
                 if totals[2]:
                     raise BudgetError(
                         "이번 달에 금액을 산정할 수 없는 요청이 있습니다. 다음 UTC 월의 단가를 "
-                        "준비하거나 voicechat usd off로 요청 횟수 한도만 적용하세요."
+                        "준비하거나 voicechat usd off로 달러 상한을 해제하세요."
                     )
                 if hold is None:
                     raise BudgetError("이 모델의 백만 토큰당 입력·캐시·출력 단가를 먼저 설정하세요.")
@@ -811,10 +822,11 @@ class BudgetLedger:
                 for model, rates in self._rates(db, 2**63 - 1).items()
             }
             limit = group["dollar_limit"]
+            request_limit = group["request_limit"]
             return {
                 "group": self.group,
                 "month": month,
-                "limit": group["request_limit"],
+                "limit": None if request_limit == _UNLIMITED_REQUESTS else request_limit,
                 "dollar_limit": _usd(limit) if limit is not None else None,
                 "live": live,
                 "totals": totals,
