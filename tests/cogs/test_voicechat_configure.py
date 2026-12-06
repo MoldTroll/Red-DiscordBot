@@ -120,6 +120,31 @@ def test_voice_policy_cannot_be_character_or_credential(instance, monkeypatch, f
     assert str(path) not in str(exc.value) and "mock-private-value" not in str(exc.value)
 
 
+@pytest.mark.parametrize("credential", [False, True])
+def test_voice_policy_rejects_replacement_during_validation(instance, monkeypatch, credential):
+    policy = instance / "shared.md"
+    policy.write_text("교체 전 내용", encoding="utf-8")
+    replacement = instance / "new.md"
+    replacement.write_text("교체 후 내용", encoding="utf-8")
+    monkeypatch.setenv("RED_VOICECHAT_POLICY_FILE", str(policy))
+    values = json.loads((instance / "voicechat.json").read_bytes())
+    if credential:
+        values["openai_key_file"] = policy.name
+    read = settings.read_bounded_file
+
+    def replace_after_read(path, **kwargs):
+        result = read(path, **kwargs)
+        if path == policy:
+            replacement.replace(policy)
+        return result
+
+    monkeypatch.setattr(settings, "read_bounded_file", replace_after_read)
+    with pytest.raises(settings.SettingsError):
+        settings.read_settings(instance, values=values)
+    # 인증 경로와 같으면 읽기 전에 거부하고, 일반 지침은 교체를 감지한다.
+    assert replacement.exists() == credential
+
+
 @pytest.mark.parametrize("link", ["symlink", "hardlink"])
 def test_linked_voice_policy_is_rejected(instance, monkeypatch, link):
     policy = instance / "shared.md"
