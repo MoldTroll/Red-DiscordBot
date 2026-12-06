@@ -7,6 +7,7 @@ from pathlib import Path
 import aiohttp
 
 from .budget import BudgetError, validate_group
+from .names import valid_name
 from .services import MAX_CHARACTER_CHARS, CharacterEngine, WorkerClient
 
 
@@ -216,8 +217,8 @@ def read_settings(directory: Path, *, values=None) -> Settings:
     if not isinstance(aliases, list) or len(aliases) > 15:
         raise SettingsError("aliases에는 별칭을 최대 15개까지 지정할 수 있습니다.")
     names = [raw["name"], *aliases]
-    if any(not isinstance(n, str) or not n.strip() or len(n) > 32 for n in names):
-        raise SettingsError("호출 이름과 별칭은 1~32자 문자열이어야 합니다.")
+    if not all(map(valid_name, names)):
+        raise SettingsError("호출 이름과 별칭은 제어 문자가 없고 글자·숫자·그림 기호를 포함한 1~32자여야 합니다.")
     if any(
         not isinstance(raw[k], str) or not raw[k].strip() for k in ("stt_url", "tts_url", "model")
     ):

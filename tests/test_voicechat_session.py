@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestServer
 import pytest
 
 from redbot.cogs.voicechat import session as voice
+from redbot.cogs.voicechat.names import match_name, spoken_names
 from redbot.cogs.voicechat.services import Reply, WorkerClient
 
 
@@ -84,8 +85,7 @@ async def voice_bot(monkeypatch):
     ],
 )
 def test_whole_wake_phrase(phrase, expected):
-    pattern = voice._call_pattern(["레드", "R.ed"])
-    assert bool(pattern.fullmatch(voice._normalize(phrase))) is expected
+    assert match_name(phrase, ["레드", "R.ed"]).explicit_call is expected
 
 
 async def test_turn_limit_timestamps_pseudonyms_and_duplicate_calls(voice_bot):
@@ -458,5 +458,5 @@ async def test_pcm_released_during_a_long_response(voice_bot, monkeypatch):
     assert h.services.stt.transcribe.await_count == 1
 
 
-def test_normalized_duplicate_invocation_names_share_one_pattern():
-    assert voice._call_pattern(["Ａ B", "a   b"]).pattern == voice._call_pattern(["a b"]).pattern
+def test_normalized_duplicate_invocation_names_keep_first_spelling():
+    assert spoken_names("Ａ B", "a   b", ("예비", "a b")) == ("Ａ B",)

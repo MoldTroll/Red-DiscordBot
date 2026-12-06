@@ -4,13 +4,12 @@ import asyncio
 import hashlib
 import logging
 import os
-import re
 import time
-import unicodedata
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from .names import MAX_NAMES, match_name, valid_name
 from .services import (
     MAX_CHARACTER_CHARS,
     MAX_PCM_BYTES,
@@ -38,26 +37,6 @@ class SessionError(Exception):
     """세션 작업에 실패했거나 요청한 세션을 사용할 수 없을 때 발생하는 예외."""
 
 
-def _normalize(text):
-    return " ".join(unicodedata.normalize("NFKC", text).casefold().split())
-
-
-def _valid_call_name(name):
-    return isinstance(name, str) and 0 < len(name) <= 32 and bool(_normalize(name))
-
-
-def spoken_names(username, configured_names):
-    fallback, *aliases = configured_names
-    return (username if _valid_call_name(username) else fallback, *aliases)
-
-
-def _call_pattern(names):
-    if not 1 <= len(names) <= 16 or not all(_valid_call_name(name) for name in names):
-        raise SessionError("Use 1 to 16 character names of up to 32 characters each.")
-    choices = "|".join(re.escape(name) for name in dict.fromkeys(map(_normalize, names)))
-    return re.compile(rf"야[ ,]*(?:{choices})[ ,]*말 ?좀 ?해 ?봐[.!?…]*")
-
-
 @dataclass
 class _Utterance:
     received: float
@@ -81,7 +60,10 @@ class _Session:
         previous_voice_state,
     ):
         self.channel = channel
-        self.pattern = _call_pattern(names)
+        self.current_names = names if callable(names) else lambda: tuple(names)
+        initial = self.current_names()
+        if not 1 <= len(initial) <= MAX_NAMES or not all(map(valid_name, initial)):
+            raise SessionError("음성 호출 이름을 확인하세요.")
         self.character = character
         self.services = services
         self.is_allowed = is_allowed
@@ -204,7 +186,7 @@ class _Session:
         if (
             not self.history
             or recording.received <= self.next_call
-            or self.pattern.fullmatch(_normalize(text)) is None
+            or not match_name(text, self.current_names()).explicit_call
         ):
             return
         # 대기열의 호출은 발화 수신 시각을 기준으로 판정한다. 응답 처리가 길어져도

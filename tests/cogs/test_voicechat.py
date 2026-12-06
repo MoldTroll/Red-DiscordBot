@@ -821,8 +821,82 @@ async def test_spoken_account_name(
         await receive(12345, bytes(3200))
         await asyncio.wait_for(queue.join(), 2)
 
-    for name in [*rejected, "서버별명", "표시이름"]:
+    for name in [*rejected, "표시이름"]:
         await speak(name)
         clients.engine.respond.assert_not_awaited()
     await speak(accepted)
     handle.play_wav.assert_awaited_once()
+
+
+async def test_live_server_names_and_explicit_calls(cog, vc_ctx, monkeypatch):
+    from redbot.cogs.voicechat import session
+    from redbot.cogs.voicechat.services import Reply
+
+    guild = vc_ctx.guild
+    channel = vc_ctx.author.voice.channel
+    guild.me.voice = SimpleNamespace(channel=channel)
+    guild.me.nick = "산호"
+    guild.members = [SimpleNamespace(id=12, bot=True, name="산호", nick=None, global_name=None)]
+    monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(name="계정"))
+    monkeypatch.setattr(session, "STT_INTERVAL", 0)
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    config = cog.directory / "voicechat.json"
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["aliases"] = ["별칭"]
+    config.write_text(json.dumps(data), encoding="utf-8")
+    await cog.names.callback(cog, vc_ctx)
+    report = vc_ctx.send.await_args.args[0]
+    assert "산호" in report and "⚠" in report and "계정" in report and "별칭" in report
+    assert vc_ctx.send.await_args.kwargs["allowed_mentions"].to_dict()["parse"] == []
+
+    clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
+    clients.engine.respond.return_value = Reply("대답", "happy")
+    handle = SimpleNamespace(channel=channel, play_wav=AsyncMock(), close=AsyncMock())
+    connect = AsyncMock(return_value=handle)
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
+    monkeypatch.setattr(cog._sessions, "connect_voice", connect)
+    await cog.start.callback(cog, vc_ctx)
+    receive = connect.await_args.args[1]
+    active = cog._sessions.sessions[guild.id]
+
+    async def speak(text, calls):
+        active.next_call = 0
+        clients.stt.transcribe.return_value = text
+        await receive(12345, bytes(3200))
+        await asyncio.wait_for(active.queue.join(), 2)
+        assert clients.engine.respond.await_count == calls
+
+    await speak("산호오늘 점심 추천 좀", 0)
+    await speak("산호야라고 말해", 0)
+    await speak("산호야!", 1)
+    guild.me.nick = "구름"
+    monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(name="새봇"))
+    config.write_text("{}", encoding="utf-8")
+    await cog.names.callback(cog, vc_ctx)
+    report = vc_ctx.send.await_args.args[0]
+    assert "산호" not in report and "⚠" not in report
+    assert all(n in report for n in ("구름", "새봇", "별칭"))
+    assert cog._spoken_names(SimpleNamespace(me=None), ("예비",)) == ("새봇",)
+    await speak("야 산호 말 좀 해봐", 1)
+    await speak("야 계정 말 좀 해봐", 1)
+    await speak("구름아, 말 좀 해봐", 2)
+    guild.me.nick = None
+    await speak("구름아", 2)
+    await speak("야 새봇 말 좀 해봐", 3)
+    await speak("야 별칭 말 좀 해봐", 4)
+
+
+async def test_names_require_current_guild_permission(cog, vc_ctx, monkeypatch):
+    command = cog.bot.get_command("voicechat names")
+    loader = MagicMock()
+    monkeypatch.setattr(voicechat.voicechat, "read_settings", loader)
+    await command.callback(cog, vc_ctx)
+    loader.assert_not_called()
+    assert "허용" in vc_ctx.send.await_args.args[0]
+
+    await cog.allow.callback(cog, vc_ctx, vc_ctx.guild.id)
+    vc_ctx.send.reset_mock()
+    monkeypatch.setattr(cog, "_is_allowed", MagicMock(side_effect=[True, False]))
+    await command.callback(cog, vc_ctx)
+    loader.assert_called_once()
+    vc_ctx.send.assert_not_awaited()

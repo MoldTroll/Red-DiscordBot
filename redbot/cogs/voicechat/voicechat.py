@@ -3,6 +3,7 @@ import io
 import logging
 import re
 import sqlite3
+from functools import partial
 from typing import Optional
 from uuid import uuid4
 
@@ -17,8 +18,9 @@ from redbot.core.utils.chat_formatting import pagify
 from .budget import BudgetError, BudgetLedger, budget_directory
 from .budget_admin import budget_report, format_budget
 from .character_directory import CharacterDirectory
+from .names import name_report, spoken_names
 from .services import ServiceError, request_trace_config
-from .session import MAX_SESSIONS, SessionError, SessionManager, spoken_names
+from .session import MAX_SESSIONS, SessionError, SessionManager
 from .settings import (
     MAX_FILE_BYTES,
     SettingsError,
@@ -35,7 +37,7 @@ log = logging.getLogger("red.cogs.voicechat")
 NOTICE = (
     "음성 대화 수신을 시작하려고 합니다. 연결되면 이 채널의 발화는 STT 서버로 전송됩니다. "
     "최근 2분 안의 전사 최대 20개를 임시 화자 표시·시각과 함께 메모리에 보관합니다. "
-    "호출문이 감지되면 이 대화와 캐릭터 설정을 OpenAI에 보내고, "
+    "호출문이나 이름 뒤에 아·야를 붙인 단독 호격이 감지되면 이 대화와 캐릭터 설정을 OpenAI에 보내고, "
     "답변과 감정은 TTS 서버에 보내며, CLOVA 백엔드 사용 시 NAVER Cloud CLOVA Dubbing에도 전송됩니다. "
     "관리자는 voicechat stop 명령으로 중지할 수 있습니다."
 )
@@ -391,6 +393,33 @@ class VoiceChat(commands.Cog):
             message += " 음성 연결 해제에 실패했습니다. revoke로 해제를 다시 시도하세요."
         await ctx.send(message)
 
+    def _spoken_names(self, guild, configured):
+        return spoken_names(
+            getattr(guild.me, "nick", None), getattr(self.bot.user, "name", None), configured
+        )
+
+    @voicechat.command()
+    @commands.guild_only()
+    async def names(self, ctx):
+        """이 서버에서 인식하는 호출 이름과 다른 봇의 공개 이름과의 충돌을 봅니다."""
+        guild = ctx.guild
+        if not self._is_allowed(guild.id):
+            return await ctx.send("봇 오너가 이 서버의 수신을 허용해야 합니다.")
+        session = self._sessions.sessions.get(guild.id)
+        if session is None:
+            try:
+                settings = await asyncio.to_thread(read_settings, self.directory)
+            except SettingsError:
+                return await ctx.send("음성 대화 설정을 확인하세요.")
+            if not self._is_allowed(guild.id):
+                return
+            session = self._sessions.sessions.get(guild.id)
+        names = session.current_names() if session else self._spoken_names(guild, settings.names)
+        await ctx.send(
+            name_report(names, guild.members, guild.me.id if guild.me else self.bot.user.id),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
     @voicechat.command()
     @commands.is_owner()
     async def limit(self, ctx, requests: Optional[int] = None):
@@ -472,7 +501,7 @@ class VoiceChat(commands.Cog):
                 return
             await self._sessions.start(
                 channel,
-                spoken_names(getattr(self.bot.user, "name", None), settings.names),
+                partial(self._spoken_names, channel.guild, settings.names),
                 settings.character,
                 services,
                 previous_voice_state=previous_voice_state,
