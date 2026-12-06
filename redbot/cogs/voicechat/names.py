@@ -18,7 +18,7 @@ def valid_name(name) -> bool:
     if any(unicodedata.category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in name):
         return False
     return any(
-        (c.isalnum() or unicodedata.category(c) == "So") and c not in "\u115f\u1160\u2800"
+        (c.isalnum() or unicodedata.category(c).startswith("S")) and c not in "~\u115f\u1160\u2800"
         for c in normalize(name)
     )
 

@@ -124,14 +124,20 @@ async def test_member_add_discards_finished_audio_and_preserves_two_way_opus(
     voice = SimpleNamespace(channel=client.channel, self_mute=False, mute=False, suppress=False)
     member = SimpleNamespace(bot=False, voice=voice)
     client.guild.get_member = {speaker_id: member}.get
-    handle = SimpleNamespace(channel=client.channel, client=client, _can_listen=lambda: True)
+    token = object()
+    handle = SimpleNamespace(
+        channel=client.channel,
+        client=client,
+        _can_listen=lambda: True,
+        consent_for={speaker_id: token}.get,
+    )
     callback = AsyncMock()
     receiver = transport._Receiver(handle, callback)
     try:
         now = asyncio.get_running_loop().time()
         previous_epoch = listener.epoch
         previous_auth = listener.get_epoch_authenticator()
-        receiver.feed(speaker_id, 42, 1, speaker.encrypt_opus(_opus(2000)), now)
+        receiver.feed(receiver.source_for(42), 1, speaker.encrypt_opus(_opus(2000)), now)
         receiver.tick(now + 1)
         assert receiver.utterances.qsize() == 1
 
@@ -146,13 +152,13 @@ async def test_member_add_discards_finished_audio_and_preserves_two_way_opus(
         )
 
         fresh_opus = _opus(8000)
-        receiver.feed(speaker_id, 42, 2, speaker.encrypt_opus(fresh_opus), now + 2)
+        receiver.feed(receiver.source_for(42), 2, speaker.encrypt_opus(fresh_opus), now + 2)
         receiver.tick(now + 3)
         await asyncio.wait_for(receiver.utterances.join(), 1)
         stereo = discord.opus.Decoder().decode(fresh_opus, fec=False)
         mono = audioop.tomono(stereo, 2, 0.5, 0.5)
         expected, _ = audioop.ratecv(mono, 2, 1, 48_000, 16_000, None)
-        callback.assert_awaited_once_with(speaker_id, expected)
+        callback.assert_awaited_once_with(speaker_id, expected, token)
 
         reply = _opus(4000)
         packet = client._get_voice_packet(reply)
@@ -237,13 +243,19 @@ async def test_native_initial_dave_frames_reordered_before_decryption(
     expected, _ = audioop.ratecv(mono, 2, 1, 48_000, 16_000, None)
     delivered = asyncio.Queue()
 
-    async def on_utterance(user_id, pcm):
+    async def on_utterance(user_id, pcm, token):
         await delivered.put((user_id, pcm))
 
-    handle = transport.VoiceHandle(channel, client, on_utterance)
-    try:
+    handle = transport.VoiceHandle(
+        channel, client, on_utterance, consent_for={speaker_id: object()}.get
+    )
+
+    def deliver_packets():
         for index in (2, 0, 1):
             handle._from_socket(packets[index])
+
+    try:
+        await asyncio.to_thread(deliver_packets)
         assert await asyncio.wait_for(delivered.get(), timeout=3) == (speaker_id, expected)
         assert delivered.empty()
     finally:

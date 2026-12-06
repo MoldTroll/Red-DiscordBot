@@ -40,12 +40,16 @@ async def receive(channel, monkeypatch):
     monkeypatch.setattr(transport, "_decrypt_frame", lambda frame, session, user_id: frame)
     delivered = asyncio.Queue()
 
-    async def on_utterance(user_id, pcm):
+    async def on_utterance(user_id, pcm, token):
+        assert token is handle.consent_for(user_id)
         delivered.put_nowait((user_id, pcm))
 
     session = SimpleNamespace(get_epoch_authenticator=lambda: b"epoch")
     client = SimpleNamespace(speakers={}, _connection=SimpleNamespace(dave_session=session))
-    handle = SimpleNamespace(channel=channel, client=client, _can_listen=lambda: True)
+    consents = {user_id: object() for user_id in range(1, 6)}
+    handle = SimpleNamespace(
+        channel=channel, client=client, _can_listen=lambda: True, consent_for=consents.get
+    )
     receiver = transport._Receiver(handle, on_utterance)
     try:
         yield receiver, delivered
@@ -55,7 +59,9 @@ async def receive(channel, monkeypatch):
 
 def push(receiver, user_id, ssrc, sequence, sample, now):
     receiver.handle.client.speakers[ssrc] = user_id
-    receiver.feed(user_id, ssrc, sequence % 65536, struct.pack("<h", sample), now)
+    source = receiver.source_for(ssrc)
+    if source is not None:
+        receiver.feed(source, sequence % 65536, struct.pack("<h", sample), now)
 
 
 def flush_utterance(receiver, now):
@@ -101,7 +107,9 @@ async def test_reset_discards_prior_voice_session(receive):
     assert delivered.empty()
 
 
-@pytest.mark.parametrize("change", ["session", "epoch", "ssrc", "ownership", "speaker"])
+@pytest.mark.parametrize(
+    "change", ["session", "epoch", "ssrc", "ownership", "speaker", "withdraw", "renew"]
+)
 async def test_queued_frames_require_current_session_owner_and_speaker(
     receive, monkeypatch, change
 ):
@@ -118,6 +126,10 @@ async def test_queued_frames_require_current_session_owner_and_speaker(
         client._connection.dave_session.get_epoch_authenticator = lambda: b"new epoch"
     elif change == "ssrc":
         client.speakers[100] = 2
+    elif change == "withdraw":
+        receiver.handle.consent_for = {}.get
+    elif change == "renew":
+        receiver.handle.consent_for = {1: object()}.get
     elif change == "ownership":
         receiver.handle._can_listen = lambda: False
     else:
@@ -128,13 +140,14 @@ async def test_queued_frames_require_current_session_owner_and_speaker(
     assert delivered.empty()
 
 
-@pytest.mark.parametrize("change", ["session", "epoch", "ssrc"])
+@pytest.mark.parametrize("change", ["session", "epoch", "ssrc", "renew"])
 async def test_finished_utterance_requires_its_original_session_epoch_and_ssrc(receive, change):
     receiver, delivered = receive
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def callback(user_id, pcm):
+    async def callback(user_id, pcm, token):
+        assert token is receiver.handle.consent_for(user_id)
         if user_id == 2:
             started.set()
             await release.wait()
@@ -156,6 +169,8 @@ async def test_finished_utterance_requires_its_original_session_epoch_and_ssrc(r
         client._connection.dave_session = SimpleNamespace(get_epoch_authenticator=lambda: b"epoch")
     elif change == "epoch":
         client._connection.dave_session.get_epoch_authenticator = lambda: b"next epoch"
+    elif change == "renew":
+        receiver.handle.consent_for = {1: object()}.get
     else:
         client.speakers[100] = 2
         ssrc = 101
@@ -177,6 +192,23 @@ async def test_receiver_ignores_bots_unknown_muted_and_departed_members(channel,
     flush_utterance(receiver, now)
     member_id, _ = await take(delivered)
     assert member_id == 1
+    assert delivered.empty()
+
+
+async def test_renewed_consent_discards_pending_and_decoded_samples(receive):
+    receiver, delivered = receive
+    now = asyncio.get_running_loop().time()
+    push(receiver, 1, 10, 3, 2000, now)
+    receiver.tick(now + 0.1)
+    push(receiver, 1, 10, 4, 3000, now + 0.12)
+    old = receiver.streams[1]
+    assert old.pcm and old.pending
+
+    receiver.handle.consent_for = {1: object()}.get
+    push(receiver, 1, 10, 5, 4000, now + 0.14)
+    assert receiver.streams[1].decoder is not old.decoder
+    flush_utterance(receiver, now + 0.14)
+    assert await take(delivered) == (1, struct.pack("<h", 4000) * 320)
     assert delivered.empty()
 
 

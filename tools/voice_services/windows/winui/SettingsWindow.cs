@@ -274,7 +274,7 @@ internal sealed class SettingsWindow : Window
                 {
                     XamlRoot = layout.XamlRoot,
                     Title = "공용 전사 원문을 기록할까요?",
-                    Content = Text("다른 채널의 요청도 포함됩니다. 응답 시각, 오디오 길이, 전사 원문을 현재 계정 전용 파일에 저장합니다.\n\n" +
+                    Content = Text("봇이 기록 동의를 표시한 요청만 저장합니다. 다른 채널의 발화와 호출명이 없는 발화도 포함될 수 있습니다. 응답 시각, 오디오 길이, 전사 원문을 현재 계정 전용 파일에 저장합니다.\n\n" +
                         "10분 뒤 또는 워커를 다시 시작하면 기록이 꺼집니다. 언제든 기록을 중지할 수 있습니다. " +
                         "저장한 파일은 직접 삭제할 때까지 남습니다.\n\n" + DebugDirectory),
                     PrimaryButtonText = "10분 기록 시작",

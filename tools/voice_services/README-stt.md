@@ -125,16 +125,28 @@ CUDA compute capability 12.0(`sm_120`)인 Blackwell GPU에서는 CTranslate2 4.9
 
 ## HTTP 계약과 점검
 
-두 엔드포인트 모두 Bearer 인증을 요구합니다. 클라이언트는 토큰 파일에서 읽은 값 앞에 `Bearer `를 붙여 `Authorization` 헤더로 보냅니다.
+모든 엔드포인트가 Bearer 인증을 요구합니다. 클라이언트는 토큰 파일에서 읽은 값 앞에 `Bearer `를 붙여 `Authorization` 헤더로 보냅니다.
 
 | 요청 | 성공 응답 |
 | --- | --- |
-| `GET /health` | `200` 및 `{"status":"ok"}` |
-| `POST /transcribe` | `Content-Type: audio/wav`로 16 kHz 모노 signed 16-bit little-endian PCM WAV 전체를 보내면 `200` 및 `{"text":"…"}`. 무음은 `{"text":""}`입니다. |
+| `GET /health` | `200` 및 `{"status":"ok","transcription":"redvoice-v2"}` |
+| `POST /v2/transcribe` | `Content-Type: application/vnd.redvoice.wav-v2`로 16 kHz 모노 signed 16-bit little-endian PCM WAV 전체를 보내면 `200` 및 `{"text":"…"}`. 무음은 `{"text":""}`입니다. |
+| `POST /transcribe` | 기존 `audio/wav` 요청용입니다. 응답은 동일하며 어떤 헤더를 보내도 원문을 기록하지 않습니다. |
+
+새 경로에서 `X-RedVoice-Record`를 생략하거나 `0`으로 보내면 기록하지 않습니다. 화자가 기록에 따로 동의한 발화에만 `1`을 보냅니다. 중복 헤더나 다른 값은 `400`으로 거부합니다. `1`도 [Windows 임시 기록](WINDOWS.md#stt-공용-전사-임시-기록)이 켜져 있을 때만 유효합니다. HTTP로 기록 구간을 시작할 수는 없습니다. 워커는 화자를 알 수 없어 인증된 봇의 판단을 신뢰합니다. 동의한 발화만 전송하는 봇에만 토큰을 부여하세요.
+
+### 구버전에서 전환하기
+
+1. 모든 봇의 음성 세션을 종료하고 공용 전사 기록을 중지합니다. STT 워커를 먼저 업데이트하고 재시작합니다. 여러 워커를 연결했다면 모두 교체합니다.
+2. 인증된 `GET /health` 응답에 `"transcription":"redvoice-v2"`가 있는지 확인합니다. 프록시는 이 응답을 캐시하지 않고 새 경로, 미디어 유형, 동의 헤더를 원래대로 전달해야 합니다.
+3. 음성 세션을 시작하는 봇도 모두 업데이트합니다. 구형 봇에는 개인별 음성 전송 차단이 없습니다. 새 봇은 연결 시점과 발화마다 호환성을 확인합니다. 실패하면 오디오를 보내지 않습니다. 확인 직후 워커가 바뀌어도 구버전은 새 경로와 미디어 유형을 처리할 수 없습니다. 봇은 기존 경로로 재시도하지 않습니다.
+4. 버전을 되돌릴 때는 먼저 모든 음성 세션과 기록을 중지합니다. 워커와 봇 모두 개인 동의 기능을 지원할 때까지 음성 대화를 재개하지 마세요.
+
+### 전사 요청과 오류
 
 겹쳐 말하는 화자는 수집 단계에서 사용자별 스트림으로 나눠 요청합니다. 같은 화자의 구간은 최대 길이 전에 발화 경계에서 나누고 호출 측에서 순서를 보존합니다. `400`은 잘못된 WAV, `401`은 인증 실패, `408`은 업로드 30초 초과, `413`은 크기·길이 초과, `415`는 지원하지 않는 미디어 형식·압축을 뜻합니다. 전체 본문 한도는 `32,000 × STT_MAX_SECONDS + 65,536`바이트입니다. 추론 실패는 `500`입니다. `503`을 재시도하는 클라이언트는 `Retry-After` 이후에도 유효한 발화만 다시 보냅니다.
 
-인터넷 접근을 차단한 워커를 점검하려면 저장소 루트에서 같은 토큰 파일 경로를 설정한 별도 터미널을 엽니다. “오늘”이 포함된 비식별 테스트 발화를 `sample-ko.wav`로 준비하고 아래 예제를 가상환경 Python으로 실행합니다. VPN 주소로만 수신하는 워커는 예제의 loopback 주소를 해당 주소로 바꾸세요. HTTPS 프록시를 이용할 때는 `HTTPSConnection`과 공개한 TLS 포트를 사용합니다.
+인터넷 접근을 차단한 워커를 점검하려면 저장소 루트에서 같은 토큰 파일 경로를 설정한 별도 터미널을 엽니다. “오늘”이 포함된 합성 테스트 발화를 `sample-ko.wav`로 준비하고 아래 예제를 가상환경 Python으로 실행합니다. VPN 주소로만 수신하는 워커는 예제의 loopback 주소를 해당 주소로 바꾸세요. HTTPS 프록시를 이용할 때는 `HTTPSConnection`과 공개한 TLS 포트를 사용합니다.
 
 ```python
 import http.client
@@ -147,14 +159,15 @@ from tools.voice_services.service_stt import read_service_token
 headers = {"Authorization": "Bearer " + read_service_token()}
 conn = http.client.HTTPConnection("127.0.0.1", int(os.getenv("VOICE_PORT", "8765")), timeout=60)
 try:
-    conn.request("GET", "/health", headers=headers)
-    health = conn.getresponse()
-    health.read()
-    assert health.status == 200
     wav = Path("sample-ko.wav").read_bytes()
     for _ in range(2):
-        conn.request("POST", "/transcribe", body=wav,
-                     headers={**headers, "Content-Type": "audio/wav"})
+        conn.request("GET", "/health", headers=headers)
+        health = conn.getresponse()
+        if health.status != 200 or json.load(health).get("transcription") != "redvoice-v2":
+            raise SystemExit("호환되는 STT 워커를 확인하세요.")
+        conn.request("POST", "/v2/transcribe", body=wav,
+                     headers={**headers, "Content-Type": "application/vnd.redvoice.wav-v2",
+                              "X-RedVoice-Record": "0"})
         result = conn.getresponse()
         assert result.status == 200 and "오늘" in json.load(result)["text"]
     print("연속 두 요청에서 예상 단어 인식")
@@ -164,7 +177,7 @@ finally:
 
 모델 없는 단독 테스트는 저장소 루트에서 `.venv-stt/bin/python -m unittest discover -s tools/voice_services -p test_service_stt.py`로 실행합니다. Windows에서는 `.\.venv-stt\Scripts\python.exe`를 사용합니다. [구현과 검증 기록](../../docs/voicechat/stt/IMPLEMENTATION.md) · [남은 운영 검증](../../docs/voicechat/stt/TODO.md)
 
-실제 워커의 VAD 회귀 검사는 저장소 루트에서 아래 명령으로 실행합니다. 실행 중인 워커와 같은 토큰 파일 경로를 설정하고, 예상 단어가 있는 16 kHz 모노 PCM16 한국어 WAV를 준비합니다. 검사는 메모리에서 생성한 4초 비발화 신호 다섯 개의 빈 응답과 음량을 낮춘 한국어 발화의 인식을 확인합니다.
+실제 워커의 VAD 회귀 검사는 저장소 루트에서 아래 명령으로 실행합니다. 실행 중인 워커와 같은 토큰 파일 경로를 설정하고, 예상 단어가 있는 16 kHz 모노 PCM16 합성 한국어 WAV를 준비합니다. 검사는 메모리에서 생성한 4초 비발화 신호 다섯 개의 빈 응답과 음량을 낮춘 한국어 발화의 인식을 확인합니다.
 
 ```powershell
 python tools/voice_services/windows/tests/check_stt_vad.py --speech-wav sample-ko.wav --expected-word 오늘

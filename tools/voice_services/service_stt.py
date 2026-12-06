@@ -261,7 +261,9 @@ def create_app(
         raise web.HTTPUnauthorized(headers={"WWW-Authenticate": "Bearer"})
 
     async def health(request):
-        return web.json_response({"status": "ok"})
+        return web.json_response(
+            {"status": "ok", "transcription": "redvoice-v2"}, headers={"Cache-Control": "no-store"}
+        )
 
     def run_inference(pcm: bytes) -> str | None:
         try:
@@ -272,7 +274,13 @@ def create_app(
             return None
 
     async def transcribe_request(request):
-        ticket = recording.ticket() if recording else None
+        # 기존 경로는 기록을 허용하지 않는다. 새 경로에서도 명시적인 단일 동의만 인정한다.
+        consent_route = request.match_info.route.name == "stt-v2"
+        flags = request.headers.getall("X-RedVoice-Record", [])
+        if consent_route and flags not in ([], ["0"], ["1"]):
+            raise web.HTTPBadRequest(text="Invalid recording consent")
+        opted_in = consent_route and flags == ["1"]
+        ticket = recording.ticket() if opted_in and recording else None
 
         def respond(text, length):
             response = web.json_response({"text": text})
@@ -281,8 +289,9 @@ def create_app(
             return response
 
         encoding = request.headers.get("Content-Encoding", "identity").lower()
-        if request.content_type != "audio/wav" or encoding != "identity":
-            raise web.HTTPUnsupportedMediaType(text="Expected uncompressed audio/wav")
+        expected_type = "application/vnd.redvoice.wav-v2" if consent_route else "audio/wav"
+        if request.content_type != expected_type or encoding != "identity":
+            raise web.HTTPUnsupportedMediaType(text="Unsupported audio media type")
         if request.content_length is not None and request.content_length > body_limit:
             raise web.HTTPRequestEntityTooLarge(max_size=body_limit)
         if slots.locked():
@@ -333,6 +342,7 @@ def create_app(
     )
     app.router.add_get("/health", health)
     app.router.add_post("/transcribe", transcribe_request)
+    app.router.add_post("/v2/transcribe", transcribe_request, name="stt-v2")
     if executor is not None:
 
         async def drain_inferences(app):

@@ -222,7 +222,7 @@ def parse_character(data: bytes) -> str:
     return character
 
 
-def read_settings(directory: Path, *, values=None) -> Settings:
+def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
     raw = _read_values(directory) if values is None else values
     if not isinstance(raw, dict):
         raise SettingsError("voicechat.json에는 JSON 객체가 필요합니다.")
@@ -238,8 +238,10 @@ def read_settings(directory: Path, *, values=None) -> Settings:
     if not isinstance(aliases, list) or len(aliases) > 15:
         raise SettingsError("aliases에는 별칭을 최대 15개까지 지정할 수 있습니다.")
     names = [raw["name"], *aliases]
-    if not all(map(valid_name, names)):
-        raise SettingsError("호출 이름과 별칭은 제어 문자가 없고 글자·숫자·그림 기호를 포함한 1~32자여야 합니다.")
+    if any(not isinstance(n, str) or not n.strip() or len(n) > 32 for n in names):
+        raise SettingsError("호출 이름과 별칭은 1~32자 문자열이어야 합니다.")
+    if not text_only and not all(map(valid_name, names)):
+        raise SettingsError("음성 호출 이름은 제어 문자가 없고 글자·숫자·기호를 포함해야 합니다.")
     if any(
         not isinstance(raw[k], str) or not raw[k].strip() for k in ("stt_url", "tts_url", "model")
     ):

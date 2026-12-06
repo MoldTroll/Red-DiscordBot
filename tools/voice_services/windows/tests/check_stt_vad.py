@@ -85,7 +85,7 @@ def main():
         raw = raw.removesuffix(b"\r\n" if raw.endswith(b"\r\n") else b"\n")
         if not 1 <= len(raw) <= 8183 or not all(33 <= char <= 126 for char in raw):
             raise ValueError
-        headers = {"Content-Type": "audio/wav", "Authorization": "Bearer " + raw.decode("ascii")}
+        headers = {"Authorization": "Bearer " + raw.decode("ascii")}
         speech = quiet_speech(args.speech_wav)
     except (OSError, ValueError, EOFError, wave.Error):
         raise SystemExit("워커 주소, 토큰 파일 또는 한국어 WAV를 확인하세요.") from None
@@ -96,7 +96,28 @@ def main():
         )
         conn = connection_type(url.hostname, port, timeout=120)
         try:
-            conn.request("POST", url.path.rstrip("/") + "/transcribe", payload, headers)
+            prefix = url.path.rstrip("/")
+            conn.request("GET", prefix + "/health", headers=headers)
+            response = conn.getresponse()
+            if response.status != 200:
+                raise SystemExit(f"실패 ({label}) HTTP {response.status}")
+            health = json.loads(response.read())
+            if (
+                not isinstance(health, dict)
+                or health.get("status") != "ok"
+                or health.get("transcription") != "redvoice-v2"
+            ):
+                raise SystemExit("발화별 기록 동의를 지원하는 STT 워커를 사용하세요.")
+            conn.request(
+                "POST",
+                prefix + "/v2/transcribe",
+                payload,
+                {
+                    **headers,
+                    "Content-Type": "application/vnd.redvoice.wav-v2",
+                    "X-RedVoice-Record": "0",
+                },
+            )
             response = conn.getresponse()
             if response.status != 200:
                 raise SystemExit(f"실패 ({label}) HTTP {response.status}")

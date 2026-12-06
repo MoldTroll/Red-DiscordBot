@@ -38,17 +38,21 @@ def wav(pcm=PCM, *, rate=16000, channels=1, width=2):
 
 
 class TestSTTContract(unittest.IsolatedAsyncioTestCase):
-    async def client(self, transcribe, **settings):
+    async def client(self, transcribe, *, recording=None, **settings):
         config = Config(token=TOKEN, **settings)
-        client = TestClient(TestServer(create_app(config, transcribe)))
+        client = TestClient(TestServer(create_app(config, transcribe, recording=recording)))
         self.addAsyncCleanup(client.close)
         await client.start_server()
         return client
 
-    async def test_bearer_token_required_on_both_routes(self):
+    async def test_bearer_token_required_on_all_routes(self):
         transcribe = Mock(return_value="다음")
         client = await self.client(transcribe)
-        for method, path in (("GET", "/health"), ("POST", "/transcribe")):
+        for method, path in (
+            ("GET", "/health"),
+            ("POST", "/transcribe"),
+            ("POST", "/v2/transcribe"),
+        ):
             for credential in (None, "Basic abc", "Bearer wrong", "Bearer 잘못됨"):
                 with self.subTest(path=path, credential=credential):
                     headers = {"Content-Type": "audio/wav"}
@@ -58,7 +62,38 @@ class TestSTTContract(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(response.status, 401)
         async with client.get("/health", headers=AUTH) as response:
             self.assertEqual(response.status, 200)
+            self.assertEqual(
+                await response.json(), {"status": "ok", "transcription": "redvoice-v2"}
+            )
         transcribe.assert_not_called()
+
+    async def test_only_one_explicit_v2_opt_in_can_record(self):
+        recording = Mock()
+        client = await self.client(Mock(return_value="예시"), recording=recording)
+        v2 = "application/vnd.redvoice.wav-v2"
+        for path, media_type, flags, expected in (
+            ("/transcribe", "audio/wav", [], 200),
+            ("/transcribe", "audio/wav", ["1"], 200),
+            ("/transcribe", v2, ["1"], 415),
+            ("/v2/transcribe", "audio/wav", ["1"], 415),
+            ("/v2/transcribe", v2, [], 200),
+            ("/v2/transcribe", v2, ["0"], 200),
+            ("/v2/transcribe", v2, ["yes"], 400),
+            ("/v2/transcribe", v2, ["1,1"], 400),
+            ("/v2/transcribe", v2, ["1", "1"], 400),
+            ("/v2/transcribe", v2, ["0", "1"], 400),
+        ):
+            with self.subTest(path=path, media_type=media_type, flags=flags):
+                headers = [*AUTH.items(), ("Content-Type", media_type)]
+                headers.extend(("X-RedVoice-Record", flag) for flag in flags)
+                async with client.post(path, headers=headers, data=wav()) as response:
+                    self.assertEqual(response.status, expected)
+        recording.record.assert_not_called()
+
+        headers = {**AUTH, "Content-Type": v2, "X-RedVoice-Record": "1"}
+        async with client.post("/v2/transcribe", headers=headers, data=wav()) as response:
+            self.assertEqual(await response.json(), {"text": "예시"})
+        recording.record.assert_called_once_with(recording.ticket.return_value, 200, "예시")
 
     async def test_invalid_header_octets_rejected_before_the_handler(self):
         # HTTP 파서는 UTF-8로 해석할 수 없는 헤더 바이트를 surrogateescape로 보존한다.

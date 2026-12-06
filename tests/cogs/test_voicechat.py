@@ -33,20 +33,41 @@ async def cog(red, monkeypatch, tmp_path):
 
 
 @pytest.fixture
-def vc_ctx(cog):
+def vc_ctx(cog, monkeypatch):
     guild = SimpleNamespace(id=123, voice_client=None, me=SimpleNamespace(id=11, voice=None))
     channel = MagicMock(spec=discord.VoiceChannel)
     channel.id = 456
     channel.guild = guild
     channel.send = AsyncMock()
+    guild.unavailable = False
+    channel.permissions_for.return_value = discord.Permissions.all()
+    author = SimpleNamespace(
+        id=7,
+        bot=False,
+        guild=guild,
+        _roles=(),
+        is_timed_out=lambda: False,
+        voice=SimpleNamespace(channel=channel, mute=False, suppress=False),
+    )
+    guild.get_member = {7: author}.get
+    monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(id=11, name=None))
     return SimpleNamespace(
         guild=guild,
-        author=SimpleNamespace(id=7, voice=SimpleNamespace(channel=channel)),
+        author=author,
         bot=cog.bot,
         cog=cog,
         bot_permissions=discord.Permissions.all(),
         send=AsyncMock(),
     )
+
+
+async def join(cog, ctx):
+    session = cog._sessions.sessions[ctx.guild.id]
+    session.handle.forget = MagicMock()
+    session.handle.stop_playback = MagicMock()
+    uid = ctx.author.id
+    assert await session.change_consent(uid, session.version(uid), "join")
+    return session.consent_for(uid)
 
 
 async def test_owner_check_precedes_override_and_callback(cog, vc_ctx, monkeypatch):
@@ -137,7 +158,7 @@ async def test_start_after_failed_join_and_leave(cog, vc_ctx, monkeypatch, other
     handle = SimpleNamespace(channel=channel, close=AsyncMock())
     calls = []
 
-    async def connect(target, callback):
+    async def connect(target, callback, **kwargs):
         calls.append(target)
         assert channel.send.await_count == len(calls)
         assert channel.send.await_args.args == (NOTICE,)
@@ -183,7 +204,7 @@ async def test_transport_receives_only_in_announced_channel(cog, vc_ctx, monkeyp
     handle = SimpleNamespace(channel=channel, close=AsyncMock(), play_wav=AsyncMock())
     callbacks = []
 
-    async def connect(target, callback):
+    async def connect(target, callback, **kwargs):
         assert target == channel
         assert channel.send.await_args.args == (NOTICE,)
         assert "OpenAI" in NOTICE and "NAVER Cloud CLOVA Dubbing" in NOTICE
@@ -195,7 +216,7 @@ async def test_transport_receives_only_in_announced_channel(cog, vc_ctx, monkeyp
     )
     await cog.start.callback(cog, vc_ctx)
     assert cog._sessions.active_channel(guild.id) == channel
-    await callbacks[0](56, bytes(3200))
+    await callbacks[0](56, bytes(3200), None)
     services.stt.transcribe.assert_not_awaited()
     before = SimpleNamespace(channel=channel)
     after = SimpleNamespace(channel=object())
@@ -204,7 +225,7 @@ async def test_transport_receives_only_in_announced_channel(cog, vc_ctx, monkeyp
     handle.close.assert_awaited_once()
     assert cog._sessions.active_channel(guild.id) is None
     guild.me.voice = before
-    await callbacks[0](56, bytes(3200))
+    await callbacks[0](56, bytes(3200), None)
     services.stt.transcribe.assert_not_awaited()
 
 
@@ -237,12 +258,12 @@ async def test_delayed_previous_leave_and_current_voice_change(
         previous_leave = update(None)
 
     if timing == "during_health":
-        services.stt.health.side_effect = leave_previous
+        services.stt.stt_health.side_effect = leave_previous
     monkeypatch.setattr(cog, "_services", AsyncMock(return_value=services))
     connecting, release = asyncio.Event(), asyncio.Event()
     handle = SimpleNamespace(channel=channel, close=AsyncMock())
 
-    async def connect(target, callback):
+    async def connect(target, callback, **kwargs):
         connecting.set()
         await release.wait()
         return handle
@@ -407,10 +428,10 @@ async def test_utterance_to_playback_and_disk_contents(cog, vc_ctx, monkeypatch)
         ("http://127.0.0.1:8765", "local-stt"),
         ("http://127.0.0.1:8766", "local-tts"),
     ]
-    stt.health.assert_awaited_once()
+    stt.stt_health.assert_awaited_once()
     tts.health.assert_awaited_once()
     callback = transport.await_args.args[1]
-    await callback(12345, bytes(3200))
+    await callback(7, bytes(3200), await join(cog, vc_ctx))
     await asyncio.wait_for(played.wait(), 3)
     await cog.stop.callback(cog, vc_ctx)
     request.assert_awaited_once()
@@ -500,7 +521,7 @@ async def test_busy_settlement_allows_voice_shutdown_and_budget_recovery(
         request = AsyncMock(side_effect=response)
         monkeypatch.setattr(services, "_request", request)
         await cog.start.callback(cog, vc_ctx)
-        await connect.await_args.args[1](12345, bytes(3200))
+        await connect.await_args.args[1](7, bytes(3200), await join(cog, vc_ctx))
         await asyncio.wait_for(busy.wait(), 3)
 
         async def shutdown():
@@ -585,7 +606,7 @@ async def test_revoke_during_stt_health_prevents_next_request(cog, vc_ctx, monke
     async def revoke():
         await cog.revoke.callback(cog, vc_ctx, 123)
 
-    clients.stt.health.side_effect = revoke
+    clients.stt.stt_health.side_effect = revoke
     monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
     await cog.start.callback(cog, vc_ctx)
     clients.tts.health.assert_not_awaited()
@@ -697,11 +718,11 @@ async def test_revoking_another_guild_does_not_wait_for_slow_disconnect(cog, vc_
     callbacks = {}
     clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
 
-    async def transcribe(pcm):
+    async def transcribe(pcm, **kwargs):
         transcribing.set()
         await asyncio.Event().wait()
 
-    async def connect(channel, callback):
+    async def connect(channel, callback, **kwargs):
         callbacks[channel.guild.id] = callback
 
         async def close():
@@ -719,7 +740,14 @@ async def test_revoking_another_guild_does_not_wait_for_slow_disconnect(cog, vc_
         channel = SimpleNamespace(id=guild_id + 1, guild=guild)
         guild.me = SimpleNamespace(voice=SimpleNamespace(channel=channel))
         await cog._sessions.start(channel, ("레드",), "테스트 캐릭터", clients)
-    await callbacks[456](9, bytes(3200))
+    session = cog._sessions.sessions[456]
+    session.present = lambda *args: True
+    session.can_participate = session.can_process = AsyncMock(return_value=True)
+    session.handle.forget = MagicMock()
+    session.handle.stop_playback = MagicMock()
+    assert await session.change_consent(9, session.version(9), "join")
+    token = session.consent_for(9)
+    await callbacks[456](9, bytes(3200), token)
     await asyncio.wait_for(transcribing.wait(), 3)
     first = asyncio.create_task(cog.revoke.callback(cog, vc_ctx, 123))
     try:
@@ -729,7 +757,7 @@ async def test_revoking_another_guild_does_not_wait_for_slow_disconnect(cog, vc_
         assert cog._sessions.active_channel(456) is None
         assert not cog._is_allowed(456)
         assert await cog.config.allowed_guilds() == []
-        await callbacks[456](9, bytes(3200))
+        await callbacks[456](9, bytes(3200), token)
         clients.stt.transcribe.assert_awaited_once()
         clients.engine.respond.assert_not_awaited()
         clients.tts.synthesize.assert_not_awaited()
@@ -794,7 +822,7 @@ async def test_spoken_account_name(
     vc_ctx.guild.me.voice = SimpleNamespace(channel=channel)
     vc_ctx.guild.me.nick = "서버별명"
     await cog.allow.callback(cog, vc_ctx, vc_ctx.guild.id)
-    account = SimpleNamespace(name=username, global_name="표시이름") if username is not None else None
+    account = SimpleNamespace(id=11, name=username, global_name="표시이름")
     monkeypatch.setattr(cog.bot._connection, "user", account)
     config = cog.directory / "voicechat.json"
     data = json.loads(config.read_text(encoding="utf-8"))
@@ -816,9 +844,11 @@ async def test_spoken_account_name(
     receive = connect.await_args.args[1]
     queue = cog._sessions.sessions[vc_ctx.guild.id].queue
 
+    token = await join(cog, vc_ctx)
+
     async def speak(name):
         clients.stt.transcribe.return_value = f"야 {name} 말 좀 해봐"
-        await receive(12345, bytes(3200))
+        await receive(7, bytes(3200), token)
         await asyncio.wait_for(queue.join(), 2)
 
     for name in [*rejected, "표시이름"]:
@@ -837,7 +867,7 @@ async def test_live_server_names_and_explicit_calls(cog, vc_ctx, monkeypatch):
     guild.me.voice = SimpleNamespace(channel=channel)
     guild.me.nick = "산호"
     guild.members = [SimpleNamespace(id=12, bot=True, name="산호", nick=None, global_name=None)]
-    monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(name="계정"))
+    monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(id=11, name="계정"))
     monkeypatch.setattr(session, "STT_INTERVAL", 0)
     await cog.allow.callback(cog, vc_ctx, guild.id)
     config = cog.directory / "voicechat.json"
@@ -859,10 +889,12 @@ async def test_live_server_names_and_explicit_calls(cog, vc_ctx, monkeypatch):
     receive = connect.await_args.args[1]
     active = cog._sessions.sessions[guild.id]
 
+    token = await join(cog, vc_ctx)
+
     async def speak(text, calls):
         active.next_call = 0
         clients.stt.transcribe.return_value = text
-        await receive(12345, bytes(3200))
+        await receive(7, bytes(3200), token)
         await asyncio.wait_for(active.queue.join(), 2)
         assert clients.engine.respond.await_count == calls
 
@@ -870,7 +902,7 @@ async def test_live_server_names_and_explicit_calls(cog, vc_ctx, monkeypatch):
     await speak("산호야라고 말해", 0)
     await speak("산호야!", 1)
     guild.me.nick = "구름"
-    monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(name="새봇"))
+    monkeypatch.setattr(cog.bot._connection, "user", SimpleNamespace(id=11, name="새봇"))
     config.write_text("{}", encoding="utf-8")
     await cog.names.callback(cog, vc_ctx)
     report = vc_ctx.send.await_args.args[0]
@@ -900,3 +932,75 @@ async def test_names_require_current_guild_permission(cog, vc_ctx, monkeypatch):
     await command.callback(cog, vc_ctx)
     loader.assert_called_once()
     vc_ctx.send.assert_not_awaited()
+
+
+async def test_scope_change_requires_owner_and_fresh_session(cog, vc_ctx, monkeypatch):
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    guild.me.voice = SimpleNamespace(channel=channel)
+    guild.owner_id = 7
+    guest = SimpleNamespace(**{**vars(vc_ctx.author), "id": 8})
+    guild.get_member = {7: vc_ctx.author, 8: guest}.get
+    clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
+    handle = SimpleNamespace(
+        channel=channel, close=AsyncMock(), forget=MagicMock(), stop_playback=MagicMock()
+    )
+    monkeypatch.setattr(cog._sessions, "connect_voice", AsyncMock(return_value=handle))
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    await cog.start.callback(cog, vc_ctx)
+    session = cog._sessions.sessions[guild.id]
+    assert not session.consent_for(7)
+    assert not await session.change_consent(8, session.version(8), "join")
+    await join(cog, vc_ctx)
+    with pytest.raises(commands.CheckFailure):
+        await cog.audience.callback(cog, SimpleNamespace(author=guest), guild.id, "participants")
+    await cog.audience.callback(cog, vc_ctx, guild.id, "unknown")
+    assert session.live()
+    await cog.audience.callback(cog, vc_ctx, guild.id, "participants")
+    assert session.notice.is_finished() and not session.consents
+    assert await cog.config.guild_from_id(456).audience() == "owner"
+    await cog.start.callback(cog, vc_ctx)
+    new = cog._sessions.sessions[guild.id]
+    assert new.session_id != session.session_id and not new.consents
+    assert await new.change_consent(8, new.version(8), "join")
+    old = new.consent_for(8)
+    version = new.version(8)
+    await cog.on_voice_state_update(guest, guest.voice, SimpleNamespace(channel=None))
+    assert new.consent_for(8) is None
+    assert not await new.change_consent(8, version, "join")
+    assert await new.change_consent(8, new.version(8), "join")
+    await new.receive(8, bytes(3200), old)
+    assert new.queue.empty()
+    await cog.red_delete_data_for_user(user_id=8)
+    assert new.consent_for(8) is None
+
+
+@pytest.mark.parametrize("change", ["owner", "bot", "permissions", "mute", "policy", "member"])
+async def test_policy_loss_expires_consent_and_old_menu(cog, vc_ctx, monkeypatch, change):
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    guild.me.voice = SimpleNamespace(channel=channel)
+    clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
+    handle = SimpleNamespace(channel=channel, close=AsyncMock())
+    monkeypatch.setattr(cog._sessions, "connect_voice", AsyncMock(return_value=handle))
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    await cog.start.callback(cog, vc_ctx)
+    session = cog._sessions.sessions[guild.id]
+    token = await join(cog, vc_ctx)
+    version = session.version(7)
+    if change == "owner":
+        cog.bot.owner_ids.remove(7)
+    elif change == "bot":
+        cog.bot.user.id = 12
+    elif change == "permissions":
+        channel.permissions_for.side_effect = lambda user: (
+            discord.Permissions.none() if user.id == 7 else discord.Permissions.all()
+        )
+    elif change == "mute":
+        vc_ctx.author.voice.mute = True
+    elif change == "policy":
+        cog.bot._ignored_cache.revision += 2
+    elif change == "member":
+        guild.get_member = lambda uid: None
+    assert not await session.permitted((token,))
+    assert not session.consents and not await session.change_consent(7, version, "join")

@@ -2,7 +2,7 @@ Discord voice chat transport
 ============================
 
 The VoiceChat transport joins one ordinary guild voice channel per guild. The
-calling cog receives each speaker's utterances as raw signed little-endian
+calling cog receives consenting speakers' utterances as raw signed little-endian
 16-bit mono PCM at 16 kHz and can play PCM16 WAV replies. Each bot instance
 runs its own transport. Speech recognition and synthesis belong to the
 separately configured workers.
@@ -17,10 +17,25 @@ call them. VoiceChat transport has no settings file or credential of its own.
 The calling cog controls access to the channel. The same permission and
 ownership checks apply when an operator delegates work to an automation.
 
-The calling cog uses ``await connect_voice(channel, on_utterance)``. The async
-callback receives ``(user_id, pcm)`` for a single speaker. ``handle.channel``
-identifies the joined channel. Use ``await handle.play_wav(wav_bytes)`` to play
-a reply and ``await handle.close()`` to release the connection.
+The calling cog uses
+``await connect_voice(channel, on_utterance, consent_for=lookup, on_leave=invalidate)``.
+The read-only, synchronous ``lookup(user_id)`` runs on the socket thread and
+the event loop. It returns a unique object for the current consent of a single
+speaker in this bot's channel session. Return ``None`` when the speaker is
+ineligible. Omitting the lookup blocks all incoming audio.
+
+The async callback receives ``(user_id, pcm, token)`` for a single speaker.
+Check the same token by identity through every processing step. On the event
+loop, revoke the token and call ``handle.forget(user_id)``. Call it again
+immediately after publishing a new token to discard concurrent socket reads.
+The same rule applies when changing permission to record. The voice gateway
+calls ``invalidate(user_id)`` on disconnect. The cog also handles guild
+membership, channel departures and permission changes. Cancel affected work
+and call ``handle.stop_playback()`` to stop any affected reply.
+
+``handle.channel`` identifies the joined channel. Use
+``await handle.play_wav(wav_bytes)`` to play a reply and
+``await handle.close()`` to release the connection.
 
 Installation
 ------------
@@ -49,9 +64,11 @@ DAVE and voice ownership
 ------------------------
 
 Discord uses DAVE frame encryption in ordinary guild calls. The pinned gateway
-handles MLS negotiation. The receiver authenticates the RTP packet with
-XChaCha20-Poly1305, maps its SSRC to the user reported by the voice gateway,
-and reorders the authenticated frames in that speaker's jitter window before
+handles MLS negotiation. The socket callback checks the SSRC against the voice
+gateway's user mapping and checks consent before queuing encrypted audio.
+Unknown and ineligible speakers are dropped. The receiver verifies the
+captured token, speaker, session and epoch, authenticates the RTP packet with
+XChaCha20-Poly1305 and reorders the authenticated frames in that speaker's jitter window before
 DAVE decryption and Opus decoding. A change of speaker, SSRC, DAVE session or
 MLS epoch discards frames still buffered under the previous mapping.
 A missing key or failed authentication drops the frame. Playback requires a
@@ -93,7 +110,7 @@ self-mute prevents the muted member's audio from being accepted. Bot accounts
 are ignored. Deafening the bot suspends reception and discards buffered speech.
 Immediately before delivering an utterance, the transport checks that the bot
 still owns the connection, can listen and has a ready DAVE session, and that the
-speaker, SSRC, session and MLS epoch still match the captured audio. A speaker
+speaker, consent token, SSRC, session and MLS epoch still match the captured audio. A speaker
 leaving discards that speaker's queued audio. Cancellation inside one callback
 allows the next utterance to be delivered.
 The bot reads Discord's voice state. Muting a hardware microphone can stop
@@ -111,7 +128,16 @@ packets and the callback queue holds eight completed utterances. A full queue
 drops new arrivals. Replies support mono or stereo PCM16 WAV at 8–192 kHz,
 up to 120 seconds and 24 MiB, converted in memory during playback. Await the
 current reply before starting another. A cancelled player keeps the playback
-slot until its last packet has been sent. Overlapping requests fail immediately.
+slot until the player thread finishes. Stopping playback blocks further sends,
+including a frame already read by the audio thread. Previously sent audio cannot
+be recalled. Overlapping requests fail immediately.
+
+Consent is evaluated at the first local socket callback. Discord can deliver
+encrypted packets before consent. VoiceChat drops them before its ingress
+queue, decryption and decoding. Changing consent clears that speaker's pending
+packets, decoder state and completed utterances. RTP timestamps do not establish
+when a person spoke relative to a menu click. Network or operating system
+delays before the callback are outside this boundary.
 
 Before joining, VoiceChat installs a process-wide filter for discord.py 2.7.1
 raw voice websocket JSON and main-gateway voice state/server events. It remains
@@ -143,7 +169,7 @@ local WAV for replies. Record observations using temporary participant labels.
 
 #. Start music and confirm a VoiceChat join reports the existing connection
    while music continues. Release the player and join with VoiceChat.
-#. Have two humans speak overlapping distinct phrases, then swap speakers.
+#. Have each participant opt in. Have two humans speak overlapping distinct phrases, then swap speakers.
    Verify separate user IDs and intelligible 16 kHz utterances. Play a short
    local WAV and confirm the participants can hear it.
 #. Mute one participant's hardware microphone, speak a test phrase, then unmute

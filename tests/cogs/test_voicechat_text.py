@@ -209,7 +209,10 @@ async def test_voice_trigger_and_text_mention_compete_for_last_request(chat, mon
     voice = MagicMock(spec=discord.VoiceChannel)
     voice.id, voice.guild = 888, guild
     guild.voice_client = None
-    guild.me.voice = chat.author.voice = SimpleNamespace(channel=voice)
+    await cog.audience.callback(cog, chat.owner, guild.id, "participants")
+    voice.permissions_for.return_value = discord.Permissions.all()
+    chat.author.is_timed_out.return_value = False
+    guild.me.voice = chat.author.voice = SimpleNamespace(channel=voice, mute=False, suppress=False)
     ctx = SimpleNamespace(guild=guild, author=chat.author, send=AsyncMock())
     stt, tts = AsyncMock(), AsyncMock()
     stt.transcribe.return_value = "야 레드 말 좀 해봐"
@@ -221,6 +224,12 @@ async def test_voice_trigger_and_text_mention_compete_for_last_request(chat, mon
     monkeypatch.setattr(cog._sessions, "connect_voice", connect)
     await cog.start.callback(cog, ctx)
 
+    session = cog._sessions.sessions[guild.id]
+    handle.forget = MagicMock()
+    handle.stop_playback = MagicMock()
+    uid = chat.author.id
+    assert await session.change_consent(uid, session.version(uid), "join")
+
     # 실제 두 경로가 모두 원장 앞에 도착했을 때 마지막 자리를 동시에 요청한다.
     barrier = Barrier(2)
     reserve = cog._budget.reserve
@@ -231,7 +240,7 @@ async def test_voice_trigger_and_text_mention_compete_for_last_request(chat, mon
 
     monkeypatch.setattr(cog._budget, "reserve", race)
     await asyncio.gather(
-        connect.await_args.args[1](chat.author.id, bytes(3200)),
+        connect.await_args.args[1](uid, bytes(3200), session.consent_for(uid)),
         cog._text.handle(chat.message(f"{MENTION} 텍스트 질문")),
     )
     await asyncio.wait_for(cog._sessions.sessions[guild.id].queue.join(), 5)

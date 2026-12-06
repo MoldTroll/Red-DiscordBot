@@ -221,6 +221,18 @@ def test_check_and_apply_validate_credential_files(instance, capsys):
 
 @pytest.mark.usefixtures("supports_acl_change")
 def test_text_only_check_and_apply_without_worker_tokens(instance, capsys):
+    from redbot.cogs.voicechat.text import _load_character
+
+    config = instance / "voicechat.json"
+    values = json.loads(config.read_bytes())
+    values["aliases"] = ["++"]
+    config.write_text(json.dumps(values), encoding="utf-8")
+    assert settings.read_settings(instance).names[-1] == "++"
+    values["aliases"].append("...")
+    config.write_text(json.dumps(values), encoding="utf-8")
+    with pytest.raises(settings.SettingsError):
+        settings.read_settings(instance)
+    assert _load_character(instance, None, None)[0]
     for field in ("stt_token_file", "tts_token_file"):
         (instance / settings.CREDENTIAL_FILES[field]).unlink()
     args = ["--directory", str(instance), "check"]

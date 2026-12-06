@@ -2,8 +2,10 @@ import asyncio
 import io
 import logging
 import re
+import secrets
 import sqlite3
 from functools import partial
+from types import SimpleNamespace
 from typing import Optional
 from uuid import uuid4
 
@@ -18,6 +20,7 @@ from redbot.core.utils.chat_formatting import pagify
 from .budget import BudgetError, BudgetLedger, budget_directory
 from .budget_admin import budget_report, format_budget
 from .character_directory import CharacterDirectory
+from .consent_menu import NoticeView, open_menus
 from .names import name_report, spoken_names
 from .services import ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
@@ -35,11 +38,11 @@ from .text import TextMentions
 log = logging.getLogger("red.cogs.voicechat")
 
 NOTICE = (
-    "음성 대화 수신을 시작하려고 합니다. 연결되면 이 채널의 발화는 STT 서버로 전송됩니다. "
+    "음성 참여는 기본적으로 꺼져 있습니다. 아래 ‘내 음성 참여 설정’에서 직접 동의한 사람의 발화만 STT 서버로 보냅니다. "
     "최근 2분 안의 전사 최대 20개를 임시 화자 표시·시각과 함께 메모리에 보관합니다. "
     "호출문이나 이름 뒤에 아·야를 붙인 단독 호격이 감지되면 이 대화와 캐릭터 설정을 OpenAI에 보내고, "
     "답변과 감정은 TTS 서버에 보내며, CLOVA 백엔드 사용 시 NAVER Cloud CLOVA Dubbing에도 전송됩니다. "
-    "관리자는 voicechat stop 명령으로 중지할 수 있습니다."
+    "답변은 채널 전체에 들립니다. 공용 STT 원문 기록은 별도 동의가 필요합니다. 버튼 또는 DM의 voicechat consent 명령에서 언제든 철회할 수 있습니다. 관리자는 voicechat stop으로 종료할 수 있습니다."
 )
 
 
@@ -59,16 +62,11 @@ async def _finish_before_cancellation(operation):
         raise
 
 
-async def _connect(channel, on_utterance):
+async def _connect(channel, on_utterance, *, consent_for, on_leave):
     # 별도로 배포하는 음성 전송 모듈은 수신을 시작할 때 불러온다.
     from .transport import connect_voice
 
-    async def receive(user_id: int, pcm: bytes):
-        me = channel.guild.me
-        if me and me.voice and me.voice.channel == channel and user_id != me.id:
-            await on_utterance(user_id, pcm)
-
-    return await connect_voice(channel, receive)
+    return await connect_voice(channel, on_utterance, consent_for=consent_for, on_leave=on_leave)
 
 
 async def _read_attachment(
@@ -115,6 +113,7 @@ class VoiceChat(commands.Cog):
         self.config.register_global(
             allowed_guilds=[], budget={"month": "", "used": 0, "limit": 300}, budget_identity={}
         )
+        self.config.register_guild(audience="owner")
         self._allowed = set()
         self._permissions_lock = asyncio.Lock()
         self._character_write_lock = asyncio.Lock()
@@ -126,6 +125,8 @@ class VoiceChat(commands.Cog):
             self._is_allowed,
             _connect,
             can_process=self._can_process,
+            present=self._present,
+            can_participate=self._can_participate,
         )
         self._http = None
         self._budget = None
@@ -220,7 +221,9 @@ class VoiceChat(commands.Cog):
                     await asyncio.to_thread(self._budget.close)
 
     async def red_delete_data_for_user(self, *, user_id, **kwargs):
-        """참여자의 말이나 그 내용을 인용한 답변이 남을 수 있는 텍스트 문맥을 지운다."""
+        """요청자의 음성 동의를 회수하고 참여한 텍스트 문맥을 지운다."""
+        for session in self._sessions.sessions.values():
+            session.invalidate(user_id)
         tasks = self._text.forget(user_id=user_id)
         if tasks:
             await _finish_before_cancellation(asyncio.gather(*tasks, return_exceptions=True))
@@ -230,7 +233,69 @@ class VoiceChat(commands.Cog):
         if await self.bot.cog_disabled_in_guild(self, guild):
             return False
         me = guild.me
-        return bool(me and me.voice and me.voice.channel == channel)
+        if not me or not me.voice or me.voice.channel != channel or guild.unavailable:
+            return False
+        permissions = channel.permissions_for(me)
+        return permissions.view_channel and permissions.connect and permissions.speak
+
+    def _present(self, channel, user_id, audience):
+        guild = channel.guild
+        me = guild.me
+        member = guild.get_member(user_id)
+        if not (
+            not guild.unavailable
+            and me
+            and me.voice
+            and me.voice.channel == channel
+            and self.bot.user
+            and me.id == self.bot.user.id
+            and member
+            and member.id == user_id
+            and not member.bot
+            and member.id != me.id
+            and member.voice
+            and member.voice.channel == channel
+            and not member.voice.mute
+            and not member.voice.suppress
+            and (
+                audience == "participants"
+                or (audience == "owner" and user_id in self.bot.owner_ids)
+            )
+        ):
+            return None
+        # 두 번의 정책 변경이나 퇴장 직후 재입장도 이전 동의를 되살리지 않는다.
+        return (
+            me.id,
+            me.voice,
+            member.voice,
+            tuple(member._roles),
+            self.bot._ignored_cache.revision,
+            self.bot._whiteblacklist_cache.revision,
+        )
+
+    async def _can_participate(self, channel, user_id, audience):
+        revision = self.bot._message_policy_revision(channel.guild)
+        if revision is None or not await self._can_process(channel):
+            return False
+        member = channel.guild.get_member(user_id)
+        if member is None or not await self.bot.allowed_by_whitelist_blacklist(member):
+            return False
+        context = SimpleNamespace(
+            author=member,
+            guild=channel.guild,
+            channel=channel,
+            permissions=channel.permissions_for(member),
+        )
+        if not await self.bot.ignored_channel_or_guild(context):
+            return False
+        permissions = channel.permissions_for(member)
+        return (
+            permissions.view_channel
+            and permissions.connect
+            and permissions.speak
+            and not member.is_timed_out()
+            and self.bot._message_policy_revision(channel.guild) == revision
+        )
 
     async def _services(self, settings):
         return await asyncio.to_thread(build_clients, settings, self._http, budget=self._budget)
@@ -257,6 +322,37 @@ class VoiceChat(commands.Cog):
     @commands.group()
     async def voicechat(self, ctx):
         """캐릭터 설정, 대화 허용 서버, 요청 한도와 음성 연결을 관리합니다."""
+
+    @voicechat.command()
+    async def consent(self, ctx):
+        """DM에서 내 음성 참여와 공용 전사 기록 동의를 관리합니다."""
+        await open_menus(self, ctx)
+
+    @voicechat.command(ignore_extra=False)
+    @commands.is_owner()
+    async def audience(self, ctx, guild_id: int, mode: str = None):
+        """서버의 참여 범위를 조회하거나 owner 또는 participants로 바꿉니다."""
+        await self._require_owner(ctx)
+        if not 0 < guild_id < 2**64 or mode not in (None, "owner", "participants"):
+            return await ctx.send("서버 ID와 owner(오너만) 또는 participants(채널 참여자)를 입력하세요.")
+        setting = self.config.guild_from_id(guild_id).audience
+        async with setting.get_lock():
+            self._check_open()
+            current = await setting()
+            if mode is not None and mode != current:
+                self._cancel_start(guild_id)
+                try:
+                    await _finish_before_cancellation(self._sessions.stop(guild_id))
+                except SessionError:
+                    return await ctx.send("수신을 차단했습니다. 연결을 해제한 뒤 설정을 다시 변경하세요.")
+                self._check_open()
+                await self._require_owner(ctx)
+                await _finish_before_cancellation(setting.set(mode))
+                current = mode
+        scope = "채널 참여자" if current == "participants" else "봇 오너만"
+        await ctx.send(
+            f"서버 {guild_id}의 참여 범위는 {scope}입니다. 범위를 바꾸면 연결이 종료됩니다. " "다음 연결에서도 각자 직접 동의해야 합니다."
+        )
 
     @voicechat.group(invoke_without_command=True, ignore_extra=False)
     @commands.is_owner()
@@ -480,18 +576,28 @@ class VoiceChat(commands.Cog):
             ctx.guild.me.voice if ctx.guild.voice_client is not None and ctx.guild.me else None
         )
         cancelled = self._pending[guild_id] = asyncio.Event()
+        notice = None
         try:
+            setting = self.config.guild_from_id(guild_id).audience
+            async with setting.get_lock():
+                audience = await setting()
+                if audience not in ("owner", "participants"):
+                    return await ctx.send("오너가 voicechat audience로 참여 범위를 다시 설정해야 합니다.")
             settings = await asyncio.to_thread(read_settings, self.directory)
             services = await self._services(settings)
             if cancelled.is_set():
                 return
-            await services.stt.health()
+            await services.stt.stt_health()
             if cancelled.is_set():
                 return
             await services.tts.health()
             if cancelled.is_set() or getattr(ctx.author.voice, "channel", None) != channel:
                 return
-            await channel.send(NOTICE, allowed_mentions=discord.AllowedMentions.none())
+            session_id = secrets.token_hex(16)
+            notice = NoticeView(self, channel, session_id)
+            await channel.send(
+                NOTICE, view=notice, allowed_mentions=discord.AllowedMentions.none()
+            )
             disabled = await self.bot.cog_disabled_in_guild(self, ctx.guild)
             if (
                 disabled
@@ -505,11 +611,17 @@ class VoiceChat(commands.Cog):
                 settings.character,
                 services,
                 previous_voice_state=previous_voice_state,
+                session_id=session_id,
+                audience=audience,
+                notice=notice,
             )
+            notice = None
         except SettingsError as exc:
             return await ctx.send(str(exc))
         except (ServiceError, ValueError):
-            return await ctx.send("STT·TTS 주소, 인증 토큰, 모델 설정과 워커 상태를 확인하세요.")
+            return await ctx.send(
+                "STT·TTS 주소, 인증 토큰, 모델 설정과 워커 상태를 확인하세요. STT는 요청별 기록 동의를 지원하는 버전이 필요합니다."
+            )
         except discord.Forbidden:
             return await ctx.send("음성 채널 채팅에 전송 안내를 게시하거나 연결할 권한이 없습니다.")
         except (
@@ -521,8 +633,10 @@ class VoiceChat(commands.Cog):
         ):
             return await ctx.send("수신을 시작할 수 없습니다. 연결 슬롯, 음성 전송 모듈과 채널 권한을 확인하세요.")
         finally:
+            if notice is not None:
+                notice.stop()
             self._pending.pop(guild_id, None)
-        await ctx.send(f"{channel.mention}에서 듣고 있습니다.")
+        await ctx.send(f"{channel.mention}에 연결했습니다. 음성 채널 공지에서 직접 참여해 주세요.")
 
     @voicechat.command()
     @commands.guild_only()
@@ -552,10 +666,49 @@ class VoiceChat(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
-        if member != member.guild.me or before.channel == after.channel:
+        if member != member.guild.me:
+            session = self._sessions.sessions.get(member.guild.id)
+            if (
+                session
+                and before.channel == session.channel
+                and (before.channel != after.channel or after.mute or after.suppress)
+            ):
+                session.invalidate(member.id)
+            return
+        if before.channel == after.channel:
             return
         if self._sessions.should_stop_for_voice_state(member.guild.id, after):
             await self._stop(member.guild.id)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member):
+        if session := self._sessions.sessions.get(member.guild.id):
+            session.invalidate(member.id)
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before, after):
+        if before.roles != after.roles or before.timed_out_until != after.timed_out_until:
+            if session := self._sessions.sessions.get(after.guild.id):
+                if after == after.guild.me:
+                    await self._stop(after.guild.id)
+                else:
+                    session.invalidate(after.id)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_update(self, before, after):
+        session = self._sessions.sessions.get(after.guild.id)
+        if session and after.id in (session.channel.id, session.channel.category_id):
+            if before.overwrites != after.overwrites or before.category_id != after.category_id:
+                await self._stop(after.guild.id)
+
+    @commands.Cog.listener()
+    async def on_guild_role_update(self, before, after):
+        if before.permissions != after.permissions:
+            await self._stop(after.guild.id)
+
+    @commands.Cog.listener()
+    async def on_guild_role_delete(self, role):
+        await self._stop(role.guild.id)
 
     @commands.Cog.listener()
     async def on_guild_unavailable(self, guild):
