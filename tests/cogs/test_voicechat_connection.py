@@ -102,6 +102,7 @@ async def test_join_play_then_close(endpoint):
         await asyncio.sleep(0)
         source = voice.play.call_args.args[0]
         assert len(source.read()) == 3840
+        assert source.read() == b""
         await asyncio.to_thread(voice.play.call_args.kwargs["after"], None)
         await asyncio.wait_for(playing, 1)
         source.cleanup()
@@ -199,9 +200,70 @@ async def test_play_pcm_rechecks_permission_after_initial_buffer(endpoint):
         yield bytes(2880)
 
     try:
-        await handle.play_pcm(blocks(), permitted, time.monotonic())
+        with pytest.raises(RuntimeError, match="no longer permitted"):
+            await handle.play_pcm(blocks(), permitted, time.monotonic())
         permitted.assert_awaited_once()
         handle.client.play.assert_not_called()
+    finally:
+        await handle.close()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_player_stop_without_source_eof_is_not_success(endpoint, stream):
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+
+    async def blocks():
+        yield bytes(2880)
+
+    def stop_early(source, *, after):
+        assert source.read()
+        after(None)
+
+    handle.client.play.side_effect = stop_early
+    try:
+        with pytest.raises(RuntimeError, match="ended prematurely"):
+            if stream:
+                await handle.play_pcm(blocks(), AsyncMock(return_value=True), time.monotonic())
+            else:
+                await handle.play_wav(wav_sample())
+        assert handle.playback is None
+    finally:
+        await handle.close()
+
+
+async def test_playback_discards_partial_utterances_and_late_packets(endpoint, monkeypatch):
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    voice = handle.client
+    voice.speakers[12] = 8
+    voice._connection.secret_key = bytes(32)
+    authenticate = Mock(return_value=b"frame")
+    monkeypatch.setattr(transport, "_authenticate_packet", authenticate)
+    handle.receiver.feed = Mock()
+    packet = struct.pack(">BBHII", 0x80, 120, 13, 42, 12) + b"payload"
+    try:
+        # 재생이 시작될 때 수신 버퍼에 있던 발화가 다음 발화에 합쳐지지 않아야 한다.
+        voice.play.side_effect = lambda *args, **kwargs: handle.receiver.streams.update(
+            {8: Mock()}
+        )
+        playing = asyncio.create_task(handle.play_wav(wav_sample()))
+        await asyncio.sleep(0)
+        assert not handle.receiver.streams
+        assert not handle._can_listen()
+        handle._from_socket(packet)
+        delayed = handle.packets.get_nowait()
+        source = voice.play.call_args.args[0]
+        assert source.read() and not source.read()
+        voice.play.call_args.kwargs["after"](None)
+        await asyncio.wait_for(playing, 1)
+        assert handle._can_listen()
+        # 수신 스레드가 재생 중 받은 패킷을 종료 뒤에 큐에 넣는 순서를 재현한다.
+        handle.packets.put_nowait(delayed)
+        await asyncio.sleep(0.05)
+        authenticate.assert_not_called()
+        handle._from_socket(packet)
+        await asyncio.sleep(0.05)
+        authenticate.assert_called_once_with(packet, bytes(32))
+        handle.receiver.feed.assert_called_once()
     finally:
         await handle.close()
 
@@ -252,6 +314,7 @@ async def test_cancelled_audio_thread_finishes_sending_before_next_play(endpoint
 
         def read(self):
             marker, self.marker = self.marker, b""
+            self.exhausted = not marker
             if marker == b"first":
                 loop.call_soon_threadsafe(reading.set)
                 assert release.wait(3)

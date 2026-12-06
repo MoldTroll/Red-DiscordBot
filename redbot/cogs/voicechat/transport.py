@@ -297,6 +297,7 @@ class _WavSource(discord.AudioSource):
         ):
             self.cleanup()
             raise ValueError("Expected up to 120 seconds of mono/stereo PCM16 WAV at 8–192 kHz")
+        self.exhausted = False
         self.buffer = bytearray()
         self.rate_state = None
 
@@ -313,7 +314,10 @@ class _WavSource(discord.AudioSource):
             self.buffer.extend(pcm)
         frame = bytes(self.buffer[:_FRAME])
         del self.buffer[:_FRAME]
-        return frame.ljust(_FRAME, b"\0") if frame else b""
+        if not frame:
+            self.exhausted = True
+            return b""
+        return frame.ljust(_FRAME, b"\0")
 
     def cleanup(self):
         if hasattr(self, "wav"):
@@ -577,6 +581,7 @@ class VoiceHandle:
         self.packets = queue.Queue(maxsize=128)
         self.closing = None
         self.playback = None
+        self._listen_after = float("-inf")
         self.loop = asyncio.get_running_loop()
         client.handle = self
         self.pump = asyncio.create_task(self._receive(), name="VoiceChat packet receiver")
@@ -600,6 +605,7 @@ class VoiceHandle:
         voice = member.voice if member else None
         return (
             self.closing is None
+            and self.playback is None
             and self._owned()
             and self.client.is_connected()
             and voice is not None
@@ -626,7 +632,12 @@ class VoiceHandle:
                         received, data = self.packets.get_nowait()
                     except queue.Empty:
                         break
-                    if not listening or now - received >= _SILENCE:
+                    # 재생 중 소켓 스레드가 넣고 재생 종료 뒤 루프가 꺼낸 패킷도 버린다.
+                    if (
+                        not listening
+                        or received <= self._listen_after
+                        or now - received >= _SILENCE
+                    ):
                         continue
                     sequence, _, ssrc = struct.unpack_from(">HII", data, 2)
                     user_id = self.client.speakers.get(ssrc)
@@ -661,8 +672,6 @@ class VoiceHandle:
             source.feed(block)
             if source.total >= 3 * source.frame_size:
                 break
-        if not await can_play():
-            return
 
         async def fill():
             async for block in blocks:
@@ -671,11 +680,11 @@ class VoiceHandle:
             return time.monotonic()
 
         async def play():
+            if not await can_play():
+                raise RuntimeError("PCM playback is no longer permitted")
             if receiver.done():
                 receiver.result()
             await self._play(lambda: source)
-            if not source.exhausted:
-                raise RuntimeError("PCM playback ended prematurely")
 
         # HTTP 오류나 Discord 재생 중단 중 어느 쪽이 먼저 발생해도 다른 작업을 회수한다.
         receiver = asyncio.create_task(fill())
@@ -696,7 +705,7 @@ class VoiceHandle:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _play(self, make_source: Callable[[], discord.AudioSource]):
+    async def _play(self, make_source: Callable[[], _WavSource | _PCMSource]):
         if self.playback is not None:
             raise RuntimeError("VoiceChat is already playing")
         if self.closing or not self._owned() or not self.client.is_connected():
@@ -711,6 +720,7 @@ class VoiceHandle:
         def finished(error):
             # stop()은 종료를 요청할 뿐이다. 스레드의 마지막 송신 뒤에 재생 슬롯을 비운다.
             if self.playback is future:
+                self._listen_after = time.monotonic()
                 self.playback = None
             if not future.done():
                 if error is None:
@@ -726,8 +736,13 @@ class VoiceHandle:
             source.cleanup()
             raise
         self.playback = future
+        # 짧은 재생이 수신 루프의 두 점검 사이에 끝나도 이전 발화와 뒷말을 섞지 않는다.
+        self.receiver.reset()
         try:
             await future
+            # discord.py는 중도 정지에도 after(None)을 호출할 수 있다.
+            if not source.exhausted:
+                raise RuntimeError("VoiceChat playback ended prematurely")
         except asyncio.CancelledError:
             if self.playback is future:
                 self.client.stop()
