@@ -518,15 +518,15 @@ internal sealed partial class SettingsWindow : Window
             Pick(card, "STT_MODEL", "whisper.cpp 모델 파일");
             Pick(card, "STT_WHISPER_CPP_DIR", "whisper.dll 폴더", true);
             if (edits["STT_DEVICE"] == "vulkan")
-                Hint(card, "다국어 GGML 모델과 ggml-vulkan.dll이 포함된 런타임을 선택하세요. " +
-                    "Vulkan GPU를 사용할 수 없으면 서비스가 시작되지 않습니다.");
+                Hint(card, "whisper.cpp가 찾은 첫 번째 Vulkan GPU(Vulkan0)를 사용합니다. GPU가 여러 개면 Radeon이 아닐 수 있습니다. " +
+                    "다국어 GGML 모델과 ggml-vulkan.dll이 필요하며 GPU 초기화 실패 시 서비스가 시작되지 않습니다.");
         }
         else
         {
             Pick(card, "STT_MODEL", "Whisper 모델 폴더", true);
             Hint(card, "model.bin, config.json, tokenizer.json이 포함된 한국어 지원 모델을 선택하세요.");
             if (!options.Any(o => o.Device == "vulkan"))
-                Hint(card, "Radeon (Vulkan)을 사용하려면 Windows x64용 whisper.cpp 확장 STT 설치본이 필요합니다.");
+                Hint(card, "Vulkan을 사용하려면 Windows x64용 확장 STT ZIP을 새 폴더에 설치하세요.");
             card = Card();
             Choice(card, "STT_COMPUTE_TYPE", "연산 정밀도", Settings.ComputeTypes);
         }

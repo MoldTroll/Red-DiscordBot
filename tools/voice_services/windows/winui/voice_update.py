@@ -314,14 +314,15 @@ class Tray:
     def stop(self):
         if self.ui is not None and self.ui.poll() is None:
             try:
-                self.command("--exit", check=False)
+                self.command("--exit")
                 self.ui.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                # 시작에 실패해 응답하지 않는 경우 이번에 띄운 트레이만 종료한다.
-                self.ui.kill()
-                self.ui.wait(timeout=10)
-        self.command("--update-stop")
+            except (OSError, subprocess.SubprocessError):
+                # 새 EXE가 실행되지 않거나 응답하지 않아도 직접 띄운 트레이만 종료한다.
+                if self.ui.poll() is None:
+                    self.ui.kill()
+                    self.ui.wait(timeout=10)
         self.ui = None
+        self.command("--update-stop")
 
 
 def _apply(root, stage, backup, files, tray):
@@ -342,13 +343,31 @@ def _apply(root, stage, backup, files, tray):
         tray.start()
         return "ok"
     except Exception:
-        # 완료된 이동만 거꾸로 되돌린다. 복구 도중 실패하면 백업은 그대로 남긴다.
+        # 새 EXE로 종료를 확인할 수 없으면 같은 설치 경로에서 이전 EXE로 재시도한다.
         if tray.ui is not None:
-            tray.stop()
+            try:
+                tray.stop()
+            except Exception:
+                if tray.ui is not None and tray.ui.poll() is None:
+                    raise
+                for source, destination in reversed(moves):
+                    if source.name == "desktop":
+                        _move(source, destination)
+                moves = [(s, d) for s, d in moves if s.name != "desktop"]
+                tray.command("--update-stop")
+        # 워커 종료가 확인되면 나머지 이동을 되돌린다. 복구 실패 시 남은 백업을 보존한다.
         for source, destination in reversed(moves):
             _move(source, destination)
         tray.start()
         return "rollback"
+
+
+def _lock(path):
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY
+    try:
+        return os.fdopen(os.open(path, flags), "rb")
+    except FileExistsError:
+        raise Refused("BUSY") from None
 
 
 def _update(args):
@@ -358,13 +377,8 @@ def _update(args):
     if root.resolve() != root:
         raise Refused("INSTALL")
     os.chdir(root)
-    # 기존 설치 관리자와 동일한 잠금을 사용하며 프로세스가 중단되어도 잠금은 해제된다.
-    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_TEMPORARY
-    try:
-        lock = os.open(root / ".install-redvoice.lock", flags)
-    except FileExistsError:
-        raise Refused("BUSY") from None
-    with os.fdopen(lock, "rb"):
+    # 경로 검증부터 복구까지 설치 관리자와 Settings.Apply의 잠금을 유지한다.
+    with _lock(root / ".install-redvoice.lock"), _lock(root / "voice-settings.json.lock"):
         work = Path(tempfile.mkdtemp(dir=root, prefix=".voice-update-"))
         stage, backup = work / "stage", work / "backup"
         result = None

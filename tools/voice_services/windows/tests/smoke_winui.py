@@ -162,6 +162,9 @@ class Desktop(Tray):
         cli(1, "--apply", path, "--expect", first)
         profile.write_text("CPU", encoding="ascii")
         (runtime / "custom.bin").touch()
+        path.write_text(json.dumps({"STT_COMPUTE_TYPE": "invalid"}), encoding="utf-8")
+        cli(1, "--apply", path, "--expect", first)
+        expect(cli(0, "--revision"), first, "invalid inactive precision leaves settings unchanged")
         with self.mcp(write=True) as call:
             settings = call("voice_settings")
             expect(settings["values"]["STT_DEVICE"], "vulkan", "CLI and MCP see the same device")
@@ -169,8 +172,21 @@ class Desktop(Tray):
             for key in ("STT_MODEL", "STT_ALTERNATE_MODEL", "STT_WHISPER_CPP_DIR"):
                 expect(settings["paths"][key] is True, True, "MCP hides model paths")
                 expect(key in settings["values"], False, "MCP omits private path values")
-            for invalid in ({"STT_BACKEND": "faster-whisper"}, {"STT_DEVICE": "cuda"}):
+            for invalid in (
+                {"STT_BACKEND": "faster-whisper"},
+                {"STT_DEVICE": "cuda"},
+                {"STT_COMPUTE_TYPE": "invalid"},
+            ):
                 call("voice_apply", error=True, expected_revision=first, patch=invalid)
+            lock = self.directory / ".install-redvoice.lock"
+            lock.touch(exist_ok=False)
+            try:
+                call("voice_apply", error=True, expected_revision=first, patch=cpu)
+                path.write_text(json.dumps(cpu), encoding="utf-8")
+                cli(1, "--apply", path, "--expect", first)
+            finally:
+                lock.unlink()
+            expect(cli(0, "--revision"), first, "update excludes concurrent CLI and MCP writes")
             call("voice_apply", error=True, expected_revision=revision, patch=cpu)
             current = first
             for patch in ({"STT_MODEL": r"vulkan\custom.bin"}, cpu, native, cpu):
@@ -178,7 +194,10 @@ class Desktop(Tray):
             expect(call("voice_settings")["values"]["STT_COMPUTE_TYPE"], "int8", "return to INT8")
             for device, precision, restored in (
                 ("cpu", "float32", "float32"),
+                ("cpu", "bfloat16", "bfloat16"),
+                ("cpu", "int8_bfloat16", "int8_bfloat16"),
                 ("cuda", "float16", "int8"),
+                ("cuda", "int8_float16", "int8"),
             ):
                 custom = {"STT_DEVICE": device, "STT_COMPUTE_TYPE": precision}
                 for patch in (custom, native, cpu):
@@ -187,6 +206,13 @@ class Desktop(Tray):
             for patch in ({"STT_DEVICE": "cuda", "STT_COMPUTE_TYPE": "float16"}, {"STT_DEVICE": "cpu"}):
                 current = call("voice_apply", expected_revision=current, patch=patch)["revision"]
             expect(call("voice_settings")["values"]["STT_COMPUTE_TYPE"], "int8", "CUDA to CPU")
+            call("voice_apply", expected_revision=current, patch=native)
+            # 이전 버전에서 Vulkan 활성 중 잘못된 정밀도를 저장한 경우도 복귀할 수 있다.
+            legacy = json.loads(config.read_bytes())
+            legacy["STT_COMPUTE_TYPE"] = "invalid"
+            config.write_text(json.dumps(legacy), encoding="utf-8")
+            call("voice_apply", expected_revision=cli(0, "--revision"), patch=cpu)
+            expect(call("voice_settings")["values"]["STT_COMPUTE_TYPE"], "int8", "repair legacy type")
         cli(0, "--check")
         saved = json.loads(config.read_bytes())
         expect(saved["STT_MODEL"], "model", "CPU model restored")
@@ -256,6 +282,8 @@ class Desktop(Tray):
                         tool = next(tool for tool in tools if tool["name"] == "voice_apply")
                         fields = tool["inputSchema"]["properties"]["patch"]["properties"]
                         expect("vulkan" in fields["STT_DEVICE"]["enum"], True, "MCP Vulkan schema")
+                        expect("Vulkan0" in fields["STT_DEVICE"]["description"], True, "Vulkan GPU index")
+                        expect("invalid" in fields["STT_COMPUTE_TYPE"]["enum"], False, "precision enum")
                 expect({tool["name"] for tool in tools}, expected, "MCP permissions")
                 yield call
                 server.stdin.close()

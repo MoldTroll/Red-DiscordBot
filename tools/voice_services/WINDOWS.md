@@ -28,7 +28,7 @@ Windows 10 빌드 19041 이상 또는 해당 빌드 이상의 Windows Server 데
 Windows x64에서 `-WinUI -Role STT -WithWhisperCpp`로 빌드한 확장 ZIP을 풀고 `-Profile CPU`로 설치합니다. 이 설치본은 faster-whisper를 기본으로 사용하면서 Vulkan용 어댑터와 음성 감지 모델도 갖춥니다. 기존 설치본을 교체할 때는 새 폴더에 설치하고, 설정 파일의 상대 경로와 권한을 확인하세요. 설치 파일만 준비하는 동안에는 기존 워커를 변경할 필요가 없습니다.
 
 1. [Vulkan 런타임 빌드 및 모델 검증](README-stt.md#radeon-vulkan-런타임)을 마친 뒤 설치 루트의 `vulkan` 폴더에 DLL 다섯 개와 `ggml-small.bin`을 둡니다. 다른 위치도 설정 창에서 지정할 수 있습니다. 기존 트레이와 부팅 작업의 `--background` 제어기를 새 버전으로 실행하고 MCP 클라이언트도 다시 연결하세요. 이전 제어기는 새 설정을 읽을 수 없습니다.
-2. **음성 인식 → 인식 엔진과 연산 장치 → whisper.cpp · Radeon (Vulkan)**을 선택합니다. GGML 파일과 런타임 폴더를 확인합니다. 이 엔진의 가중치 정밀도는 모델 파일에 따라 달라집니다.
+2. **음성 인식 → 인식 엔진과 연산 장치 → whisper.cpp · Vulkan0 (Radeon 등)**을 선택합니다. whisper.cpp가 찾은 첫 번째 Vulkan GPU를 사용하므로 여러 GPU가 있다면 Radeon이 아닐 수 있습니다. GGML 파일과 런타임 폴더를 확인합니다. 이 엔진의 가중치 정밀도는 모델 파일에 따라 달라집니다.
 3. **저장 후 재시작**을 누르고 정상 동작을 확인합니다. GPU 초기화가 실패하면 CPU를 직접 선택하고 다시 시작하세요. 기존 faster-whisper 모델 폴더와 연산 정밀도는 유지됩니다.
 
 CLI의 `--apply` 파일과 MCP의 `voice_apply.patch`에는 아래와 같이 엔진과 장치를 함께 지정합니다. [버전 확인, 검증 및 재시작 절차](#cli와-로컬-mcp)를 따릅니다.
@@ -41,6 +41,8 @@ CLI의 `--apply` 파일과 MCP의 `voice_apply.patch`에는 아래와 같이 엔
 처음 Vulkan을 선택하면 `vulkan/ggml-small.bin`과 `vulkan`을 제안합니다. 다른 위치를 쓰려면 같은 변경에 `STT_MODEL`과 `STT_WHISPER_CPP_DIR`을 포함합니다. 엔진을 바꿀 때 이전 모델 경로는 `STT_ALTERNATE_MODEL`에 저장합니다. MCP는 경로의 지정 여부만 반환합니다. 기본 ZIP과 기존 .NET Framework 트레이에서는 이 전환 메뉴를 제공하지 않습니다.
 
 ### 새 버전 알림과 업데이트
+
+**0.1.0 CPU 전용 설치에서 Vulkan을 추가할 때**는 0.1.1 x64 확장 ZIP을 별도 폴더에 풀고 새 설치 경로에 `-Profile CPU`로 설치하세요. 기존 설치의 `voice-settings.json`을 새 설치 루트에 복사하고 모델과 토큰 파일의 상대 경로·접근 권한을 확인합니다. 설정을 검사한 후 기존 워커를 중지하고 트레이와 부팅 작업의 실행 경로를 새 설치본으로 변경하세요. 위의 [전환 절차](#cpu와-radeon-vulkan-전환)에 따라 Vulkan 런타임과 GGML 모델도 준비합니다. 0.1.0 트레이의 **지금 업데이트**는 기존 프로필을 유지하며 CPU 전용 설치에 네이티브 어댑터를 추가하지 않습니다.
 
 WinUI 트레이는 시작할 때와 6시간마다 [MoldTroll/Red-DiscordBot의 공개 릴리스](https://github.com/MoldTroll/Red-DiscordBot/releases)를 확인합니다. STT·TTS 역할과 앱 아키텍처가 맞는 새 정식 버전이 있으면 Windows 알림과 **업데이트** 메뉴에 표시합니다. 같은 실행 중에는 동일한 버전의 알림을 반복하지 않습니다. 알림이 차단된 경우에도 트레이 아이콘을 우클릭하거나 설정 창의 **업데이트**를 여세요. 이 화면에서 자동 확인을 끄거나 **업데이트 확인**을 눌러 수동으로 조회할 수 있습니다.
 

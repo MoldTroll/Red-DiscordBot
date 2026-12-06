@@ -174,6 +174,7 @@ internal static class Settings
         // 잠금 파일은 프로세스가 중단돼도 핸들이 닫히면 제거된다.
         using var gate = new FileStream(ConfigPath + ".lock", FileMode.CreateNew, FileAccess.Write,
             FileShare.None, 4096, FileOptions.DeleteOnClose);
+        if (Tray.InstallLocked) throw new SetupError("앱 설치나 업데이트가 끝난 뒤 다시 저장하세요.");
         byte[] before = ReadConfig();
         if (Revision(before) != expectedRevision) throw new SetupError(conflict);
         var stored = before.Length == 0 ? new Dictionary<string, string>() : Parse(before);
@@ -191,6 +192,10 @@ internal static class Settings
             }
         }
         foreach (var (key, value) in patch) stored[key] = value;
+        // 비활성 정밀도도 CPU 복귀에 사용한다. 기존 파일의 잘못된 값은 복귀할 때 정정한다.
+        if (Stt && stored.TryGetValue("STT_COMPUTE_TYPE", out string precision) &&
+            precision != "" && !ComputeTypes.Contains(precision))
+            throw new SetupError("CTranslate2 연산 형식을 확인하세요.");
         // 작업과 트레이가 서로 다른 환경을 상속할 수 있다. 상속값은 검증에만 사용한다.
         var current = Effective(expectedRevision, stored);
         Validate(current);
@@ -273,14 +278,14 @@ internal static class Settings
 
     internal static string FasterComputeType(string device, string previous)
     {
-        if (previous == "") return device == "cuda" ? "float16" : "int8";
-        // CUDA에서 쓰던 반정밀도 형식을 CPU로 가져오지 않는다.
-        return device == "cpu" && previous.EndsWith("float16", StringComparison.Ordinal) ? "int8" : previous;
+        if (!ComputeTypes.Contains(previous)) return device == "cuda" ? "float16" : "int8";
+        // CUDA의 FP16만 CPU 기본값으로 바꾼다. BF16은 별개의 연산 형식이다.
+        return device == "cpu" && previous is ("float16" or "int8_float16") ? "int8" : previous;
     }
 
     private static SttOption[] SttOptions(string profile)
     {
-        var vulkan = new SttOption("whisper.cpp", "vulkan", "whisper.cpp · Radeon (Vulkan)");
+        var vulkan = new SttOption("whisper.cpp", "vulkan", "whisper.cpp · Vulkan0 (Radeon 등)");
         if (profile == "whispercppvulkan") return [vulkan];
         if (profile == "whispercppcpu") return [new("whisper.cpp", "cpu", "whisper.cpp · CPU")];
         if (profile == "sparkcuda") return [new("whisper.cpp", "cuda", "whisper.cpp · NVIDIA CUDA")];

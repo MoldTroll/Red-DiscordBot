@@ -251,6 +251,55 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual((self.root / "service_tts.py").read_bytes(), b"old")
         self.assertFalse(any(self.backup.iterdir()))
 
+    def fail_new_tray(self, fail_restored_stop=False):
+        self.tray.scheduled = True
+        ui = Mock()
+        ui.poll.return_value = None
+        exe = self.root / "desktop/RedVoiceTTS.exe"
+        worker = self.root / "service_tts.py"
+
+        def start():
+            if exe.read_bytes() == b"new":
+                self.tray.ui = ui
+                raise RuntimeError("not ready")
+            self.assertEqual(worker.read_bytes(), b"old")
+
+        def command(flag):
+            if exe.read_bytes() == b"new":
+                if flag == "--exit":
+                    raise OSError("cannot launch")
+                raise subprocess.CalledProcessError(1, flag)
+            self.assertEqual(flag, "--update-stop")
+            if self.tray.start.called:
+                # 이전 제어기가 워커 종료를 확인하기 전에는 워커 파일에 손대지 않는다.
+                self.assertEqual(worker.read_bytes(), b"new")
+                if fail_restored_stop:
+                    raise subprocess.CalledProcessError(1, flag)
+
+        self.tray.start.side_effect = start
+        self.tray.stop.side_effect = lambda: updater.Tray.stop(self.tray)
+        self.tray.command.side_effect = command
+        return ui
+
+    def test_broken_new_commands_stop_owned_ui_and_restore_with_old_exe(self):
+        ui = self.fail_new_tray()
+        self.assertEqual(self.apply(self.stage_bundle()), "rollback")
+        ui.kill.assert_called_once_with()
+        ui.wait.assert_called_once_with(timeout=10)
+        commands = [call.args[0] for call in self.tray.command.call_args_list]
+        self.assertEqual(commands, ["--update-stop", "--exit", "--update-stop", "--update-stop"])
+        self.assertEqual(self.tray.start.call_count, 2)
+        self.assertFalse(any(self.backup.iterdir()))
+
+    def test_unconfirmed_stop_preserves_worker_and_backup(self):
+        self.fail_new_tray(fail_restored_stop=True)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.apply(self.stage_bundle())
+        self.assertEqual(self.tray.start.call_count, 1)
+        self.assertEqual((self.root / "desktop/RedVoiceTTS.exe").read_bytes(), b"old")
+        self.assertEqual((self.root / "service_tts.py").read_bytes(), b"new")
+        self.assertEqual((self.backup / "service_tts.py").read_bytes(), b"old")
+
     def test_locked_worker_rolls_back_partial_move(self):
         files = self.stage_bundle()
         move = updater._move
@@ -288,13 +337,23 @@ class UpdateTests(unittest.TestCase):
             "--pid",
             str(os.getpid()),
         ]
+        settings_lock = self.root / "voice-settings.json.lock"
+        with settings_lock.open("xb"):
+            blocked = subprocess.run(command, capture_output=True, input=b"", timeout=15)
+            self.assertEqual(blocked.stdout.strip(), b"FAILED:BUSY")
+            self.assertFalse((self.root / ".install-redvoice.lock").exists())
+        settings_lock.unlink()
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as first:
             try:
                 self.assertEqual(first.stdout.readline().strip(), b"READY")
+                with self.assertRaises(FileExistsError):
+                    with settings_lock.open("xb"):
+                        pass
                 second = subprocess.run(command, capture_output=True, input=b"", timeout=15)
                 self.assertEqual(second.stdout.strip(), b"FAILED:BUSY")
             finally:
                 first.communicate(input=b"CANCEL\n", timeout=15)
         self.assertFalse((self.root / ".install-redvoice.lock").exists())
+        self.assertFalse(settings_lock.exists())
         self.assertFalse((self.root / ".voice-update-result").exists())
         self.assertEqual((self.root / "service_tts.py").read_bytes(), b"old")
