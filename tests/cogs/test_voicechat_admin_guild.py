@@ -1,3 +1,5 @@
+import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -7,6 +9,7 @@ import pytest
 from redbot.core import commands
 from redbot.core.core_commands import Core
 
+from .test_voicechat_services import model_response
 from .test_voicechat_text import MENTION, chat, gateway
 
 
@@ -107,6 +110,39 @@ async def test_history_confirmation_changes_only_current_guild(owner_channel, ga
     }
     env.public.assert_awaited_once()
     env.request.assert_not_awaited()
+
+
+async def test_slow_ai_edits_only_private_settings_progress(owner_channel, gateway, monkeypatch):
+    env = owner_channel
+    monkeypatch.setattr("redbot.cogs.voicechat.text.PROGRESS_DELAY", 0)
+    await gateway(env.message(f"{MENTION} 봇 설정 이제부터 임베드 없이 응답해주면 좋겠어"))
+    consent = private_message(await click(env.public.await_args.kwargs["view"]))
+    appeared = asyncio.Event()
+    posted = SimpleNamespace(edit=AsyncMock(), delete=AsyncMock())
+
+    async def show(*args, **kwargs):
+        appeared.set()
+        return posted
+
+    async def interpret(*args, **kwargs):
+        await appeared.wait()
+        return json.dumps(model_response({"key": "embeds", "value": "off"})).encode()
+
+    env.request.side_effect = interpret
+    followup = SimpleNamespace(send=AsyncMock(side_effect=show))
+    async with asyncio.timeout(5):
+        progress = private_message(
+            await click(consent.kwargs["view"], "AI로 해석", followup=followup)
+        )
+    assert progress.args[0].startswith("-# 🔨")
+    final = posted.edit.await_args.kwargs
+    assert "임베드" in final["content"]
+    posted.delete.assert_not_awaited()
+    env.public.assert_awaited_once()
+    env.channel.send.assert_not_awaited()
+    assert await env.cog.bot._config.guild(env.guild).embeds() is None
+    private_message(await click(final["view"], "적용"))
+    assert await env.cog.bot._config.guild(env.guild).embeds() is False
 
 
 async def test_disabled_guild_rejects_pending_and_new_requests(owner_channel, gateway):

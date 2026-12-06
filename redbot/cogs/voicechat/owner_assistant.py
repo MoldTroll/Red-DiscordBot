@@ -3,11 +3,14 @@
 import asyncio
 import logging
 import re
+import secrets
 import time
 import unicodedata
-from contextlib import suppress
+from collections import deque
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
+from hashlib import blake2b
 
 import discord
 
@@ -27,7 +30,7 @@ from .budget import BudgetError
 from .services import MAX_TRANSCRIPT_CHARS, ServiceError
 from .setting_tools import TOOLS, explain_setting, guild_name
 from .settings import SettingsError, build_engine, read_settings
-from .text import _dedicated_role, _question
+from .text import _MentionReply, _dedicated_role, _delete_invalid_reply, _question
 
 log = logging.getLogger("red.cogs.voicechat")
 _HELP = (
@@ -48,7 +51,7 @@ _HELP = (
 _EXPIRED = "이 메뉴를 사용할 수 없어요. 봇 소유자가 새로 요청해 주세요."
 _LIFETIME = 120
 _READ_TTL = 120
-_CLARIFY = "어떤 설정인지 한 가지만 더 알려 주세요. 예를 들어 ‘채팅 추론 수준은 어디에 적용돼?’처럼요."
+_CLARIFY = "어떤 설정을 말씀하시는지 알려 주세요. 설정 이름과 원하시는 동작을 함께 적어 주세요."
 _AUTO = re.compile(
     r"(?:dm|디엠)?\s*(?:ai\s*)?자동\s*해석(?:을|은)?\s*"
     r"(?:(?P<on>켜|켜기|활성화해|on)|(?P<off>꺼|끄기|끄고\s*싶어|해제해|중지해|off)|상태|조회)?"
@@ -128,7 +131,7 @@ class _ChannelRequest:
         self.interaction = None
 
     async def send(self, content, **kwargs):
-        await self.interaction.followup.send(content, ephemeral=True, **kwargs)
+        return await self.interaction.followup.send(content, ephemeral=True, wait=True, **kwargs)
 
 
 class _Menu(discord.ui.View):
@@ -193,12 +196,16 @@ class OwnerAssistant:
             "guilds",
             "status",
             "explain",
+            "needs_value",
         }:
             raise ValueError("설정 도구 이름이 중복됩니다.")
         self.menus = {}
         self._recent_settings = {}
         self._lock = asyncio.Lock()
         self._auto_blocked = set()
+        self._reply = None
+        self._dm_hash_key = secrets.token_bytes(16)
+        self._seen_dms = deque(maxlen=128)
 
     def _close_menu(self, user_id):
         if menu := self.menus.pop(user_id, None):
@@ -286,10 +293,35 @@ class OwnerAssistant:
         menu.button("적용", enable, discord.ButtonStyle.success)
         await self._send(ctx, _AUTO_NOTICE, menu)
 
+    @asynccontextmanager
+    async def _progress_session(self):
+        # 잠금 안에서 현재 요청만 진행 메시지를 사용한다. 취소되면 남은 표시도 지운다.
+        try:
+            yield
+        finally:
+            reply, self._reply = self._reply, None
+            if reply is not None:
+                try:
+                    await reply.stop()
+                finally:
+                    if reply.posted is not None:
+                        await _delete_invalid_reply(reply.posted)
+
+    def _progress(self, ctx, stage, permitted=None):
+        if self._reply is None:
+            self._reply = _MentionReply(
+                ctx, permitted or partial(self._owner, ctx), suppress_embeds=True
+            )
+        self._reply.progress(stage)
+
     async def _send(self, ctx, text, menu=None):
+        reply = self._reply
+        if reply is not None:
+            await reply.stop()
+        permitted = reply.permitted if reply is not None else partial(self._owner, ctx)
         pages = list(pagify(_safe(text), page_length=1900))
         for index, page in enumerate(pages):
-            if not await self._owner(ctx):
+            if not await permitted():
                 return
             options = {}
             if menu and index == len(pages) - 1:
@@ -300,12 +332,20 @@ class OwnerAssistant:
                 )
                 options["view"] = menu
             try:
-                await ctx.send(
-                    page,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                    suppress_embeds=True,
-                    **options,
-                )
+                if reply is not None:
+                    await reply.write(page, **options)
+                    if not await permitted():
+                        if options:
+                            self.forget(ctx.author.id)
+                        return
+                    reply.posted = None
+                else:
+                    await ctx.send(
+                        page,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                        suppress_embeds=True,
+                        **options,
+                    )
             except BaseException:
                 if options:
                     self.forget(ctx.author.id)
@@ -313,7 +353,7 @@ class OwnerAssistant:
         return True
 
     async def run(self, ctx, action):
-        async with self._lock:
+        async with self._lock, self._progress_session():
             if not await self._owner(ctx):
                 return
             try:
@@ -325,8 +365,13 @@ class OwnerAssistant:
                 message = _EXPIRED
             except discord.Forbidden:
                 message = "Discord에서 거부했어요. 대상 서버에서 봇의 권한을 확인해 주세요."
-            except ServiceError:
-                message = "AI로 해석하지 못했어요. ‘설정 도움말’의 예시처럼 다시 보내 주세요."
+            except ServiceError as exc:
+                log.warning("소유자 설정 도구 응답 실패 (%s)", exc.code)
+                message = {
+                    "output_limit": "AI가 해석을 끝내기 전에 출력 한도에 도달했어요. 요청을 나누어 보내 주세요.",
+                    "timeout": "AI 응답 시간이 초과됐어요. 잠시 후 다시 요청해 주세요.",
+                    "rate_limit": "AI 서비스의 요청 한도에 도달했어요. 잠시 후 다시 요청해 주세요.",
+                }.get(exc.code, "AI 해석 결과를 확인할 수 없어요. 잠시 후 다시 요청해 주세요.")
             except Exception as exc:
                 log.warning("소유자 설정 처리 실패 (%s)", type(exc).__name__)
                 message = "처리를 마치지 못했어요. 현재 설정을 다시 확인해 주세요."
@@ -361,6 +406,14 @@ class OwnerAssistant:
         if not text or len(text) > 2000:
             return False
         dm = message.guild is None
+        if dm:
+            # 재연결 후 재전달된 DM은 다시 처리하지 않는다. 메시지 ID의 해시만 메모리에 둔다.
+            digest = blake2b(
+                str(message.id).encode(), key=self._dm_hash_key, digest_size=16
+            ).digest()
+            if digest in self._seen_dms:
+                return True
+            self._seen_dms.append(digest)
         if dm and (mode := _AUTO.fullmatch(text)):
             if mode.lastgroup == "off":
                 # 대기 중인 해석이 있다면 실제 송신 직전의 동의 검사에서 즉시 막는다.
@@ -473,6 +526,7 @@ class OwnerAssistant:
         async def interpret():
             if not await permitted():
                 return
+            self._progress(ctx, "settings", permitted)
             settings = await asyncio.to_thread(read_settings, self.cog.directory, text_only=True)
             engine = await asyncio.to_thread(
                 build_engine, settings, self.cog._http, budget=self.cog._budget
@@ -484,10 +538,11 @@ class OwnerAssistant:
             if not is_chat_effort_request(question):
                 tools.pop("chat_effort", None)
             intent = await engine.interpret_setting(question, tools=tools, can_send=permitted)
-            key = intent.value if intent.key == "explain" else intent.key
+            key = intent.value if intent.key in ("explain", "needs_value") else intent.key
             if key in tools and self._tool(key) is not tools[key]:
                 raise SettingsError("설정 도구가 바뀌었어요. 다시 요청해 주세요.")
             if await permitted():
+                self._progress(ctx, "settings_result")
                 if intent == Intent("explain") and recent is not self._recent(ctx):
                     return await self._send(ctx, _CLARIFY)
                 await self._route(ctx, scope, target, intent, question)
@@ -506,7 +561,29 @@ class OwnerAssistant:
             menu,
         )
 
+    async def _ask_value(self, ctx, scope, target, key):
+        tool = self._tool(key)
+        if scope == "global" and not tool.global_command:
+            raise SettingsError("서버별 설정이에요. 서버를 지정해 주세요.")
+        if tool.apply is None or (await self._offers(ctx, scope, target)).get(key) is not tool:
+            raise SettingsError("이 범위에서 변경할 수 없는 설정이에요.")
+        if not tool.choices:
+            return await self._send(ctx, f"‘{tool.label}’에 어떤 값을 쓸까요? 설정 이름과 새 값을 함께 보내 주세요.")
+
+        async def choose(value):
+            if self._tool(key) is not tool:
+                raise SettingsError("설정 도구가 바뀌었어요. 다시 요청해 주세요.")
+            await self._route(ctx, scope, target, Intent(key, value))
+
+        menu = _Menu(self, ctx)
+        for label, value in tool.choices:
+            menu.button(label, partial(choose, value))
+        self._clear_recent(ctx.author.id)
+        return await self._send(ctx, f"‘{tool.label}’에 어떤 값을 쓸까요?\n{tool.note}", menu)
+
     async def _route(self, ctx, scope, target, intent, question=""):
+        if intent.key == "needs_value":
+            return await self._ask_value(ctx, scope, target, intent.value)
         if intent.key == "explain":
             return await self._explain(ctx, scope, target, intent.value, question)
         if (
@@ -534,7 +611,7 @@ class OwnerAssistant:
                 intent = Intent("chat_model")
         key = intent.key
         if key == "unclear":
-            return await self._send(ctx, _CLARIFY)
+            return await self._send(ctx, "AI로도 요청을 해석하지 못했어요. " + _CLARIFY)
         if key == "help":
             help_text = _HELP
             if self.bot.get_command("voicechat lookup"):
@@ -588,7 +665,11 @@ class OwnerAssistant:
 
         menu.add(select, choose)
         self._clear_recent(ctx.author.id)
-        await self._send(ctx, "어느 범위의 설정을 볼까요? 선택만으로는 바뀌지 않아요.", menu)
+        prompt = "어느 범위의 설정을 볼까요?"
+        if key == "provider" and intent.value is not None:
+            label = next(label for label, value in tool.choices if value == intent.value)
+            prompt = f"어느 서버에서 {label} 검색을 쓸까요?"
+        await self._send(ctx, prompt + " 선택만으로는 바뀌지 않아요.", menu)
 
     def _enabled(self, name, guild):
         cmd = self.bot.get_command(name) if name else None
@@ -727,6 +808,8 @@ class OwnerAssistant:
         tool = self._tool(key)
         if not guild and tool.guild_command:
             scope = "봇 기본값 (서버별 설정 우선)"
+        if key == "available_models":
+            self._progress(ctx, "models")
         before, after, snapshot = await self._inspect(guild, intent, tool)
         if key in ("usage", "limit", "usd"):
             scope = "같은 예산 그룹의 모든 봇"
@@ -740,6 +823,8 @@ class OwnerAssistant:
             discord.ButtonStyle.success,
         )
         note = tool.note
+        if key == "provider" and not snapshot["web"]:
+            note += "\n이 서버는 웹 검색이 꺼져 있어요. 사용하려면 별도로 ‘웹 검색 켜줘’를 요청하세요."
         return await self._send(
             ctx, f"{title}\n현재 값\n{before}\n\n변경 후\n{after}\n\n{note}\n2분 안에 적용할까요?", menu
         )

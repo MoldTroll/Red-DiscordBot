@@ -522,6 +522,7 @@ SETTING_TOOLS = {tool.key: tool for tool in TOOLS if tool.ai}
     [
         ("별명을 루비로 바꿔 줄래?", Intent("nickname", "루비")),
         ("현재 쓰는 언어가 뭐야?", Intent("locale", None)),
+        ("앞으로 검색할 땐 GPT 쪽을 써 줘", Intent("provider", "openai")),
     ],
 )
 async def test_owner_setting_sends_only_approved_question_with_guard(
@@ -550,7 +551,8 @@ async def test_owner_setting_sends_only_approved_question_with_guard(
     for private in ("이전 성격", "이전 화자", "이전 발화", "test-secret"):
         assert private not in json.dumps(payload, ensure_ascii=False)
     spec = payload["text"]["format"]
-    assert payload["max_output_tokens"] == budget.reserve.call_args.args[2] == 200
+    assert payload["max_output_tokens"] == budget.reserve.call_args.args[2] == 1024
+    assert services._SCOPE_RULE not in payload["instructions"]
     assert spec["name"] == "owner_setting" and spec["strict"] is True
     assert spec["schema"]["additionalProperties"] is False
     assert set(spec["schema"]["properties"]) == {"key", "value"}
@@ -566,6 +568,9 @@ async def test_owner_setting_sends_only_approved_question_with_guard(
         {"key": "command", "value": "shutdown"},
         {"key": "character", "value": "새 성격"},
         {"key": "unclear", "value": "off"},
+        {"key": "needs_value", "value": "character_replace"},
+        {"key": "needs_value", "value": "usage"},
+        {"key": "needs_value", "value": None},
         {"key": "explain", "value": "unknown_tool"},
         {"key": "explain", "value": ["embeds"]},
         {"key": "nickname", "value": "질문에 없는 별명"},
