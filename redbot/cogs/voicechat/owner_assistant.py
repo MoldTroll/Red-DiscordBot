@@ -12,19 +12,12 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
-from .admin_instance import inspect_instance, write_instance
 from .admin_intents import Intent, looks_like_setting, parse_intent
-from .admin_settings import (
-    COMMANDS,
-    GLOBAL_COMMANDS,
-    proposed_setting,
-    read_setting,
-    write_setting,
-)
 from .budget import BudgetError
 from .services import MAX_TRANSCRIPT_CHARS, ServiceError
+from .setting_tools import TOOLS, guild_name
 from .settings import SettingsError, build_engine, read_settings
-from .text import _dedicated_role, _question, valid_history_limits
+from .text import _dedicated_role, _question
 
 log = logging.getLogger("red.cogs.voicechat")
 _HELP = (
@@ -36,58 +29,9 @@ _HELP = (
     "• 음성 참여 범위를 채널 참여자로 바꿔줘 / 대화 기록을 10분 6쌍으로 바꿔줘\n"
     "• 이번 달 사용량 알려줘 / 월 요청 한도를 500회로 바꿔줘 / 월 예산을 5달러로 설정해줘\n"
     "서버에서 멘션하면 서버별 설정은 그 서버에 적용돼요. ‘서버 123456789 …’처럼 ID도 쓸 수 있어요. "
+    "다른 표현으로 요청할 때는 앞에 ‘봇 설정’을 붙여 보세요. "
     "변경은 2분 안에 ‘적용’을 눌러야 저장돼요. 비밀번호나 API 키는 보내지 마세요."
 )
-_LOOKUP = {
-    "web": "웹 검색",
-    "official": "공식 공지 조회",
-    "model": "요약 모델",
-    "effort": "요약 추론 수준",
-    "daily": "하루 정보 조회 한도 (한국 시간)",
-    "provider": "웹 검색 엔진",
-}
-_LABEL = {
-    **_LOOKUP,
-    "history": "텍스트 대화 기록",
-    "prefix": "명령 접두사",
-    "nickname": "봇 별명",
-    "embeds": "임베드 응답",
-    "locale": "명령 응답 언어",
-    "allowed": "텍스트 멘션과 음성 대화",
-    "audience": "음성 참여 범위",
-    "limit": "공유 월 요청 한도",
-    "usd": "공유 월 달러 한도",
-    "usage": "공유 사용량",
-    "character": "성격",
-    "character_add": "성격에 지침 추가",
-    "character_replace": "성격 전체 교체",
-}
-_NOTE = {
-    "history": "한도를 바꾸면 이 서버의 임시 대화 기록을 비우고 진행 중인 답변을 중단해요.",
-    "web": "켜면 검색어가 외부 검색 서비스로 전송되고 비용이 발생할 수 있어요.",
-    "prefix": "선택한 범위의 접두사 목록을 이 값 하나로 교체해요.",
-    "allowed": "서버 전체에 적용돼요. 차단하면 진행 중인 텍스트·음성 대화도 종료해요.",
-    "audience": "범위가 바뀌면 연결이 종료돼요. 다음 연결에서도 각자 동의해야 해요.",
-    "usd": "달러 한도가 켜져 있으면 단가나 사용 금액을 모를 때 새 요청이 차단될 수 있어요.",
-    "character_add": "추가한 지침은 다음 캐릭터 대화 때 OpenAI에 전송돼요.",
-    "character_replace": "기존 성격 전체를 덮어써요. 새 성격은 캐릭터 대화 때 OpenAI에 전송돼요.",
-}
-_VOICE_COMMANDS = {
-    **dict.fromkeys(_LOOKUP, "lookup"),
-    "history": "history",
-    "allowed": "allow",
-    "audience": "audience",
-    "limit": "limit",
-    "usd": "usd",
-    "usage": "usage",
-    "character": "character download",
-    "character_add": "character upload",
-    "character_replace": "character upload",
-}
-_CHOICES = {
-    "allowed": {"on": "허용", "off": "차단"},
-    "audience": {"owner": "봇 소유자만", "participants": "음성 채널 참여자"},
-}
 _EXPIRED = "이 메뉴를 사용할 수 없어요. 봇 소유자가 새로 요청해 주세요."
 _LIFETIME = 120
 _SECRET = re.compile(
@@ -118,31 +62,9 @@ def _scope(text):
     return None, None, text
 
 
-def _name(guild):
-    return f"{guild.name!r} ({guild.id})"
-
-
 def _safe(text):
     text = "".join(c if c == "\n" or c.isprintable() else ascii(c)[1:-1] for c in text)
     return discord.utils.escape_markdown(text, ignore_links=False)
-
-
-def _lookup_value(key, value):
-    if key in ("official", "web"):
-        if value not in ("on", "off"):
-            raise SettingsError("켜짐 또는 꺼짐을 선택해 주세요.")
-        return value == "on"
-    if key == "daily":
-        if not re.fullmatch(r"[0-9]{1,3}", value):
-            raise SettingsError("하루 조회 한도는 0~100회로 지정해 주세요.")
-        return int(value)
-    return value
-
-
-def _display(value):
-    if type(value) is bool:
-        return "켜짐" if value else "꺼짐"
-    return str(value)
 
 
 class _ChannelRequest:
@@ -204,6 +126,14 @@ class OwnerAssistant:
     def __init__(self, cog):
         self.cog = cog
         self.bot = cog.bot
+        self.tools = {tool.key: tool for tool in TOOLS}
+        if len(self.tools) != len(TOOLS) or self.tools.keys() & {
+            "help",
+            "unclear",
+            "guilds",
+            "status",
+        }:
+            raise ValueError("설정 도구 이름이 중복됩니다.")
         self.menus = {}
         self._lock = asyncio.Lock()
 
@@ -306,7 +236,8 @@ class OwnerAssistant:
         intent = parse_intent(question)
         secret = _SECRET.search(text)
         if intent is None and not secret and not looks_like_setting(question):
-            return False
+            if not any(t.trigger and t.trigger(question) for t in self.tools.values()):
+                return False
         if message.attachments or not await self._owner(request):
             return True
         if secret or re.search(r"토큰|token", question, re.I):
@@ -330,6 +261,39 @@ class OwnerAssistant:
                 raise
         return True
 
+    def _guilds(self, ctx, scope, target):
+        if scope == "global":
+            return []
+        if scope == "id":
+            return [g for g in self.bot.guilds if str(g.id) == target]
+        if scope == "name":
+            return [g for g in self.bot.guilds if g.name == target]
+        return [ctx.guild] if ctx.guild else self.bot.guilds
+
+    async def _offers(self, ctx, scope, target):
+        guilds = [
+            g
+            for g in self._guilds(ctx, scope, target)
+            if not g.unavailable
+            and self.cog.voicechat.is_enabled(g)
+            and not await self.bot.cog_disabled_in_guild(self.cog, g)
+        ]
+        offers = {}
+        for tool in self.tools.values():
+            if not tool.ai:
+                continue
+            global_scope = scope == "global" or (
+                scope is None and (not ctx.guild or not tool.guild_command)
+            )
+            if global_scope and self._enabled(tool.global_command, None):
+                offers[tool.key] = tool
+            elif tool.guild_command and any(
+                self._enabled(tool.guild_command, g) or self._enabled(tool.off_command, g)
+                for g in guilds
+            ):
+                offers[tool.key] = tool
+        return offers
+
     async def _offer_ai(self, ctx, scope, target, question):
         if len(question) > MAX_TRANSCRIPT_CHARS:
             return await self._send(ctx, _HELP)
@@ -339,7 +303,12 @@ class OwnerAssistant:
             engine = await asyncio.to_thread(
                 build_engine, settings, self.cog._http, budget=self.cog._budget
             )
-            intent = await engine.interpret_setting(question, can_send=partial(self._owner, ctx))
+            tools = await self._offers(ctx, scope, target)
+            intent = await engine.interpret_setting(
+                question, tools=tools, can_send=partial(self._owner, ctx)
+            )
+            if intent.key in tools and self._tool(intent.key) is not tools[intent.key]:
+                raise SettingsError("설정 도구가 바뀌었어요. 다시 요청해 주세요.")
             if await self._owner(ctx):
                 await self._route(ctx, scope, target, intent)
 
@@ -364,13 +333,14 @@ class OwnerAssistant:
                 )
             return await self._send(ctx, help_text)
         if key == "guilds":
-            names = "\n".join(_name(g) for g in self.bot.guilds)
+            names = "\n".join(guild_name(g) for g in self.bot.guilds)
             return await self._send(ctx, names or "참여한 서버가 없어요.")
-        if key not in (*COMMANDS, *_CHOICES, *_LOOKUP, "status", "history"):
+        tool = None if key == "status" else self._tool(key)
+        if tool and not tool.guild_command:
             if scope not in (None, "global"):
                 raise SettingsError("서버별로 지정할 수 없는 설정이에요. 서버 이름을 빼고 다시 요청해 주세요.")
             return await self._preview(ctx, None, intent)
-        supports_global = key in GLOBAL_COMMANDS or key == "status"
+        supports_global = tool is None or bool(tool.global_command)
         if ctx.guild is not None and scope in (None, "guild"):
             return await self._preview(ctx, ctx.guild, intent)
         if scope == "global" or (key == "status" and scope is None):
@@ -378,12 +348,7 @@ class OwnerAssistant:
                 raise SettingsError("서버별 설정이에요. 서버를 지정해 주세요.")
             return await self._preview(ctx, None, intent)
 
-        guilds = self.bot.guilds
-        if scope == "id":
-            guilds = [g for g in guilds if str(g.id) == target]
-        elif scope == "name":
-            guilds = [g for g in guilds if g.name == target]
-        options = {str(g.id): g for g in guilds}
+        options = {str(g.id): g for g in self._guilds(ctx, scope, target)}
         if scope is None and supports_global:
             options = {"global": None, **options}
         if not options:
@@ -406,12 +371,24 @@ class OwnerAssistant:
         )
 
         async def choose():
+            if tool and self._tool(key) is not tool:
+                raise SettingsError("설정 도구가 바뀌었어요. 다시 요청해 주세요.")
             await self._preview(ctx, options[select.values[0]], intent)
 
         menu.add(select, choose)
         await self._send(ctx, "어느 범위의 설정을 볼까요? 선택만으로는 바뀌지 않아요.", menu)
 
-    async def _check(self, guild, intent):
+    def _enabled(self, name, guild):
+        cmd = self.bot.get_command(name) if name else None
+        return cmd is not None and all(c.is_enabled(guild) for c in (cmd, *cmd.parents))
+
+    def _tool(self, key):
+        tool = self.tools.get(key)
+        if tool is None:
+            raise SettingsError("이 설정 도구를 사용할 수 없어요.")
+        return tool
+
+    async def _check(self, guild, intent, tool):
         if guild is not None and (
             self.bot.get_guild(guild.id) is not guild
             or guild.unavailable
@@ -419,144 +396,72 @@ class OwnerAssistant:
             or not self.cog.voicechat.is_enabled(guild)
         ):
             raise SettingsError("이 서버에서 설정 도우미를 사용할 수 없어요.")
-        key = intent.key
-        if key in COMMANDS:
-            name = (COMMANDS if guild else GLOBAL_COMMANDS)[key]
-        else:
-            sub = "revoke" if key == "allowed" and intent.value == "off" else _VOICE_COMMANDS[key]
-            name = "voicechat " + sub
-        cmd = self.bot.get_command(name)
-        if cmd is None and key in _LOOKUP:
+        if self._tool(intent.key) is not tool:
+            raise SettingsError("설정 도구가 바뀌었어요. 새로 요청해 주세요.")
+        name = tool.guild_command if guild else tool.global_command
+        if not name or (intent.value is not None and tool.apply is None):
+            raise SettingsError("이 범위에서 지원하지 않는 요청이에요.")
+        if tool.off_command and intent.value == "off":
+            name = tool.off_command
+        if name == "voicechat lookup" and not self.bot.get_command(name):
             raise SettingsError("아직 이 봇에서 정보 조회 기능을 사용할 수 없어요.")
-        if cmd is None or not all(c.is_enabled(guild) for c in (cmd, *cmd.parents)):
+        if not self._enabled(name, guild):
             raise SettingsError("이 설정의 명령이 비활성화돼 있어요.")
 
-    async def _inspect(self, guild, intent):
-        await self._check(guild, intent)
-        key, value = intent.key, intent.value
-        if value and _SECRET.search(value):
+    async def _inspect(self, guild, intent, tool):
+        await self._check(guild, intent, tool)
+        if intent.value and _SECRET.search(intent.value):
             raise SettingsError("인증 정보는 설정 도우미에서 다룰 수 없어요.")
-        if key in COMMANDS:
-            current = await read_setting(self.bot, guild, key)
-            if (
-                key == "prefix"
-                and value
-                and not guild
-                and self.bot._prefix_cache._global_prefix_override
-            ):
-                raise SettingsError("실행 옵션으로 고정된 기본 접두사는 바꿀 수 없어요.")
-            try:
-                after = None if value is None else proposed_setting(key, value)
-            except ValueError as exc:
-                raise SettingsError(str(exc)) from None
-            return current, after, current
-        if key in _CHOICES:
-            if key == "allowed":
-                state = "on" if self.cog._is_allowed(guild.id) else "off"
-            else:
-                state = await self.cog.config.guild(guild).audience()
-            choices = _CHOICES[key]
-            if value is not None and value not in choices:
-                raise SettingsError("사용할 수 없는 설정값이에요.")
-            return choices[state], choices.get(value), state
-        if key == "history":
-            current = await self.cog.config.guild(guild).text_history()
-            before = f"{current['minutes']}분 · {current['pairs']}쌍"
-            after = None
-            if value is not None:
-                if not re.fullmatch(r"[0-9]{1,2},[0-9]{1,2}", value):
-                    raise SettingsError("대화 기록 시간을 분으로, 개수를 쌍으로 지정해 주세요.")
-                minutes, pairs = map(int, value.split(","))
-                if not valid_history_limits(minutes, pairs):
-                    raise SettingsError("지원하지 않는 기록 시간이나 개수예요.")
-                after = f"{minutes}분 · {pairs}쌍" if pairs else "텍스트 기록 끄기"
-            return before, after, current
-        if key in _LOOKUP:
-            from .lookup import read_lookup, validate_lookup
-
-            current = await read_lookup(self.cog, guild)
-            after = None
-            if value is not None:
-                new = _lookup_value(key, value)
-                try:
-                    validate_lookup({**current, key: new})
-                except ValueError:
-                    raise SettingsError("지원하지 않는 조회 설정값이에요.") from None
-                after = _display(new)
-            return _display(current[key]), after, current
-        return await inspect_instance(self.cog, intent)
+        return await tool.inspect(self.cog, guild, intent)
 
     async def _preview(self, ctx, guild, intent):
         key = intent.key
-        scope = "서버 " + _name(guild) if guild else "이 봇 전체"
-        if not guild and key in GLOBAL_COMMANDS:
-            scope = "봇 기본값 (서버별 설정 우선)"
+        scope = "서버 " + guild_name(guild) if guild else "이 봇 전체"
         if key == "status":
-            keys = (
-                (*COMMANDS, *_CHOICES, "history") if guild else (*GLOBAL_COMMANDS, "limit", "usd")
-            )
-            if guild and self.bot.get_command("voicechat lookup"):
-                keys += tuple(_LOOKUP)
             lines = [scope]
-            for item in keys:
+            for tool in self.tools.values():
+                name = tool.guild_command if guild else tool.global_command
+                if not tool.overview or not name or not self.bot.get_command(name):
+                    continue
                 try:
-                    current, _, _ = await self._inspect(guild, Intent(item))
+                    current, _, _ = await self._inspect(guild, Intent(tool.key), tool)
                 except SettingsError:
                     current = "사용 불가"
-                lines.append(f"{_LABEL[item]} · {current}")
+                lines.append(f"{tool.label} · {current}")
             lines.append("다른 설정은 ‘설정 도움말’로 확인하세요.")
             return await self._send(ctx, "\n".join(lines))
 
-        before, after, snapshot = await self._inspect(guild, intent)
+        tool = self._tool(key)
+        if not guild and tool.guild_command:
+            scope = "봇 기본값 (서버별 설정 우선)"
+        before, after, snapshot = await self._inspect(guild, intent, tool)
         if key in ("usage", "limit", "usd"):
             scope = "같은 예산 그룹의 모든 봇"
-        title = f"{scope} · {_LABEL[key]}"
-        if after is None:
+        title = f"{scope} · {tool.label}"
+        if intent.value is None or after is None:
             return await self._send(ctx, f"{title}\n{before}")
         menu = _Menu(self, ctx)
         menu.button(
-            "적용", partial(self._confirm, ctx, guild, intent, snapshot), discord.ButtonStyle.success
+            "적용",
+            partial(self._confirm, ctx, guild, intent, tool, snapshot),
+            discord.ButtonStyle.success,
         )
-        note = _NOTE.get(key, "")
+        note = tool.note
         await self._send(
             ctx, f"{title}\n현재 값\n{before}\n\n변경 후\n{after}\n\n{note}\n2분 안에 적용할까요?", menu
         )
 
-    async def _confirm(self, ctx, guild, intent, snapshot):
+    async def _confirm(self, ctx, guild, intent, tool, snapshot):
         from .voicechat import _finish_before_cancellation
 
-        _, _, latest = await self._inspect(guild, intent)
+        _, _, latest = await self._inspect(guild, intent, tool)
         if latest != snapshot:
             raise SettingsError("확인하는 동안 설정이 바뀌었어요. 현재 값을 보고 다시 요청해 주세요.")
-        await _finish_before_cancellation(self._apply(ctx, guild, intent, snapshot))
+        await _finish_before_cancellation(self._apply(ctx, guild, intent, tool, snapshot))
 
-    async def _apply(self, ctx, guild, intent, snapshot):
-        await self._check(guild, intent)
+    async def _apply(self, ctx, guild, intent, tool, snapshot):
+        await self._check(guild, intent, tool)
         if not await self._owner(ctx):
             return
-        key, value = intent.key, intent.value
-        if key in COMMANDS:
-            await write_setting(self.bot, guild, key, value)
-            scope = _name(guild) if guild else "봇 기본값"
-            message = f"{scope}의 {_LABEL[key]} 설정을 저장했어요. {proposed_setting(key, value)}"
-        elif key == "allowed":
-            message = await self.cog._set_allowed(
-                ctx, guild.id, value == "on", expected=snapshot == "on"
-            )
-        elif key == "audience":
-            message = await self.cog._set_audience(ctx, guild.id, value, expected=snapshot)
-        elif key == "history":
-            minutes, pairs = map(int, value.split(","))
-            message = await self.cog._set_history(ctx, guild.id, minutes, pairs, expected=snapshot)
-        elif key in _LOOKUP:
-            from .lookup import write_lookup
-
-            new = _lookup_value(key, value)
-            try:
-                await write_lookup(self.cog, guild, {key: new}, expected=snapshot)
-            except ValueError:
-                raise SettingsError("조회 설정을 저장할 수 없어요. 현재 값을 확인해 주세요.") from None
-            message = f"{_name(guild)}의 {_LABEL[key]} 설정을 저장했어요. {_display(new)}"
-        else:
-            message = await write_instance(self.cog, ctx, intent, snapshot)
+        message = await tool.apply(self.cog, ctx, guild, intent, snapshot)
         await self._send(ctx, message)
