@@ -43,6 +43,31 @@ def _effort_override(model, value):
     return {"model": model, "effort": value}
 
 
+def effort_options(model, override, direction):
+    """알려진 현재 단계와 요청 방향에 맞는 선택지만 보여 준다."""
+    levels = supported_efforts(model)
+    if not levels:
+        return f"{model}의 추론 수준은 모델 기본값만 사용할 수 있어요.", ()
+    current = effective_effort(model, override) or default_effort(model)
+    header = f"일반 채팅 · {model}\n현재 추론 수준 · {_effort_label(model, override)}"
+    if direction and current in levels:
+        index = levels.index(current)
+        if direction == "up":
+            options = levels[index + 1 :]
+            edge, verb = "높은", "올릴까요"
+        else:
+            options = levels[:index]
+            edge, verb = "낮은", "내릴까요"
+        if not options:
+            return f"{header}\n이미 가장 {edge} 단계예요.", ()
+    else:
+        options = levels if direction else ("default", *levels)
+        verb = "바꿀까요"
+        if direction:
+            header += "\n모델 기본값이 어느 단계인지 확인할 수 없어 지원하는 단계를 모두 보여 드려요."
+    return f"{header}\n어느 단계로 {verb}? 버튼을 누르거나 단계 이름만 보내 주세요.", options
+
+
 async def _inspect_chat(cog, intent):
     model = await asyncio.to_thread(read_chat_model, cog.directory)
     override = await cog.config.chat_effort_override()
@@ -52,7 +77,7 @@ async def _inspect_chat(cog, intent):
         current = f"{model}\n일반 채팅 추론 수준 · {level}"
         if choices:
             current += f"\n선택 가능 · 기본값 / {' / '.join(choices)}"
-        return current, None, None
+        return current, None, (model, override)
     new = _effort_override(model, intent.value)
     return f"{model} · {level}", _effort_label(model, new), (model, override)
 

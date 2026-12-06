@@ -53,7 +53,8 @@ _TOPICS = {
     "history": r"(?:텍스트 *(?:대화 *)?|대화 *)기록(?: *(?:한도|설정))?",
     "chat_model": (
         rf"{_FOLLOWUP}"
-        rf"(?:(?:{_CHAT}의? *)?(?:{_MODEL_EFFORT}|(?:무슨 *|어떤 *)?{_MODEL})"
+        rf"(?:(?:{_CHAT}(?:의|에서)? *)?(?:사용 *중인 *|쓰고 *있는 *)?"
+        rf"(?:{_MODEL_EFFORT}|(?:무슨 *|어떤 *)?{_MODEL})"
         rf"|{_CHAT}의? *{_EFFORT})"
     ),
     "allowed": r"(?:대화|보이스챗|VoiceChat)(?: *허용 *여부)?",
@@ -97,6 +98,18 @@ _CHAT_EFFORTS = {
     "최고": "max",
     "최대": "max",
 }
+_DM_LEVELS = {**_CHAT_EFFORTS, "높게": "high", "매우 높게": "xhigh", "낮게": "low"}
+_LEVEL = "|".join(sorted(_DM_LEVELS.keys() | set(_DM_LEVELS.values())))
+_DM_EFFORT = re.compile(
+    r"(?:(?:그럼|그러면) *)?"
+    rf"(?:(?:(?P<chat>{_CHAT})의? *)?(?:{_MODEL}의? *)?(?:[:：] *)?"
+    rf"(?:(?P<before>{_LEVEL}) *으?로 *)?{_EFFORT}(?:을|를|은|는)? *(?:[:：] *)?)?"
+    rf"(?:(?P<after>{_LEVEL})(?: *(?:이?나|또는|/) *(?P<other>{_LEVEL}))?(?: *으?로)? *)?"
+    r"(?:(?:(?:(?:좀|조금|한 *단계만?) *)?(?:더 *)?"
+    r"(?:(?P<up>올려|높여|더 *높게 *해|(?:올리|높이)자(?:고)?)"
+    r"|(?P<down>내려|낮춰|더 *낮게 *해|(?:내리|낮추)자(?:고)?))"
+    rf"|(?P<set>바꿔|(?:변경|설정|셋팅|세팅)해|바꾸자(?:고)?|해|되돌려|돌려)){_PLEASE})?"
+)
 _CONDITIONAL = re.compile(
     r"만약|가정하|다면|다고 *하면|(?:바꾸|바뀌|높이|낮추|올리|내리|켜|끄|쓰|되돌리|늘리|줄이|"
     r"(?:변경|설정|적용|사용|전환|허용|차단) *하|로 *하)(?:면|려면|게 *되면)"
@@ -290,6 +303,28 @@ def is_chat_effort_request(text: str) -> bool:
             word in _CHAT_EFFORTS.values() for word in re.findall(r"[a-z0-9_-]+", text.lower())
         )
     )
+
+
+def chat_effort_intent(text: str, *, recent: bool) -> Intent | None:
+    """오너 DM에서 채팅 추론만 바꾸는 문장을 읽는다. 직전 조회가 있어야 주어를 생략한다."""
+    sentence = text.strip().lower()
+    body = sentence.rstrip(" .!?。！？~")
+    if ("?" in sentence or "？" in sentence) and not body.endswith(
+        ("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요")
+    ):
+        return None
+    match = _DM_EFFORT.fullmatch(body)
+    if not match or not (match["chat"] or recent) or (match["before"] and match["after"]):
+        return None
+    level = match["before"] or match["after"]
+    if level and not match["other"]:
+        return Intent("chat_effort", _DM_LEVELS.get(level, level))
+    # '올려'나 '한 단계 내려'에서는 모델별로 지원하는 단계를 직접 고르게 한다.
+    if match["up"] or match["down"]:
+        return Intent("choose_effort", "up" if match["up"] else "down")
+    if match["other"] or (match["set"] and match["set"] != "해"):
+        return Intent("choose_effort")
+    return None
 
 
 def _lookup_setting(topic: str, rest: str) -> bool:
