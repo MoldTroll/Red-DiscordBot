@@ -5,6 +5,7 @@ import hashlib
 import logging
 import os
 import re
+import time
 import unicodedata
 from collections import deque
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from .services import (
     MAX_PCM_BYTES,
     MAX_TRANSCRIPT_CHARS,
     MAX_WAV_SECONDS,
+    TranscriptTooLong,
     Turn,
 )
 
@@ -29,6 +31,7 @@ STT_INTERVAL = 0.5
 STT_BACKOFF = 5
 CONNECT_TIMEOUT = 30
 PLAY_TIMEOUT = MAX_WAV_SECONDS + 15
+PLAY_CHECK_INTERVAL = 1
 
 
 class SessionError(Exception):
@@ -177,6 +180,10 @@ class _Session:
         self.next_stt = self.loop.time() + STT_INTERVAL
         try:
             text = (await self.services.stt.transcribe(recording.pcm)).strip()
+        except TranscriptTooLong:
+            # 일부만 잘라 쓰면 호출문으로 오인할 수 있다. 다음 발화의 수신은 유지한다.
+            log.info("Voice STT transcript discarded (over %d characters)", MAX_TRANSCRIPT_CHARS)
+            return
         except Exception:
             self.stt_backoff_until = self.loop.time() + STT_BACKOFF
             raise
@@ -215,13 +222,40 @@ class _Session:
         )
         if not await self.permitted():
             return
-        wav = await self.services.tts.synthesize(reply)
+        if hasattr(self.handle, "play_pcm") and hasattr(self.services.tts, "synthesize_stream"):
+            await self.stream_reply(reply)
+        else:
+            await self.play_reply(await self.services.tts.synthesize(reply))
+
+    async def stream_reply(self, reply):
+        async def receive_and_play():
+            started = time.monotonic()
+            async with self.services.tts.synthesize_stream(reply) as audio:
+                await self.play_reply(audio, started)
+
+        task = asyncio.create_task(receive_and_play())
+        try:
+            # 첫 블록 대기 중이나 재생 중에 권한을 잃으면 HTTP 수신과 재생을 함께 중단한다.
+            while not task.done():
+                done, _ = await asyncio.wait((task,), timeout=PLAY_CHECK_INTERVAL)
+                if not done and not await self.permitted():
+                    return
+            await task
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def play_reply(self, audio, started=None):
         if not await self.permitted():
             return
         self.playing = True
         try:
             async with asyncio.timeout(PLAY_TIMEOUT):
-                await self.handle.play_wav(wav)
+                if started is None or isinstance(audio, bytes):
+                    await self.handle.play_wav(audio)
+                else:
+                    await self.handle.play_pcm(audio, self.permitted, started)
         finally:
             self.playing = False
 
@@ -283,7 +317,13 @@ class SessionManager:
         )
         self.sessions[guild_id] = session
         session.runner = asyncio.create_task(session.run(self.connect_voice))
-        session.runner.add_done_callback(lambda _: self._begin_stop(guild_id, session))
+
+        def on_exit(_):
+            # 중지 요청에서 퇴장에 실패했으면 늦은 콜백이 재시도하지 않도록 한다.
+            if session.cleanup is None:
+                self._begin_stop(guild_id, session)
+
+        session.runner.add_done_callback(on_exit)
         try:
             await session.ready.wait()
         except asyncio.CancelledError:

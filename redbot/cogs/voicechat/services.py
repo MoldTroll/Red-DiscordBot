@@ -6,11 +6,13 @@ import json
 import re
 import sqlite3
 import wave
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
 
 import aiohttp
+from multidict import CIMultiDict
 from yarl import URL
 
 from . import budget as budget_store
@@ -23,6 +25,9 @@ MAX_OUTPUT_TOKENS = 200
 MAX_REPLY_CHARS = 160
 MAX_WAV_BYTES = 8 * 1024 * 1024
 MAX_WAV_SECONDS = 120
+PCM_TYPE = "application/vnd.redvoice.pcm-v1"
+PCM_RATE = 24_000
+MAX_PCM_BLOCK = 65_536
 TONES = ("neutral", "happy", "sad", "angry")
 _RESPONSES_URL = URL("https://api.openai.com/v1/responses")
 _REPLY_SCHEMA = {
@@ -35,6 +40,10 @@ _REPLY_SCHEMA = {
 
 class ServiceError(Exception):
     """사용자에게 표시할 수 있는 오류. 오류 메시지에서 인증 정보, 응답 본문, 전사 내용을 제외한다."""
+
+
+class TranscriptTooLong(ServiceError):
+    """워커가 정상 응답했지만 한 발화의 전사가 대화에 사용할 길이를 초과했다."""
 
 
 class _ConnectionNotEstablished(ServiceError):
@@ -113,18 +122,21 @@ def _json_object(data: bytes | str) -> dict:
     return value
 
 
-async def _request(
+@asynccontextmanager
+async def _response(
     session: aiohttp.ClientSession,
     method: str,
     url: URL,
     token: str,
     *,
     media_type: str | None = None,
-    max_bytes: int = 16 * 1024,
+    accept: tuple[str, ...] = (),
     timeout: int = 30,
     **kwargs: Any,
-) -> bytes:
-    headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
+) -> AsyncIterator[aiohttp.ClientResponse]:
+    headers = CIMultiDict({"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"})
+    for value in accept:
+        headers.add("Accept", value)
     if "data" in kwargs:
         headers["Content-Type"] = "audio/wav"
     try:
@@ -143,16 +155,57 @@ async def _request(
                 raise ServiceError("Unexpected service response type.")
             if response.headers.get("Content-Encoding", "identity").lower() != "identity":
                 raise ServiceError("Unexpected service response encoding.")
-            body = bytearray()
-            async for chunk in response.content.iter_chunked(32 * 1024):
-                if len(body) + len(chunk) > max_bytes:
-                    raise ServiceError("Service response exceeded its size limit.")
-                body.extend(chunk)
-            return bytes(body)
+            yield response
     except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError):
         raise _ConnectionNotEstablished("Service connection could not be established.") from None
     except (TimeoutError, aiohttp.ClientError):
         raise ServiceError("Service connection failed or timed out.") from None
+
+
+async def _body(response: aiohttp.ClientResponse, max_bytes: int) -> bytes:
+    body = bytearray()
+    async for chunk in response.content.iter_chunked(32 * 1024):
+        if len(chunk) + len(body) > max_bytes:
+            raise ServiceError("Service response exceeded its size limit.")
+        body.extend(chunk)
+    return bytes(body)
+
+
+async def _request(
+    session: aiohttp.ClientSession,
+    method: str,
+    url: URL,
+    token: str,
+    *,
+    max_bytes: int = 16 * 1024,
+    **kwargs: Any,
+) -> bytes:
+    async with _response(session, method, url, token, **kwargs) as response:
+        return await _body(response, max_bytes)
+
+
+async def _pcm_blocks(content: aiohttp.StreamReader) -> AsyncIterator[bytes]:
+    """길이와 끝 표시를 검사한다. 전송 중 연결이 끊겨도 정상 종료로 보지 않는다."""
+    audio_bytes = wire_bytes = 0
+    try:
+        while True:
+            size = int.from_bytes(await content.readexactly(4), "big")
+            wire_bytes += 4 + size
+            audio_bytes += size
+            if (
+                size % 2
+                or size > MAX_PCM_BLOCK
+                or wire_bytes > MAX_WAV_BYTES
+                or audio_bytes > PCM_RATE * 2 * MAX_WAV_SECONDS
+            ):
+                raise ServiceError("Invalid or oversized PCM stream.")
+            if size == 0:
+                if not audio_bytes or await content.read(1):
+                    raise ServiceError("Invalid PCM stream ending.")
+                return
+            yield await content.readexactly(size)
+    except asyncio.IncompleteReadError:
+        raise ServiceError("Truncated PCM stream.") from None
 
 
 def _wav(pcm: bytes) -> bytes:
@@ -213,8 +266,10 @@ class WorkerClient:
             data=_wav(pcm),
         )
         text = _json_object(data).get("text")
-        if not isinstance(text, str) or len(text) > MAX_TRANSCRIPT_CHARS:
-            raise ServiceError("Invalid or oversized transcription.")
+        if not isinstance(text, str):
+            raise ServiceError("Invalid transcription.")
+        if len(text) > MAX_TRANSCRIPT_CHARS:
+            raise TranscriptTooLong("Transcription exceeded the character limit.")
         return text.strip()
 
     async def synthesize(self, reply: Reply) -> bytes:
@@ -231,6 +286,30 @@ class WorkerClient:
         )
         _check_wav(data)
         return data
+
+    @asynccontextmanager
+    async def synthesize_stream(self, reply: Reply) -> AsyncIterator[bytes | AsyncIterator[bytes]]:
+        """한 번만 요청한다. 워커가 WAV로 응답하면 그 응답을 그대로 사용한다."""
+        _check_reply(reply)
+        async with _response(
+            self.session,
+            "POST",
+            self.base_url / "synthesize",
+            self._token,
+            # 초기 가속 워커는 첫 Accept 값만 비교하므로 PCM과 WAV를 별도 줄로 보낸다.
+            accept=(PCM_TYPE, "audio/wav;q=0.9"),
+            timeout=75,
+            json=asdict(reply),
+        ) as response:
+            if response.content_type == PCM_TYPE:
+                async with aclosing(_pcm_blocks(response.content)) as blocks:
+                    yield blocks
+            elif response.content_type == "audio/wav":
+                data = await _body(response, MAX_WAV_BYTES)
+                _check_wav(data)
+                yield data
+            else:
+                raise ServiceError("Unexpected service response type.")
 
 
 def _check_reply(reply: Reply) -> None:
