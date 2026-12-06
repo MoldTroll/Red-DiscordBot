@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 import stat
 import struct
 import threading
@@ -52,16 +53,25 @@ PCM_BLOCK_BYTES = 65536
 PCM_RATE = 24000
 
 
-@cache
-def piper_module():
+def _sibling_module(name):
     # Python 격리 모드에서도 모델 폴더나 작업 폴더를 모듈 검색 경로에 추가하지 않는다.
-    path = Path(__file__).resolve().with_name("piper_plus.py")
+    path = Path(__file__).resolve().with_name(name + ".py")
     if not path.is_file():
-        raise ValueError("설치 폴더에 piper_plus.py 파일이 필요합니다.")
-    spec = importlib.util.spec_from_file_location("piper_plus", path)
+        raise ValueError(f"설치 폴더에 {path.name} 파일이 필요합니다.")
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@cache
+def piper_module():
+    return _sibling_module("piper_plus")
+
+
+@cache
+def character_module():
+    return _sibling_module("voice_character")
 
 
 def positive_int(name, default):
@@ -112,8 +122,8 @@ class Config:
     @classmethod
     def from_env(cls):
         backend = os.environ.get("TTS_BACKEND", "clova").lower()
-        if backend not in {"clova", "qwen", "piper"}:
-            raise ValueError("TTS_BACKEND must be clova, qwen or piper")
+        if backend not in {"clova", "qwen", "qwen-character", "piper"}:
+            raise ValueError("TTS_BACKEND must be clova, qwen, qwen-character or piper")
         token = credential("VOICE_SERVICE_TOKEN")
         host = os.environ.get("VOICE_HOST", "127.0.0.1").strip()
         port = positive_int("VOICE_PORT", 8766)
@@ -130,6 +140,10 @@ class Config:
             speaker = os.environ.get("TTS_QWEN_SPEAKER", DEFAULT_QWEN_SPEAKER)
             if speaker not in QWEN_SPEAKERS:
                 raise ValueError("TTS_QWEN_SPEAKER에 Qwen3-TTS 기본 화자 이름을 지정하세요.")
+        elif backend == "qwen-character":
+            speaker = os.environ.get("TTS_QWEN_CHARACTER", "")
+            if not re.fullmatch("[0-9a-f]{32}", speaker):
+                raise ValueError("TTS_QWEN_CHARACTER에 저장한 캐릭터 ID를 지정하세요.")
         else:
             speaker = os.environ.get("TTS_PIPER_SPEAKER", "nangdok")
             if speaker not in piper_module().PIPER_SPEAKERS:
@@ -237,6 +251,8 @@ class ClovaBackend:
 
 QWEN_REPOSITORY = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 QWEN_REVISION = "0c0e3051f131929182e2c023b9537f8b1c68adfe"
+QWEN_BASE_REPOSITORY = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+QWEN_BASE_REVISION = "fd4b254389122332181a7c3db7f27e918eec64e3"
 QWEN_FILES = (
     "config.json",
     "generation_config.json",
@@ -252,6 +268,35 @@ QWEN_FILES = (
 )
 
 
+class QwenCacheError(RuntimeError):
+    pass
+
+
+def load_qwen_model(repository, revision, *, fast=False):
+    import torch
+    from huggingface_hub import constants, snapshot_download
+    from qwen_tts import Qwen3TTSModel
+
+    # 프로세서와 음성 토크나이저도 같은 커밋의 로컬 디렉터리에서 읽도록 한다.
+    snapshot = snapshot_download(
+        repo_id=repository,
+        revision=revision,
+        allow_patterns=list(QWEN_FILES),
+        local_files_only=constants.HF_HUB_OFFLINE,
+    )
+    if not all((Path(snapshot) / name).is_file() for name in QWEN_FILES):
+        raise QwenCacheError("Qwen 캐시가 불완전합니다. 고정 리비전의 파일을 다시 준비하세요.")
+    return Qwen3TTSModel.from_pretrained(
+        snapshot,
+        use_safetensors=True,
+        local_files_only=True,
+        trust_remote_code=False,
+        device_map="cuda:0",
+        dtype=torch.bfloat16,
+        attn_implementation="sdpa" if fast else "eager",
+    )
+
+
 class QwenBackend:
     # 선택 설치한 워커에서만 CUDA 그래프를 사용한다. 일반 설치의 HTTP 응답은 WAV다.
     stream = None
@@ -260,29 +305,8 @@ class QwenBackend:
         self.speaker = speaker
 
     def load(self, *, allow_fast=True):
-        import torch
-        from huggingface_hub import constants, snapshot_download
-        from qwen_tts import Qwen3TTSModel
-
-        # 프로세서와 음성 토크나이저도 같은 커밋의 로컬 디렉터리에서 읽도록 한다.
-        snapshot = snapshot_download(
-            repo_id=QWEN_REPOSITORY,
-            revision=QWEN_REVISION,
-            allow_patterns=list(QWEN_FILES),
-            local_files_only=constants.HF_HUB_OFFLINE,
-        )
-        if not all((Path(snapshot) / name).is_file() for name in QWEN_FILES):
-            raise RuntimeError("Qwen 캐시가 불완전합니다. 고정 리비전의 파일을 다시 준비하세요.")
         fast = allow_fast and Path(__file__).with_name("qwen-fast.enabled").is_file()
-        self.model = Qwen3TTSModel.from_pretrained(
-            snapshot,
-            use_safetensors=True,
-            local_files_only=True,
-            trust_remote_code=False,
-            device_map="cuda:0",
-            dtype=torch.bfloat16,
-            attn_implementation="sdpa" if fast else "eager",
-        )
+        self.model = load_qwen_model(QWEN_REPOSITORY, QWEN_REVISION, fast=fast)
         if fast:
             self._enable_fast()
 
@@ -344,11 +368,12 @@ class QwenBackend:
         waves, rate = self.model.generate_custom_voice(**self._prompt(text, tone))
         return pcm16_wav(self._pcm(waves[0], rate), rate)
 
+    def _chunks(self, **kwargs):
+        return self.model.generate_custom_voice_streaming(**kwargs)
+
     def _stream(self, text, tone):
         # 코덱 4프레임마다 약 320ms 분량을 생성한다. 요청 취소 시 생성기도 즉시 닫는다.
-        chunks = self.model.generate_custom_voice_streaming(
-            **self._prompt(text, tone), chunk_size=4
-        )
+        chunks = self._chunks(**self._prompt(text, tone), chunk_size=4)
         try:
             for samples, rate, _ in chunks:
                 if rate != PCM_RATE:
@@ -356,6 +381,58 @@ class QwenBackend:
                 yield self._pcm(samples, rate)
         finally:
             chunks.close()
+
+
+class QwenCharacterBackend(QwenBackend):
+    def load(self, *, allow_fast=True):
+        self.profile = character_module().load_profile(self.speaker)
+        expected = os.environ.get("REDVOICE_CHARACTER_TUNING")
+        if expected is not None and json.loads(expected) != [
+            self.profile["pitch"],
+            self.profile["speed"],
+        ]:
+            raise ValueError("시작 중에 캐릭터 설정이 바뀌었습니다. 다시 시작하세요.")
+        self.adjusted = self.profile["pitch"] != 0 or self.profile["speed"] != 1
+        self.fast = allow_fast and Path(__file__).with_name("qwen-fast.enabled").is_file()
+        self.model = load_qwen_model(QWEN_BASE_REPOSITORY, QWEN_BASE_REVISION, fast=self.fast)
+        # 검증한 원본의 샘플만 전달한다. 모델이 경로나 URL을 해석하거나 파일을 다시 열지 않는다.
+        self.clone_prompt = self.model.create_voice_clone_prompt(
+            ref_audio=self._reference_samples(self.profile["reference_bytes"]),
+            ref_text=self.profile["text"],
+            x_vector_only_mode=False,
+        )
+        if self.fast:
+            self._enable_fast()
+        # 음높이와 속도를 보정할 때는 블록 경계에서 소리가 끊기지 않도록 완성한 WAV를 보낸다.
+        if self.adjusted:
+            self.stream = None
+
+    @staticmethod
+    def _reference_samples(data):
+        import numpy as np
+
+        with wave.open(io.BytesIO(data), "rb") as wav:
+            samples = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+            return samples.astype(np.float32) / 32768, wav.getframerate()
+
+    def _prompt(self, text, tone):
+        prompt = dict(
+            text=text, language="Korean", voice_clone_prompt=self.clone_prompt, max_new_tokens=1024
+        )
+        # Base의 표준 복제 API에는 감정 지시가 없다. 가속 확장이 있을 때만 추가한다.
+        if self.fast and tone != "neutral":
+            prompt["instruct"] = QWEN_INSTRUCTIONS[tone]
+        return prompt
+
+    def synthesize(self, text, tone):
+        waves, rate = self.model.generate_voice_clone(**self._prompt(text, tone))
+        if rate != PCM_RATE:
+            raise ValueError("Invalid character sample rate")
+        data = pcm16_wav(self._pcm(waves[0], rate), rate)
+        return character_module().adjust_audio(data, self.profile) if self.adjusted else data
+
+    def _chunks(self, **kwargs):
+        return self.model.generate_voice_clone_streaming(**kwargs)
 
 
 def error(status, message, headers=None):
@@ -454,6 +531,8 @@ def create_app(config, backend=None):
                     backend = ClovaBackend(config, session)
                 elif config.backend == "qwen":
                     backend = QwenBackend(config.speaker)
+                elif config.backend == "qwen-character":
+                    backend = QwenCharacterBackend(config.speaker)
                 else:
                     backend = piper_module().PiperBackend(config.speaker)
             if config.backend != "clova":
@@ -514,7 +593,7 @@ def create_app(config, backend=None):
         requests.append(now)
         stream = None
         if (
-            config.backend == "qwen"
+            config.backend in {"qwen", "qwen-character"}
             and any(
                 media.lower() == PCM_MEDIA_TYPE
                 for line in request.headers.getall("Accept", ())
@@ -571,6 +650,8 @@ def main():
         config = Config.from_env()
         if args.check_config and config.backend == "piper":
             piper_module().check_assets()
+        if args.check_config and config.backend == "qwen-character":
+            character_module().load_profile(config.speaker)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     if args.check_config:

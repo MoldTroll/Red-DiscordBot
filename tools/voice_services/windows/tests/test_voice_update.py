@@ -37,6 +37,7 @@ class UpdateTests(unittest.TestCase):
                 "requirements-tts.txt": b"aiohttp==3.14.5\n",
                 "Install-VoiceTray.ps1": b"ignored",
                 "piper_plus.py": b"ignored",
+                "voice_character.py": b"character",
             }
         )
         self.protected = [
@@ -46,6 +47,7 @@ class UpdateTests(unittest.TestCase):
             "secrets/token",
             "cache/weights",
             "piper-plus/piper-plus.onnx",
+            "characters/voice/reference.wav",
             "native.dll",
         ]
         for name in self.protected + ["service_tts.py", "desktop/RedVoiceTTS.exe"]:
@@ -90,6 +92,22 @@ class UpdateTests(unittest.TestCase):
         )
         self.assertEqual((self.root / "service_tts.py").read_bytes(), b"new")
         self.assertFalse((self.root / "Install-VoiceTray.ps1").exists())
+        self.assertFalse((self.root / "voice_character.py").exists())
+
+    def test_local_requires_and_adds_character_worker(self):
+        (self.root / "voice-profile.txt").write_text("Local")
+        for file in ("requirements-tts-local.txt", "requirements-tts-piper.txt", "piper_plus.py"):
+            (self.root / file).write_bytes(b"same")
+            self.entries[file] = b"same"
+        character = self.entries.pop("voice_character.py")
+        with self.assertRaisesRegex(updater.Refused, "ARCHIVE"):
+            self.stage_bundle()
+        self.entries["voice_character.py"] = character
+        files = self.stage_bundle()
+        self.assertIn("voice_character.py", files)
+        self.assertEqual(self.apply(files), "ok")
+        self.assertEqual((self.root / "voice_character.py").read_bytes(), character)
+        self.assertEqual((self.root / "characters/voice/reference.wav").read_bytes(), b"old")
 
     def test_unsafe_members_and_collisions(self):
         link = zipfile.ZipInfo("desktop/link.dll")
@@ -110,6 +128,7 @@ class UpdateTests(unittest.TestCase):
             "desktop/.venv/x.dll",
             "desktop/key.txt",
             "voice-settings.json",
+            "characters/voice/reference.wav",
             "service_stt.py",
             link,
         ):

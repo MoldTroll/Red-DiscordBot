@@ -37,7 +37,17 @@ def main():
         settings = json.loads(Path("voice-settings.json").read_bytes())
         engine = settings["TTS_BACKEND"]
         key = f"TTS_{engine.upper()}_SPEAKER"
-        default = {"qwen": "Sohee", "piper": "nangdok"}[engine]
+        if engine == "qwen-character":
+            key = "TTS_QWEN_CHARACTER"
+            profile = json.loads(
+                (Path("characters") / settings[key] / "profile.json").read_bytes()
+            )
+            if json.loads(os.environ["REDVOICE_CHARACTER_TUNING"]) != [
+                profile["pitch"],
+                profile["speed"],
+            ]:
+                sys.exit(8)
+        default = {"qwen": "Sohee", "piper": "nangdok", "qwen-character": ""}[engine]
         expected = engine, settings.get(key, default)
         if (os.environ.get("TTS_BACKEND"), os.environ.get(key)) != expected:
             sys.exit(8)

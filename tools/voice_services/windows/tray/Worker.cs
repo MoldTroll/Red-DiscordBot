@@ -19,6 +19,8 @@ namespace RedVoiceTray
         internal readonly NativeJob Job;
 #if WINUI && STT
         internal string TracePipe { get; private set; }
+#elif WINUI && TTS
+        internal VoiceSummary Voice { get; private set; }
 #endif
         private readonly IPEndPoint endpoint;
         private readonly byte[] healthRequest;
@@ -38,7 +40,18 @@ namespace RedVoiceTray
             string token = Settings.ServiceToken(snapshot);
             int port = int.Parse(environment["VOICE_PORT"], System.Globalization.CultureInfo.InvariantCulture);
             IPAddress bind = Settings.BindAddress(environment["VOICE_HOST"]);
-            return Launch(dir, environment, token, port, bind);
+#if TTS
+            // 프로필이 시작 도중 교체되어도 워커와 트레이가 서로 다른 튜닝값을 사용하지 않게 한다.
+            var voice = VoiceSummary.From(snapshot.Values) ?? throw new SetupError("선택한 목소리를 확인하세요.");
+            if (voice.CharacterId != null)
+                environment["REDVOICE_CHARACTER_TUNING"] = System.Text.Json.JsonSerializer.Serialize(
+                    new[] { voice.Pitch, voice.Speed });
+#endif
+            var worker = Launch(dir, environment, token, port, bind);
+#if TTS
+            worker.Voice = voice;
+#endif
+            return worker;
         }
 #else
         internal static Worker Start()
@@ -191,7 +204,8 @@ namespace RedVoiceTray
             if (!string.IsNullOrEmpty(inherited))
             {
                 bool piper = string.Equals(inherited, "piper", StringComparison.OrdinalIgnoreCase);
-                if ((profile == "piper" && !piper) || (profile == "clova" && piper))
+                bool character = string.Equals(inherited, "qwen-character", StringComparison.OrdinalIgnoreCase);
+                if ((profile == "piper" && !piper) || (profile == "clova" && piper) || (profile != "local" && character))
                     throw new SetupError("TTS_BACKEND conflicts with the installed TTS profile");
                 return;
             }

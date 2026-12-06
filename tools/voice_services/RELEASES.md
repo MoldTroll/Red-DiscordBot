@@ -15,6 +15,8 @@ STT·TTS WinUI 앱은 [MoldTroll/Red-DiscordBot의 GitHub Releases](https://gith
 
 ## 빌드와 검토
 
+캐릭터 기능을 처음 배포하는 TTS 릴리스 노트에는 Local·Piper·CLOVA 모두 [한 번의 수동 교체](WINDOWS.md#새-버전-알림과-업데이트)가 필요하다고 안내하세요. 이전 업데이터는 `voice_character.py`가 들어 있는 ZIP을 거부합니다.
+
 Windows와 .NET 10 SDK가 필요합니다. 승인된 커밋을 새로 체크아웃한 저장소 루트에서 실행하세요. 아래는 x64 STT와 TTS를 함께 배포하는 예입니다.
 
 ```powershell

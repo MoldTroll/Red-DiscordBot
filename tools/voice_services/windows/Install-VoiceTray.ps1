@@ -92,6 +92,9 @@ $files += $manifests
 if ($winUI -and $role -eq 'STT') { $files += 'stt_diagnostics.py' }
 if (-not $WorkerSource) { $WorkerSource = $PSScriptRoot }
 $source = (Get-Item -LiteralPath $WorkerSource).FullName
+if ($WorkerProfile -eq 'Local' -and ($winUI -or (Test-Path -LiteralPath (Join-Path $source 'voice_character.py')))) {
+    $files += 'voice_character.py'
+}
 if ($WorkerProfile -eq 'Local' -and (Test-Path -LiteralPath (Join-Path $source 'piper_plus.py'))) {
     $files += 'piper_plus.py', 'requirements-tts-piper.txt'
 }

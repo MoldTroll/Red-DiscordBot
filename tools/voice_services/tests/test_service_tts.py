@@ -151,6 +151,33 @@ class ConfigTests(unittest.TestCase):
         with patch.dict(os.environ, {**self.files, "TTS_QWEN_SPEAKER": "invalid"}, clear=True):
             self.assertEqual(tts.Config.from_env().speaker, "vara")
 
+    def test_character_checks_local_profile_without_loading_gpu(self):
+        env = {
+            "TTS_BACKEND": "qwen-character",
+            "TTS_QWEN_SPEAKER": "invalid",
+            "VOICE_SERVICE_TOKEN_FILE": self.files["VOICE_SERVICE_TOKEN_FILE"],
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["service_tts.py", "--check-config"]),
+            patch.object(tts, "character_module") as module,
+            patch.object(tts, "load_qwen_model") as load,
+        ):
+            for invalid in ("", "../private-marker", "a" * 31, "A" * 32, "a" * 32 + "\n"):
+                os.environ["TTS_QWEN_CHARACTER"] = invalid
+                with self.assertRaisesRegex(ValueError, "TTS_QWEN_CHARACTER") as err:
+                    tts.Config.from_env()
+                self.assertNotIn("private-marker", str(err.exception))
+            module.assert_not_called()
+            os.environ["TTS_QWEN_CHARACTER"] = "0f" * 16
+            self.assertEqual(tts.Config.from_env().speaker, "0f" * 16)
+            check = module.return_value.load_profile
+            check.side_effect = ValueError("missing profile")
+            with self.assertRaisesRegex(SystemExit, "missing profile"):
+                tts.main()
+            check.assert_called_once_with("0f" * 16)
+            load.assert_not_called()
+
     def test_piper_checks_speakers_and_assets_without_loading_models(self):
         env = {
             "TTS_BACKEND": "piper",
@@ -266,6 +293,30 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 method.assert_called_once()
                 self.assertEqual(method.call_args.kwargs["speaker"], "Ono_Anna")
                 self.assertEqual(method.call_args.kwargs["language"], "Korean")
+
+    async def test_character_is_worker_wide_and_negotiates_stream_or_wav(self):
+        config = replace(self.config, backend="qwen-character", speaker="b" * 32)
+        with patch.object(tts, "QwenCharacterBackend") as factory:
+            client = await self.start_worker(config)
+        factory.assert_called_once_with(config.speaker)
+        backend = factory.return_value
+        backend.load.assert_called_once_with()
+        for key in ("instruct", "ref_audio", "character"):
+            async with client.post(
+                "/synthesize", json={**UTTERANCE, key: "override"}, headers=AUTH
+            ) as result:
+                self.assertEqual(result.status, 400)
+        backend.stream.return_value = [b"ab"]
+        async with client.post("/synthesize", json=UTTERANCE, headers=STREAM_AUTH) as result:
+            self.assertEqual(result.content_type, tts.PCM_MEDIA_TYPE)
+            self.assertEqual(await result.read(), b"\0\0\0\x02ab\0\0\0\0")
+        backend.stream = None
+        backend.synthesize.return_value = audio()
+        async with client.post("/synthesize", json=UTTERANCE, headers=STREAM_AUTH) as result:
+            self.assertEqual(result.content_type, "audio/wav")
+            self.assertEqual(await result.read(), audio())
+        backend.synthesize.assert_called_once_with(UTTERANCE["text"], "neutral")
+        self.assertFalse(self.calls)
 
     async def test_piper_returns_wav_even_when_stream_requested(self):
         config = replace(self.config, backend="piper", speaker="소라")
@@ -764,9 +815,107 @@ class LocalModelLoadingTests(unittest.TestCase):
             backend._enable_fast()
         self.assertIsNone(backend.stream)
 
+    def test_character_refuses_changed_tuning_before_loading_model(self):
+        module = Mock()
+        module.load_profile.return_value = {"pitch": -1, "speed": 1}
+        with (
+            patch.object(tts, "character_module", return_value=module),
+            patch.object(tts, "load_qwen_model") as load,
+            patch.dict(os.environ, REDVOICE_CHARACTER_TUNING="[-1,0.95]"),
+        ):
+            with self.assertRaisesRegex(ValueError, "캐릭터 설정"):
+                tts.QwenCharacterBackend("a" * 32).load()
+            load.assert_not_called()
+
 
 @unittest.skipUnless(importlib.util.find_spec("numpy"), "requires the optional local environment")
 class LocalWaveTests(unittest.TestCase):
+    def test_character_reuses_unmodified_reference_and_prompt(self):
+        import numpy as np
+
+        ref = tts.pcm16_wav(struct.pack("<2h", -32768, 16384), 24000)
+        module, model = Mock(), Mock()
+        module.load_profile.return_value = {
+            "text": "기준 대사",
+            "pitch": 0,
+            "speed": 1,
+            "reference_bytes": ref,
+        }
+        backend = tts.QwenCharacterBackend("a" * 32)
+        with (
+            patch.dict(os.environ, REDVOICE_CHARACTER_TUNING="[0,1]"),
+            patch.object(tts, "character_module", return_value=module),
+            patch.object(tts, "load_qwen_model", return_value=model) as load,
+        ):
+            backend.load(allow_fast=False)
+            load.assert_called_once_with(
+                "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+                "fd4b254389122332181a7c3db7f27e918eec64e3",
+                fast=False,
+            )
+            self.assertIsNone(backend.stream)
+            model.generate_voice_clone.return_value = ([[0]], 24000)
+            for tone in tts.QWEN_INSTRUCTIONS:
+                self.assertEqual(backend.synthesize("새 대사", tone), audio(frames=1))
+                model.generate_voice_clone.assert_called_with(
+                    text="새 대사",
+                    language="Korean",
+                    max_new_tokens=1024,
+                    voice_clone_prompt=model.create_voice_clone_prompt.return_value,
+                )
+            module.adjust_audio.assert_not_called()
+        module.load_profile.assert_called_once_with("a" * 32)
+        model.create_voice_clone_prompt.assert_called_once()
+        args = model.create_voice_clone_prompt.call_args.kwargs
+        self.assertEqual(args["ref_text"], "기준 대사")
+        self.assertFalse(args["x_vector_only_mode"])
+        samples, rate = args["ref_audio"]
+        self.assertEqual(rate, 24000)
+        np.testing.assert_array_equal(samples, np.array([-1, 0.5], dtype=np.float32))
+
+    def test_character_fast_stream_and_adjusted_wav(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "qwen-fast.enabled").touch()
+        model, module = Mock(), Mock()
+        model.generate_voice_clone.return_value = ([[0]], 24000)
+
+        def enable_fast(backend):
+            backend.stream = backend._stream
+
+        def generate(**kwargs):
+            yield [0], 24000, {}
+
+        model.generate_voice_clone_streaming.side_effect = generate
+        with (
+            patch.object(tts, "__file__", str(folder / "service_tts.py")),
+            patch.object(tts, "character_module", return_value=module),
+            patch.object(tts, "load_qwen_model", return_value=model),
+            patch.object(tts.QwenBackend, "_enable_fast", enable_fast),
+        ):
+            profile = {"pitch": 0, "speed": 1, "reference_bytes": audio(), "text": "기준 대사"}
+            module.load_profile.return_value = profile
+            backend = tts.QwenCharacterBackend("a" * 32)
+            backend.load()
+            self.assertEqual(list(backend.stream("새 대사", "sad")), [bytes(2)])
+            model.generate_voice_clone_streaming.assert_called_once_with(
+                text="새 대사",
+                language="Korean",
+                chunk_size=4,
+                max_new_tokens=1024,
+                voice_clone_prompt=model.create_voice_clone_prompt.return_value,
+                instruct=tts.QWEN_INSTRUCTIONS["sad"],
+            )
+            for adjustment in ({"pitch": -1}, {"speed": 0.95}):
+                module.load_profile.return_value = {**profile, **adjustment}
+                backend = tts.QwenCharacterBackend("b" * 32)
+                backend.load()
+                self.assertIsNone(backend.stream)
+                self.assertEqual(
+                    backend.synthesize("새 대사", "neutral"), module.adjust_audio.return_value
+                )
+                self.assertNotIn("instruct", model.generate_voice_clone.call_args.kwargs)
+                module.adjust_audio.assert_called_with(audio(frames=1), {**profile, **adjustment})
+
     def test_qwen_stream_converts_and_closes_model_generator_on_cancel(self):
         backend = tts.QwenBackend()
         backend.model = Mock()

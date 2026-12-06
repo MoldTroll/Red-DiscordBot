@@ -88,7 +88,7 @@ def _workers(root, role):
             return core | WHISPER, base | NATIVE, profile == "whispercppvulkan"
     elif role == "TTS" and profile in ("local", "piper", "clova"):
         core = {"service_tts.py", "requirements-tts.txt"}
-        local = {"requirements-tts-local.txt"}
+        local = {"requirements-tts-local.txt", "voice_character.py"}
         if profile == "local":
             core |= local
         if profile in ("local", "piper"):
@@ -252,7 +252,8 @@ def _stage(args, stage):
             raise Refused("INSTALL")
     for name in files:
         target = root / name
-        if name in workers or os.path.lexists(target):
+        # 캐릭터 기능 이전의 Local 설치본에는 이 모듈이 없다.
+        if (name in workers and name != "voice_character.py") or os.path.lexists(target):
             _plain(target)
         # 설치된 프로필의 의존성이 달라지면 pip 실행 없이 수동 설치에 맡긴다.
         if name.startswith("requirements-") and _requirements(target) != _requirements(

@@ -226,3 +226,5 @@ bh_unicode_properties.cache
 # https://packagecontrol.io/packages/sublime-github
 GitHub.sublime-settings
 
+# 로컬에서 생성한 캐릭터 음성과 대사
+/tools/voice_services/characters/

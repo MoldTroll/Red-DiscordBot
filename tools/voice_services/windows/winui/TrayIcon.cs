@@ -76,6 +76,8 @@ internal sealed class TrayIcon : IDisposable
         string tip = $"Red {Tray.Role} · {DebugLabel(value)} · {value.Message}";
 #else
         string tip = $"Red {Tray.Role} · {value.Message}";
+        if (value.State == "ready" && value.Voice != null)
+            tip += " · " + SettingsWindow.VoiceLabel(value.Voice);
 #endif
         if (tip.Length > 127) tip = tip[..127];
         bool changed = tip != data.Tip;

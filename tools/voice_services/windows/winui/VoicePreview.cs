@@ -14,7 +14,7 @@ internal sealed partial class SettingsWindow
     private static readonly (string Key, string Label)[] Tones =
         [("neutral", "기본"), ("happy", "기쁨"), ("sad", "슬픔"), ("angry", "분노")];
     private int previewTone;
-    private bool? previewPiper;
+    private string previewBackend;
     private string previewSpeaker;
     private MediaPlayer player;
     private MediaSource media;
@@ -76,7 +76,7 @@ internal sealed partial class SettingsWindow
         AutomationProperties.SetName(open, "목소리 미리듣기");
         open.Click += (_, _) =>
         {
-            previewPiper = piper;
+            previewBackend = piper ? "piper" : "qwen";
             previewSpeaker = edits[SpeakerKey(piper)];
             SelectPage(3);
         };
@@ -86,30 +86,165 @@ internal sealed partial class SettingsWindow
         Hint(card, "저장 후 재시작하면 이 워커를 쓰는 모든 봇의 목소리가 바뀝니다. 감정은 봇이 답변마다 정합니다.");
     }
 
+    private static string Tuning(double? pitch, double? speed) =>
+        FormattableString.Invariant($"음높이 {(pitch > 0 ? "+" : "")}{pitch}반음 · 속도 {speed}배");
+
+    internal static string VoiceLabel(VoiceSummary voice) => voice?.Backend switch
+    {
+        "qwen-character" => $"Qwen3-TTS 캐릭터 {voice.CharacterId[..8]} · {Tuning(voice.Pitch, voice.Speed)}",
+        "qwen" => "Qwen3-TTS · " + DisplayName(voice.Speaker),
+        "piper" => "Piper Plus · " + DisplayName(voice.Speaker),
+        "clova" => "CLOVA Voice · " + voice.Speaker,
+        _ => "목소리 확인 필요"
+    };
+
+    private TextBlock runningVoice, savedVoice, editingVoice;
+
+    private void VoiceStatus(StackPanel card)
+    {
+        var rows = new StackPanel { Spacing = 6 };
+        rows.Children.Add(runningVoice = Text("", 15, true));
+        rows.Children.Add(savedVoice = Text(""));
+        rows.Children.Add(editingVoice = Text(""));
+        card.Children.Add(rows);
+        UpdateVoices();
+    }
+
+    private void UpdateVoices()
+    {
+        if (PageIndex != 0 || runningVoice == null) return;
+        static void Show(TextBlock line, string label, VoiceSummary voice)
+        {
+            line.Text = label + " · " + VoiceLabel(voice);
+            ToolTipService.SetToolTip(line, voice?.CharacterId);
+        }
+
+        var stored = latest == null ? null : VoiceSummary.From(latest.Values);
+        bool applied = current?.State == "ready" && current.Revision == latest?.Revision &&
+            stored != null && stored == current.Voice;
+        if (current?.State is "ready" or "starting")
+        {
+            string label = applied ? "실행 중 · 저장됨" : current.State == "ready" ? "실행 중" : "시작 중";
+            Show(runningVoice, label, current.Voice);
+        }
+        else
+        {
+            runningVoice.Text = current?.State == "stopped" ? "서비스 중지됨" :
+                current == null ? "목소리 확인 중" : "실행 중인 목소리를 확인할 수 없습니다.";
+            ToolTipService.SetToolTip(runningVoice, null);
+        }
+        savedVoice.Visibility = applied ? Visibility.Collapsed : Visibility.Visible;
+        if (!applied)
+            Show(savedVoice, current?.State == "ready" && latest != null && current.Revision != latest.Revision
+                ? "저장됨 · 재시작 대기" : "저장됨", stored);
+        editingVoice.Visibility = Dirty ? Visibility.Visible : Visibility.Collapsed;
+        if (Dirty) Show(editingVoice, "편집 중 · 미저장", VoiceSummary.From(edits));
+    }
+
+    private static void DescribeCharacter(StackPanel card, CharacterInfo info)
+    {
+        card.Children.Add(Text(info.Description));
+        Hint(card, $"새 대사에 적용 · {Tuning(info.Pitch, info.Speed)}\n캐릭터 ID · {info.Id}");
+    }
+
+    private void CharacterPicker(StackPanel card)
+    {
+        string id = edits["TTS_QWEN_CHARACTER"];
+        if (id.Length > 0)
+        {
+            try { DescribeCharacter(card, Character.Read(id)); }
+            catch (Exception) { Hint(card, "캐릭터를 읽을 수 없습니다. 다른 목소리를 선택하세요."); }
+        }
+        var open = new Button { Content = "캐릭터 선택 및 미리듣기" };
+        open.Click += (_, _) =>
+        {
+            previewBackend = "qwen-character";
+            previewSpeaker = id;
+            SelectPage(3);
+        };
+        card.Children.Add(open);
+        Hint(card, "저장 후 재시작하면 이 워커를 쓰는 모든 봇이 선택한 캐릭터로 말합니다.");
+    }
+
+    private void PreviewCharacter(StackPanel card)
+    {
+        CharacterInfo[] profiles;
+        try { profiles = Character.List().ToArray(); }
+        catch (Exception) { Hint(card, "캐릭터 폴더의 접근 권한을 확인하세요."); return; }
+        if (profiles.Length == 0)
+        {
+            Hint(card, "저장한 캐릭터가 없습니다. RedVoice MCP를 연결한 뒤 원하는 목소리를 설명해 주세요.");
+            return;
+        }
+        var info = profiles.FirstOrDefault(p => p.Id == previewSpeaker)
+            ?? profiles.FirstOrDefault(p => p.Id == edits["TTS_QWEN_CHARACTER"]) ?? profiles[0];
+        var picker = new ComboBox
+        {
+            Header = "저장한 캐릭터", HorizontalAlignment = HorizontalAlignment.Stretch,
+            ItemsSource = profiles.Select(p => $"{p.Id[..8]} · " +
+                (p.Description.Length > 24 ? p.Description[..24] + "…" : p.Description)).ToArray(),
+            SelectedIndex = Array.IndexOf(profiles, info)
+        };
+        picker.SelectionChanged += (_, _) =>
+        {
+            if (picker.SelectedIndex < 0) return;
+            previewSpeaker = profiles[picker.SelectedIndex].Id;
+            DispatcherQueue.TryEnqueue(Render);
+        };
+        card.Children.Add(picker);
+        DescribeCharacter(card, info);
+        card.Children.Add(Text($"“{info.Text}”", 16, true));
+        var play = new Button { Content = "미리듣기" };
+        play.Click += (_, _) =>
+        {
+            if (player != null) { StopPreview(); return; }
+            play.Content = "재생 중지";
+            resetPlayback = () => play.Content = "미리듣기";
+            PlaySample(() => File.OpenRead(Character.Read(info.Id).Preview));
+        };
+        card.Children.Add(play);
+        Hint(card, "이 PC에서만 샘플을 재생합니다. 봇의 실제 답변은 문장에 따라 억양이 달라집니다.");
+        bool same = edits["TTS_BACKEND"] == "qwen-character" && edits["TTS_QWEN_CHARACTER"] == info.Id;
+        var select = new Button { Content = same ? "이미 선택한 목소리" : "이 캐릭터 선택", IsEnabled = !same };
+        select.Click += (_, _) =>
+        {
+            Edit("TTS_BACKEND", "qwen-character");
+            Edit("TTS_QWEN_CHARACTER", info.Id);
+            SelectPage(0);
+        };
+        card.Children.Add(select);
+        Hint(card, "선택 후 음성 합성에서 저장 후 재시작을 눌러야 모든 봇에 적용됩니다.");
+    }
+
     private void Preview(StackPanel card)
     {
-        bool piper = !Settings.SupportsQwen || (previewPiper ?? edits["TTS_BACKEND"] == "piper");
-        string backend = piper ? "piper" : "qwen";
-        string key = SpeakerKey(piper);
-        var names = piper ? Settings.PiperSpeakers : Settings.QwenSpeakers;
-        if (!names.Contains(previewSpeaker)) previewSpeaker = edits[key];
-        if (!names.Contains(previewSpeaker)) previewSpeaker = names[0];
         card.Spacing = 12;
+        string backend = "piper";
         if (Settings.SupportsQwen)
         {
+            string[] backends = ["qwen", "qwen-character", "piper"];
+            int index = Math.Max(0, Array.IndexOf(backends, previewBackend ?? edits["TTS_BACKEND"]));
+            backend = backends[index];
             var model = new ComboBox
             {
-                ItemsSource = new[] { "Qwen3-TTS · GPU", "Piper Plus · CPU" },
-                SelectedIndex = piper ? 1 : 0
+                ItemsSource = new[] { "Qwen3-TTS · GPU", "Qwen3-TTS 캐릭터 · GPU", "Piper Plus · CPU" },
+                SelectedIndex = index
             };
             AutomationProperties.SetName(model, "미리듣기 모델");
             card.Children.Add(model);
             model.SelectionChanged += (_, _) =>
             {
-                previewPiper = model.SelectedIndex == 1;
+                if (model.SelectedIndex < 0) return;
+                previewBackend = backends[model.SelectedIndex];
                 DispatcherQueue.TryEnqueue(Render);
             };
         }
+        if (backend == "qwen-character") { PreviewCharacter(card); return; }
+        bool piper = backend == "piper";
+        string key = SpeakerKey(piper);
+        var names = piper ? Settings.PiperSpeakers : Settings.QwenSpeakers;
+        if (!names.Contains(previewSpeaker)) previewSpeaker = edits[key];
+        if (!names.Contains(previewSpeaker)) previewSpeaker = names[0];
         if (piper && !Settings.PiperReady)
         {
             PiperNotice(card);
@@ -185,7 +320,9 @@ internal sealed partial class SettingsWindow
                     glyph.Glyph = "\uE768";
                     AutomationProperties.SetName(button, label + " 미리듣기");
                 };
-                PlaySample(piper, name, Tones[previewTone].Key);
+                string file = $"{name}-{Tones[previewTone].Key}.wav";
+                PlaySample(() => piper ? File.OpenRead(Path.Combine(Tray.DirectoryPath, "piper-plus", "previews", file))
+                    : typeof(SettingsWindow).Assembly.GetManifestResourceStream("Preview." + file));
             };
             Grid.SetRow(button, index / 3);
             Grid.SetColumn(button, index % 3);
@@ -206,16 +343,13 @@ internal sealed partial class SettingsWindow
         if (piper) PiperNotice(card);
     }
 
-    private void PlaySample(bool piper, string name, string tone)
+    private void PlaySample(Func<Stream> open)
     {
         // 정해진 로컬 샘플만 읽는다. 워커, 토큰, Discord에 접근하지 않는다.
         const string failure = "샘플을 재생할 수 없습니다. 오디오 출력 장치와 설치 파일을 확인하세요.";
         try
         {
-            string file = $"{name}-{tone}.wav";
-            Stream data = piper ? File.OpenRead(Path.Combine(Tray.DirectoryPath, "piper-plus", "previews", file))
-                : typeof(SettingsWindow).Assembly.GetManifestResourceStream("Preview." + file);
-            sample = data.AsRandomAccessStream();
+            sample = open().AsRandomAccessStream();
             media = MediaSource.CreateFromStream(sample, "audio/wav");
             player = new MediaPlayer();
             player.CommandManager.IsEnabled = false;

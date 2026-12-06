@@ -27,6 +27,7 @@ internal sealed partial class SettingsWindow : Window
     private readonly TextBlock detail = Text("", 13);
     private readonly Border dot = new() { Width = 10, Height = 10, CornerRadius = new(5) };
     private readonly TextBlock feedback = Text("", 13);
+    private readonly TextBlock conflict = Text("", 13);
     private readonly Button toggle = new();
     private readonly Button restart = new();
 #if STT
@@ -43,8 +44,9 @@ internal sealed partial class SettingsWindow : Window
     private readonly nint handle;
     private Dictionary<string, string> edits = new();
     private Snapshot saved;
+    private Snapshot latest;
     private Result current;
-    private bool busy, polling, closing;
+    private bool busy, polling, closing, picking;
     private int generation;
 
     private static Brush Resource(string name) => (Brush)Application.Current.Resources[name];
@@ -102,6 +104,7 @@ internal sealed partial class SettingsWindow : Window
             if (exit.WaitOne(0)) { Act("exit"); return; }
             if (show.WaitOne(0)) Open();
             UpdateTick();
+            if (!busy && !picking) SyncSettings();
             if (busy || polling) return;
             polling = true;
             int expected = generation;
@@ -118,6 +121,7 @@ internal sealed partial class SettingsWindow : Window
 
     internal void Open()
     {
+        if (!busy && !picking) SyncSettings();
         AppWindow.Show();
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } frame)
             frame.Restore();
@@ -197,6 +201,8 @@ internal sealed partial class SettingsWindow : Window
         };
         Grid.SetRow(footer, 1);
         pane.Children.Add(footer);
+        conflict.Foreground = Resource("SystemFillColorCautionBrush");
+        footer.Children.Add(conflict);
         footer.Children.Add(feedback);
         var buttons = Row(reload, save, apply);
         buttons.HorizontalAlignment = HorizontalAlignment.Right;
@@ -206,13 +212,23 @@ internal sealed partial class SettingsWindow : Window
         {
             if (Dirty)
             {
+                bool changed = ExternalChange;
                 var prompt = new ContentDialog
                 {
                     XamlRoot = layout.XamlRoot, Title = "저장한 설정을 다시 읽을까요?",
-                    Content = "이 창에서 편집한 내용은 사라집니다.",
-                    CloseButtonText = "계속 편집", PrimaryButtonText = "다시 읽기"
+                    Content = changed
+                        ? "내가 바꾼 항목은 이 창의 값을 쓰고 나머지는 최신 저장값을 불러옵니다." +
+                            (SpeechInput ? "" : " 목소리를 바꾼 경우 합성 방식도 함께 유지합니다.") +
+                            " 저장 전에 결과를 확인하세요."
+                        : "이 창에서 편집한 내용은 사라집니다.",
+                    CloseButtonText = "취소", PrimaryButtonText = changed ? "내 편집 유지" : "편집 버리기",
+                    SecondaryButtonText = changed ? "편집 버리기" : "",
+                    DefaultButton = changed ? ContentDialogButton.Primary : ContentDialogButton.Close
                 };
-                if (await prompt.ShowAsync() != ContentDialogResult.Primary) return;
+                var choice = await prompt.ShowAsync();
+                if (choice == ContentDialogResult.None) return;
+                Read(keepEdits: changed && choice == ContentDialogResult.Primary);
+                return;
             }
             Read();
         };
@@ -222,6 +238,7 @@ internal sealed partial class SettingsWindow : Window
 
     private bool Running => current?.State is "ready" or "starting" || !string.IsNullOrEmpty(current?.Revision);
     private bool Dirty => saved != null && edits.Any(pair => saved.Values[pair.Key] != pair.Value);
+    private bool ExternalChange => latest != null && latest.Revision != saved?.Revision;
 
     private void Update(Result value)
     {
@@ -237,11 +254,7 @@ internal sealed partial class SettingsWindow : Window
             _ => ("확인 필요", "SystemFillColorCriticalBrush")
         };
         dot.Background = Resource(brush);
-        detail.Text = value.State == "ready" && saved != null
-            ? value.Revision == saved.Revision
-                ? saved.Values["VOICE_HOST"] + " · " + saved.Values["VOICE_PORT"]
-                : "실행 중인 설정과 이 창의 설정이 다릅니다."
-            : value.Message;
+        UpdateDetails();
         toggle.Content = Row(Glyph(Running ? "\uE71A" : "\uE768"), Text(Running ? "중지" : "시작"));
 #if STT
         debugState.Text = TrayIcon.DebugLabel(value);
@@ -254,6 +267,19 @@ internal sealed partial class SettingsWindow : Window
 #endif
     }
 
+    private void UpdateDetails()
+    {
+        detail.Text = current?.State == "ready" && latest != null
+            ? current.Revision == latest.Revision
+                ? latest.Values["VOICE_HOST"] + " · " + latest.Values["VOICE_PORT"]
+                : SpeechInput ? "실행 중인 설정과 이 창의 설정이 다릅니다. 다시 읽기로 확인하세요."
+                    : "저장한 설정은 재시작 후 적용됩니다."
+            : current?.Message ?? "";
+#if TTS
+        UpdateVoices();
+#endif
+    }
+
     private void Notice(string text, bool error = false)
     {
         feedback.Text = text;
@@ -263,7 +289,10 @@ internal sealed partial class SettingsWindow : Window
     private void Buttons()
     {
         toggle.IsEnabled = restart.IsEnabled = reload.IsEnabled = !busy;
-        save.IsEnabled = apply.IsEnabled = saved != null && !busy;
+        save.IsEnabled = apply.IsEnabled = latest != null && !ExternalChange && !busy;
+        conflict.Text = latest == null ? "저장한 설정을 읽을 수 없습니다. 파일과 접근 권한을 확인하세요."
+            : ExternalChange ? "외부에서 설정을 저장했습니다. ‘다시 읽기’에서 내 편집을 유지하거나 버릴 수 있습니다." : "";
+        conflict.Visibility = conflict.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
 #if STT
         debugToggle.IsEnabled = !busy && (current?.State == "ready" || CanStopDebug);
 #endif
@@ -327,19 +356,75 @@ internal sealed partial class SettingsWindow : Window
         finally { busy = false; Buttons(); }
     }
 
-    private void Load(Snapshot value)
+    private Dictionary<string, string> Changes()
     {
-        saved = value;
-        edits = new(value.Values);
-        current = null;
+        var before = new Dictionary<string, string>(saved.Values);
+        if (SpeechInput && before["STT_BACKEND"] != edits["STT_BACKEND"])
+            Settings.SwapModels(before, edits["STT_BACKEND"]);
+        return edits.Where(pair => before[pair.Key] != pair.Value).ToDictionary();
+    }
+
+    private void Load(Snapshot value, bool keepEdits = false)
+    {
+        var next = new Dictionary<string, string>(value.Values);
+        if (keepEdits)
+        {
+            var changes = Changes();
+#if TTS
+            // 합성 방식과 선택한 화자는 한 쌍이다. 병합 중 다른 엔진의 화자로 바뀌지 않게 한다.
+            string key = edits["TTS_BACKEND"] switch
+            {
+                "qwen-character" => "TTS_QWEN_CHARACTER",
+                "qwen" => "TTS_QWEN_SPEAKER",
+                "piper" => "TTS_PIPER_SPEAKER",
+                _ => "CLOVA_SPEAKER"
+            };
+            if (changes.ContainsKey(key) || changes.ContainsKey("TTS_BACKEND"))
+            {
+                next["TTS_BACKEND"] = edits["TTS_BACKEND"];
+                next[key] = edits[key];
+            }
+#endif
+            foreach (var pair in changes) next[pair.Key] = pair.Value;
+        }
+        saved = latest = value;
+        edits = next;
+#if TTS
+        previewBackend = previewSpeaker = null;
+#endif
         UpdatePreviewPage();
         Render();
+        UpdateDetails();
         Buttons();
     }
 
-    private void Read()
+    // 워커 재시작 없이 저장만 할 수도 있으므로 상태 응답과 독립적으로 비교한다.
+    private void SyncSettings()
     {
-        try { Load(Settings.Read()); Notice(""); }
+        if (SpeechInput) return;
+        Snapshot disk;
+        try { disk = Settings.Read(latest); }
+        catch (Exception) { disk = null; }
+        if (disk != null && disk.Revision != saved?.Revision && !Dirty)
+        {
+            Load(disk);
+            Notice("외부에서 저장한 설정을 불러왔습니다.");
+        }
+        else if (disk != latest)
+        {
+            latest = disk;
+            UpdateDetails();
+            Buttons();
+        }
+    }
+
+    private void Read(bool keepEdits = false)
+    {
+        try
+        {
+            Load(Settings.Read(), keepEdits);
+            Notice(Dirty ? "내 편집을 유지했습니다. 저장할 내용을 확인하세요." : "");
+        }
         catch (SetupError error) { Notice(error.Message, true); }
         catch (Exception) { Notice("설정 파일과 설치 폴더의 접근 권한을 확인하세요.", true); }
         Buttons();
@@ -349,22 +434,29 @@ internal sealed partial class SettingsWindow : Window
     {
         try
         {
-            var before = new Dictionary<string, string>(saved.Values);
-            if (SpeechInput && before["STT_BACKEND"] != edits["STT_BACKEND"])
-                Settings.SwapModels(before, edits["STT_BACKEND"]);
-            var patch = edits.Where(pair => before[pair.Key] != pair.Value).ToDictionary();
-            Load(Settings.Apply(saved.Revision, patch));
-            Notice("저장했습니다. 서비스를 다시 시작하면 적용됩니다.");
+            Load(Settings.Apply(saved.Revision, Changes()));
+            Notice("저장했습니다.");
             if (restartWorker) Act("restart");
         }
         catch (SetupError error) { Notice(error.Message, true); }
         catch (Exception) { Notice("설정을 저장할 수 없습니다. 폴더의 쓰기 권한을 확인하세요.", true); }
     }
 
-    private void Edit(string key, string value)
+    private void Edit(string key, string value, bool textChanging = false)
     {
+        if (edits[key] == value) return;
+        bool wasDirty = Dirty;
         edits[key] = value;
-        Notice(Dirty ? "저장하지 않은 변경 사항이 있습니다." : "");
+        void ShowEdit()
+        {
+#if TTS
+            if (!textChanging || wasDirty != Dirty) UpdateVoices();
+#endif
+            Notice(Dirty ? "저장하지 않은 변경 사항이 있습니다." : "");
+        }
+        // 입력은 외부 변경 감지보다 먼저 기록하고, 화면은 텍스트 입력 이벤트가 끝난 뒤 갱신한다.
+        if (textChanging) DispatcherQueue.TryEnqueue(ShowEdit);
+        else ShowEdit();
     }
 
     private StackPanel Card()
@@ -389,7 +481,7 @@ internal sealed partial class SettingsWindow : Window
     private TextBox Field(StackPanel card, string key, string title, bool locked = false)
     {
         var box = new TextBox { Header = title, Text = edits[key], IsReadOnly = locked };
-        box.TextChanged += (_, _) => { if (box.IsLoaded) Edit(key, box.Text); };
+        box.TextChanging += (_, _) => Edit(key, box.Text, textChanging: true);
         card.Children.Add(box);
         return box;
     }
@@ -411,6 +503,7 @@ internal sealed partial class SettingsWindow : Window
         card.Children.Add(grid);
         button.Click += async (_, _) =>
         {
+            picking = true;
             try
             {
                 string path;
@@ -431,6 +524,7 @@ internal sealed partial class SettingsWindow : Window
                 if (path != null) box.Text = path;
             }
             catch (Exception) { Notice("선택 창을 열 수 없습니다. 경로를 직접 입력하세요.", true); }
+            finally { picking = false; }
         };
     }
 
@@ -559,9 +653,12 @@ internal sealed partial class SettingsWindow : Window
 
     private void Synthesis(StackPanel card)
     {
+#if TTS
+        VoiceStatus(card);
+#endif
         if (Settings.SupportsQwen)
-            Choice(card, "TTS_BACKEND", "합성 방식", ["qwen", "piper", "clova"],
-                ["Qwen3-TTS · 로컬 GPU", "Piper Plus · 로컬 CPU", "CLOVA Voice"], _ => { });
+            Choice(card, "TTS_BACKEND", "합성 방식", ["qwen", "qwen-character", "piper", "clova"],
+                ["Qwen3-TTS · 로컬 GPU", "Qwen3-TTS 캐릭터 · 로컬 GPU", "Piper Plus · 로컬 CPU", "CLOVA Voice"], _ => { });
         else if (Settings.SupportsPiper)
             Choice(card, "TTS_BACKEND", "합성 방식", ["piper"], ["Piper Plus · 로컬 CPU"], _ => { });
         else
@@ -581,7 +678,8 @@ internal sealed partial class SettingsWindow : Window
         {
 #if TTS
             bool piper = edits["TTS_BACKEND"] == "piper";
-            SpeakerPicker(card, piper);
+            if (edits["TTS_BACKEND"] == "qwen-character") CharacterPicker(card);
+            else SpeakerPicker(card, piper);
             if (piper)
             {
                 PiperNotice(card);
