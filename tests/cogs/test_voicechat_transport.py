@@ -306,3 +306,18 @@ def test_native_voice_packages_require_explicit_extra():
     native = {"davey", "pynacl"}
     assert native <= installed_with("voicechat")
     assert not native.intersection(installed_with("dev"))
+
+
+async def test_voice_receipt_excludes_trailing_vad_silence(receive):
+    receiver, _ = receive
+    receipt = object()
+    receiver.capture = Mock(return_value=receipt)
+    receiver.callback = AsyncMock()
+    token = receiver.handle.consent_for(1)
+    push(receiver, 1, 100, 1, 1200, 10)
+    push(receiver, 1, 100, 2, 1200, 10.02)
+    push(receiver, 1, 100, 3, 0, 10.04)
+    flush_utterance(receiver, 10.1)
+    await receiver.utterances.join()
+    receiver.capture.assert_called_once_with(token, 10)
+    assert receiver.callback.await_args.kwargs == {"receipt": receipt, "ended": 10.02}

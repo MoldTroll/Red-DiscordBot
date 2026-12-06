@@ -964,3 +964,94 @@ async def test_followup_arriving_during_post_playback_checks(voice_bot):
     await asyncio.wait_for(session.queue.join(), 3)
     assert h.services.engine.respond_voice.await_count == 2
     assert h.services.engine.respond_voice.await_args.kwargs["followup"] is True
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+async def test_silence_keeps_distinct_pending_followups_but_not_duplicates(voice_bot, repeat):
+    h = voice_bot
+    handle = await h.start()
+    await say(h, handle, TRIGGER)
+    engine = h.services.engine.respond_voice
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def silence(*args, **kwargs):
+        started.set()
+        await resume.wait()
+        return VoiceDecision(None, False)
+
+    engine.side_effect = silence
+    h.services.stt.transcribe.side_effect = ["그건 친구 얘기야", "그건 친구 얘기야" if repeat else "다른 추천은?"]
+    await handle.receive(1, PCM)
+    await asyncio.wait_for(started.wait(), 2)
+    await handle.receive(1, PCM)
+    resume.set()
+    await asyncio.wait_for(h.manager.sessions[1].queue.join(), 3)
+    assert engine.await_count == (2 if repeat else 3)
+
+
+async def test_stream_buffer_wait_accepts_other_speakers(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    handle.playback = None
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    @asynccontextmanager
+    async def stream(reply, *, can_send):
+        yield object()
+
+    async def buffer(blocks, permitted, started):
+        entered.set()
+        await resume.wait()
+        assert await permitted()
+
+    h.services.tts.synthesize_stream = stream
+    handle.play_pcm = buffer
+    h.services.stt.transcribe.side_effect = [TRIGGER, "레드 내 질문은?"]
+    await handle.receive(1, PCM)
+    await asyncio.wait_for(entered.wait(), 2)
+    await handle.receive(2, PCM)
+    resume.set()
+    await asyncio.wait_for(session.queue.join(), 3)
+    assert h.services.engine.respond_voice.await_count == 2
+
+
+async def test_vad_and_jitter_delay_do_not_close_followup_early(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    session.timing = DialogueTiming(followup_seconds=0.1)
+    session.frame_lag = 0.2
+    await say(h, handle, TRIGGER)
+    token = session.consent_for(1)
+    until_at = session.followups[token][0]
+    await until(lambda: session.loop.time() >= until_at)
+    # 수신 기한을 경계로 지터 버퍼에 남아 있는 두 프레임을 구분한다.
+    stamp = until_at - session.clock_offset
+    before = session.capture(token, stamp - 0.01)
+    after = session.capture(token, stamp)
+    assert before.followup and not after.followup
+    await until(lambda: not session.followups)
+    h.services.stt.transcribe.return_value = "다른 메뉴는?"
+    await session.receive(1, PCM, token, receipt=before, ended=stamp + 0.1)
+    await asyncio.wait_for(session.queue.join(), 3)
+    assert h.services.engine.respond_voice.await_count == 2
+
+
+async def test_split_tail_started_before_deadline_can_finish_later(voice_bot):
+    h = voice_bot
+    await h.start()
+    session = h.manager.sessions[1]
+    token = session.consent_for(1)
+    session.timing = DialogueTiming(split_wait_seconds=0.2)
+    h.services.stt.transcribe.side_effect = ["레드야!", "오늘 점심 추천 좀"]
+    stamp = session.loop.time() - session.clock_offset
+    first = session.capture(token, stamp - 2)
+    await session.receive(1, PCM, token, receipt=first, ended=stamp - 0.1)
+    tail = session.capture(token, stamp)
+    await asyncio.sleep(0.25)
+    h.services.engine.respond_voice.assert_not_awaited()
+    await session.receive(1, PCM, token, receipt=tail, ended=stamp + 0.2)
+    await asyncio.wait_for(session.queue.join(), 3)
+    args = h.services.engine.respond_voice.await_args.args
+    assert [turn.text for turn in args[1]] == ["레드야!", "오늘 점심 추천 좀"]

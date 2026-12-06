@@ -125,6 +125,7 @@ class _Stream:
     pending: dict[int, tuple[float, bytes]] = field(default_factory=dict)
     played: int | None = None
     pcm: bytearray = field(default_factory=bytearray)
+    receipt: object = None
     last_voice: float = 0
     rate_state: tuple | None = None
 
@@ -136,6 +137,7 @@ class _Receiver:
         self.handle = handle
         self.channel = handle.channel
         self.callback = on_utterance
+        self.capture = None
         self.streams: dict[int, _Stream] = {}
         self.utterances = asyncio.Queue(maxsize=_MAX_UTTERANCES)
         self.closed = False
@@ -143,10 +145,15 @@ class _Receiver:
 
     async def _deliver(self):
         while not self.closed:
-            source, pcm = await self.utterances.get()
+            source, pcm, receipt, end = await self.utterances.get()
             try:
                 if source.matches(self.source_for(source.ssrc)):
-                    await self.callback(source.user_id, pcm, source.consent)
+                    if self.capture is None:
+                        await self.callback(source.user_id, pcm, source.consent)
+                    elif receipt is not None:
+                        await self.callback(
+                            source.user_id, pcm, source.consent, receipt=receipt, ended=end
+                        )
             except asyncio.CancelledError:
                 # 콜백이 기다리던 하위 작업만 취소됐으면 다음 발화를 계속 처리한다.
                 if self.worker.cancelling():
@@ -154,13 +161,16 @@ class _Receiver:
             except Exception:
                 log.warning("VoiceChat utterance callback failed")
             finally:
-                del source, pcm
+                del source, pcm, receipt
                 self.utterances.task_done()
 
     def _finish(self, stream):
         if stream.pcm:
             if not self.utterances.full():
-                self.utterances.put_nowait((stream.source, bytes(stream.pcm)))
+                self.utterances.put_nowait(
+                    (stream.source, bytes(stream.pcm), stream.receipt, stream.last_voice)
+                )
+            stream.receipt = None
             stream.pcm.clear()
 
     def source_for(self, ssrc):
@@ -241,7 +251,10 @@ class _Receiver:
         mono = audioop.tomono(stereo, 2, 0.5, 0.5)
         pcm, stream.rate_state = audioop.ratecv(mono, 2, 1, 48_000, 16_000, stream.rate_state)
         if not plc and audioop.rms(pcm, 2) >= 64:
-            stream.last_voice = now
+            # VAD 무음과 STT 지연이 발화 시작 시각을 늦추지 않게 한다.
+            if not stream.pcm and self.capture is not None:
+                stream.receipt = self.capture(stream.source.consent, now)
+            stream.last_voice = max(stream.last_voice, now)
         elif not stream.pcm or now - stream.last_voice >= _SILENCE:
             self._finish(stream)
             return
@@ -249,6 +262,8 @@ class _Receiver:
         stream.pcm.extend(pcm[:available])
         if len(stream.pcm) == _MAX_SEGMENT:
             self._finish(stream)
+            if len(pcm) > available and self.capture is not None:
+                stream.receipt = self.capture(stream.source.consent, now)
             stream.pcm.extend(pcm[available:])
 
     def tick(self, now):
@@ -267,9 +282,9 @@ class _Receiver:
         self.streams.pop(user_id, None)
         # 화자가 같은 SSRC로 재입장해도 퇴장 전의 발화를 전달하지 않는다.
         for _ in range(self.utterances.qsize()):
-            source, pcm = self.utterances.get_nowait()
-            if source.user_id != user_id:
-                self.utterances.put_nowait((source, pcm))
+            item = self.utterances.get_nowait()
+            if item[0].user_id != user_id:
+                self.utterances.put_nowait(item)
             self.utterances.task_done()
 
     def reset(self):
@@ -610,6 +625,12 @@ class VoiceHandle:
         self.loop = asyncio.get_running_loop()
         client.handle = self
         self.pump = asyncio.create_task(self._receive(), name="VoiceChat packet receiver")
+
+    def track_utterances(self, capture):
+        """첫 유음에 받은 표지를 분절 완료 때 그대로 전달한다."""
+        self.receiver.capture = capture
+        # 소켓 큐가 허용하는 최대 지연에 지터 버퍼와 수신 루프 간격을 더한다.
+        return _SILENCE + _JITTER + 0.02
 
     def _from_socket(self, data):
         # 동의나 SSRC 변경과 겹치면 교체 전 큐에만 쓰여 폐기된다.

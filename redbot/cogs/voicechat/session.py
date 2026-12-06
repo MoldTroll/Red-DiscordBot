@@ -8,7 +8,8 @@ import secrets
 import time
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from weakref import WeakValueDictionary
 
 from .names import MAX_NAMES, match_name, normalize, valid_name
 from .settings import DialogueTiming
@@ -56,6 +57,7 @@ class _Handled:
     order: int
     fingerprint: bytes
     next_call: float
+    blocks_followup: bool
 
 
 @dataclass(repr=False)
@@ -69,6 +71,8 @@ class _Utterance:
     followup: frozenset[Consent]
     cooldown: bool
     order: int
+    ended: float | None = None
+    delivered: float = 0.0
 
     def forget_audio(self):
         self.pcm = b""
@@ -127,6 +131,9 @@ class _Session:
         self.timing = timing
         self.arrived = asyncio.Event()
         self.receipts = 0
+        self.incoming = WeakValueDictionary()
+        self.frame_lag = 0.0
+        self.clock_offset = self.loop.time() - time.monotonic()
         self.followups = {}
         self.handled = {}
         self.next_stt = self.stt_backoff_until = 0.0
@@ -218,13 +225,16 @@ class _Session:
                 expiry.cancel()
                 recording.forget_audio()
             else:
-                if token in recording.followup:
-                    recording.followup = frozenset()
                 self.queue.put_nowait((recording, expiry))
             self.queue.task_done()
         self.history = deque(
             (entry for entry in self.history if token not in entry[2]), maxlen=MAX_TURNS
         )
+        for incoming in tuple(self.incoming.values()):
+            if incoming.consent is token:
+                self.incoming.pop(incoming.order, None)
+            elif token in incoming.followup:
+                incoming.followup = frozenset()
         self.handled.pop(token, None)
         for recipient, (_, dependencies) in list(self.followups.items()):
             if token in dependencies:
@@ -251,11 +261,47 @@ class _Session:
         # 다른 참여자의 권한을 기다리던 사이에 철회·재동의했을 수 있다.
         return self.live() and all(self.consent_for(t.user_id) is t for t in tokens)
 
-    async def receive(self, user_id, pcm, token):
+    def audible(self):
+        # 스트리밍 첫 블록을 기다릴 때는 아직 다른 화자의 목소리를 받을 수 있다.
+        return self.playing and getattr(self.handle, "playback", True) is not None
+
+    def capture(self, token, started=None):
+        """첫 음성 프레임이 도착했을 때의 이름과 후속 자격을 고정한다."""
+        if token is None or self.consent_for(token.user_id) is not token or self.audible():
+            return None
+        now = self.loop.time()
+        received = now if started is None else min(now, started + self.clock_offset)
+        if received < self.stt_backoff_until:
+            return None
+        speaker = hashlib.blake2s(
+            token.user_id.to_bytes(8, "big"), key=self.speaker_key, digest_size=5
+        ).hexdigest()
+        until, dependencies = self.followups.get(token, (received, frozenset()))
+        previous = self.handled.get(token)
+        self.receipts += 1
+        recording = _Utterance(
+            received,
+            (datetime.now(timezone.utc) - timedelta(seconds=now - received)).isoformat(),
+            speaker,
+            b"",
+            consent=token,
+            names=tuple(self.current_names()),
+            followup=dependencies
+            if until - self.timing.followup_seconds <= received < until
+            else frozenset(),
+            cooldown=previous is not None and received < previous.next_call,
+            order=self.receipts,
+        )
+        # 에포크 변경이나 큐 포화로 전달되지 않은 표지는 수신기와 함께 해제된다.
+        self.incoming[recording.order] = recording
+        self.arrived.set()
+        return recording
+
+    async def receive(self, user_id, pcm, token, *, receipt=None, ended=None):
         if (
             token is None
             or self.consent_for(user_id) is not token
-            or self.playing
+            or self.audible()
             or self.queue.full()
             or self.loop.time() < self.stt_backoff_until
             or not isinstance(pcm, bytes)
@@ -263,24 +309,22 @@ class _Session:
             or len(pcm) % 2
         ):
             return
-        speaker = hashlib.blake2s(
-            user_id.to_bytes(8, "big"), key=self.speaker_key, digest_size=5
-        ).hexdigest()
-        now = self.loop.time()
-        until, dependencies = self.followups.get(token, (now, frozenset()))
-        previous = self.handled.get(token)
-        self.receipts += 1
-        recording = _Utterance(
-            now,
-            datetime.now(timezone.utc).isoformat(),
-            speaker,
-            pcm,
-            consent=token,
-            names=tuple(self.current_names()),
-            followup=dependencies if now < until else frozenset(),
-            cooldown=previous is not None and now < previous.next_call,
-            order=self.receipts,
+        recording = receipt if receipt is not None else self.capture(token)
+        if (
+            recording is None
+            or recording.consent is not token
+            or self.incoming.get(recording.order) is not recording
+            or recording.ended is not None
+            or recording.received + HISTORY_SECONDS <= self.loop.time()
+        ):
+            return
+        recording.delivered = self.loop.time()
+        recording.ended = (
+            recording.received
+            if ended is None
+            else max(recording.received, min(recording.delivered, ended + self.clock_offset))
         )
+        recording.pcm = pcm
         expiry = self.loop.call_at(recording.received + HISTORY_SECONDS, recording.forget_audio)
         self.queue.put_nowait((recording, expiry))
         self.arrived.set()
@@ -292,6 +336,8 @@ class _Session:
             self.handle = await connect_voice(
                 self.channel, self.receive, consent_for=self.consent_for, on_leave=self.invalidate
             )
+        if hasattr(self.handle, "track_utterances"):
+            self.frame_lag = self.handle.track_utterances(self.capture)
         self.ready.set()
         async with asyncio.TaskGroup() as tasks:
             monitor = tasks.create_task(self.watch_permissions())
@@ -312,6 +358,7 @@ class _Session:
     async def consume(self):
         while self.live():
             recording, expiry = await self.queue.get()
+            self.incoming.pop(recording.order, None)
             self.recording = recording
             self.active = frozenset((recording.consent,))
             self.processing = asyncio.create_task(self.process(recording))
@@ -347,7 +394,11 @@ class _Session:
         ):
             return
         # 시계의 해상도가 낮아도 재생 직후 받은 발화와 처리 중 받은 발화를 구분한다.
-        if previous is not None and recording.order <= previous.order:
+        if (
+            previous is not None
+            and recording.order <= previous.order
+            and (previous.blocks_followup or not followup)
+        ):
             return
         self.active |= recording.followup
         first = turn
@@ -387,27 +438,47 @@ class _Session:
 
     async def take_tail(self, first):
         """STT가 늦어도 수신 기한 안에 이미 들어온 같은 화자의 뒷말을 먼저 처리한다."""
-        deadline = first.received + self.timing.split_wait_seconds
+        deadline = first.ended + self.timing.split_wait_seconds
+        # 무음 때문에 이미 지연된 만큼만 소켓·지터 처리를 기다린다.
+        wait_until = min(
+            deadline + self.frame_lag, first.delivered + self.timing.split_wait_seconds
+        )
+
+        def matches(recording):
+            return (
+                recording.consent is first.consent
+                and recording.names == first.names
+                and recording.order > first.order
+                and first.ended <= recording.received <= deadline
+            )
+
         while True:
             self.arrived.clear()
             found = None
             for _ in range(self.queue.qsize()):
                 item = self.queue.get_nowait()
                 recording, _ = item
-                if (
-                    found is None
-                    and recording.consent is first.consent
-                    and recording.names == first.names
-                    and recording.received <= deadline
-                ):
+                if found is None and matches(recording):
+                    self.incoming.pop(recording.order, None)
                     found = item
                 else:
                     self.queue.put_nowait(item)
                     self.queue.task_done()
-            if found is not None or self.loop.time() >= deadline:
+            if found is not None:
                 return found
+            now = self.loop.time()
+            if now >= wait_until:
+                # 기한 안에 시작한 뒷말만 분절 완료까지 기다린다. 분절이 유실되면
+                # 다음 점검에서 이름만 처리한다. 다른 사람의 발화는 기한을 늘리지 않는다.
+                if now >= deadline + MAX_PCM_BYTES / 32000 + 1 or not any(
+                    item.ended is None and matches(item) for item in self.incoming.values()
+                ):
+                    return None
+                wake = now + 0.1
+            else:
+                wake = wait_until
             try:
-                async with asyncio.timeout_at(deadline):
+                async with asyncio.timeout_at(wake):
                     await self.arrived.wait()
             except TimeoutError:
                 # 만료와 수신 콜백이 겹쳤으면 대기열을 한 번 더 확인한다.
@@ -432,6 +503,8 @@ class _Session:
         if self.history:
             deadlines.append(self.history[0][0] + HISTORY_SECONDS)
         for token, (expires, _) in list(self.followups.items()):
+            # 자격은 원래 기한에 닫고 아직 디코딩되지 않은 프레임의 판정만 유예한다.
+            expires += self.frame_lag
             if expires <= now:
                 del self.followups[token]
             else:
@@ -544,6 +617,7 @@ class _Session:
         if not followup:
             next_call = self.loop.time() + self.timing.cooldown_seconds
         played_through = None
+        ended = False
         try:
             decision = await self.services.engine.respond_voice(
                 self.character, turns, names=names, followup=followup, can_send=can_send
@@ -551,7 +625,11 @@ class _Session:
             if not await permitted():
                 return
             if decision.end:
+                ended = True
                 self.followups.pop(token, None)
+                for queued in self.incoming.values():
+                    if queued.consent is token:
+                        queued.followup = frozenset()
             reply = decision.reply
             if reply is None:
                 return
@@ -570,17 +648,13 @@ class _Session:
                 until = completed + self.timing.followup_seconds
                 self.followups[token] = (until, tokens)
                 # 스트림 정리·권한 확인 사이에 받은 즉시 후속 발화도 포함한다.
-                for _ in range(self.queue.qsize()):
-                    item = self.queue.get_nowait()
-                    queued, _ = item
+                for queued in self.incoming.values():
                     if (
                         queued.consent is token
                         and queued.order > played_through
-                        and queued.received < until
+                        and completed <= queued.received < until
                     ):
                         queued.followup = tokens
-                    self.queue.put_nowait(item)
-                    self.queue.task_done()
             self.remember(completed, PlayedTurn(recording.speaker, timestamp, reply.text), tokens)
         finally:
             if self.consent_for(token.user_id) is token:
@@ -589,6 +663,7 @@ class _Session:
                     self.receipts if played_through is None else played_through,
                     self.fingerprint(current.text),
                     next_call,
+                    ended or played_through is not None,
                 )
                 self.expire_history()
 
@@ -628,6 +703,7 @@ class _Session:
     def discard(self):
         self.stopping = True
         self.consents.clear()
+        self.incoming.clear()
         self.followups.clear()
         self.handled.clear()
         self.versions.clear()
