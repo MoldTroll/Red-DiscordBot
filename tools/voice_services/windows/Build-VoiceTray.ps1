@@ -5,11 +5,17 @@ param(
     [string] $Role = 'All',
     [string] $OutputDirectory,
     [string] $WorkerSource,
-    [switch] $WithWhisperCpp
+    [switch] $WithWhisperCpp,
+    [switch] $WinUI,
+    [ValidateSet('x64', 'arm64')]
+    [string] $Architecture = 'x64'
 )
 
 $ErrorActionPreference = 'Stop'
-if (-not $OutputDirectory) { $OutputDirectory = Join-Path $PSScriptRoot '../../../dist/voice-windows' }
+if (-not $OutputDirectory) {
+    $buildName = if ($WinUI) { 'voice-winui' } else { 'voice-windows' }
+    $OutputDirectory = Join-Path $PSScriptRoot "../../../dist/$buildName"
+}
 $serviceRoot = Split-Path -Parent $PSScriptRoot
 $repoRoot = (Get-Item -LiteralPath $serviceRoot).Parent.Parent.FullName
 if ($WorkerSource) {
@@ -22,7 +28,7 @@ $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe
 if (-not (Test-Path -LiteralPath $framework -PathType Leaf)) {
     $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework/v4.0.30319/csc.exe'
 }
-if (-not (Test-Path -LiteralPath $framework -PathType Leaf)) {
+if (-not $WinUI -and -not (Test-Path -LiteralPath $framework -PathType Leaf)) {
     throw 'Install Windows .NET Framework 4.8 with its C# compiler.'
 }
 
@@ -47,18 +53,17 @@ foreach ($name in $roles) {
         (Join-Path $OutputDirectory $bundle)
     )
     $out = [IO.Directory]::CreateDirectory($outPath).FullName
-    $exe = Join-Path $out "$bundle.exe"
-    $compilerArgs = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/codepage:65001',
-        '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Windows.Forms.dll',
-        '/reference:System.Drawing.dll', "/out:$exe")
-    if ($name -eq 'STT') { $compilerArgs += '/define:STT' }
-
-    & $framework @compilerArgs @sources
-    if ($LASTEXITCODE -ne 0) { throw "C# compiler failed for $name (exit $LASTEXITCODE)." }
+    $legacyExe = Join-Path $out "$bundle.exe"
+    $desktop = Join-Path $out 'desktop'
+    if ((Test-Path -LiteralPath (Join-Path $out '.venv')) -or
+        ($WinUI -and (Test-Path -LiteralPath $legacyExe)) -or
+        (-not $WinUI -and (Test-Path -LiteralPath $desktop))) {
+        throw 'Keep build directories separate from installations and other launcher types.'
+    }
 
     $installer = Join-Path $out 'Install-VoiceTray.ps1'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-VoiceTray.ps1') -Destination $installer -Force
-    $files = @($exe, $installer, (Join-Path $repoRoot 'LICENSE'), (Join-Path $serviceRoot 'WINDOWS.md'))
+    $files = @($installer, (Join-Path $repoRoot 'LICENSE'), (Join-Path $serviceRoot 'WINDOWS.md'))
     if ($includeWorker) {
         $files += @($worker, $requirements)
         $runbook = Join-Path $workerRoot "README-${slug}.md"
@@ -97,16 +102,51 @@ foreach ($name in $roles) {
             }
             $files += $extra
         }
-        foreach ($architecture in @('x64', 'arm64')) {
-            $nativeOut = Join-Path $out "native-$architecture"
-            & (Join-Path $PSScriptRoot 'native/Build-WhisperBridge.ps1') -Architecture $architecture -OutputDirectory $nativeOut
-            $adapter = Join-Path $out "RedVoiceWhisper-$architecture.dll"
+        foreach ($adapterArchitecture in @('x64', 'arm64')) {
+            $nativeOut = Join-Path $out "native-$adapterArchitecture"
+            & (Join-Path $PSScriptRoot 'native/Build-WhisperBridge.ps1') -Architecture $adapterArchitecture -OutputDirectory $nativeOut
+            $adapter = Join-Path $out "RedVoiceWhisper-$adapterArchitecture.dll"
             Copy-Item -LiteralPath (Join-Path $nativeOut 'RedVoiceWhisper.dll') -Destination $adapter -Force
             $files += $adapter
         }
     }
     $zip = Join-Path (Split-Path -Parent $out) "$bundle.zip"
-    Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
+    if ($WinUI) {
+        # 이전 빌드의 DLL과 사용자가 추가한 파일이 새 ZIP에 들어가지 않도록 별도 경로에 게시한다.
+        $stage = Join-Path $out ([IO.Path]::GetRandomFileName())
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        try {
+            $publish = Join-Path $stage 'desktop'
+            $rid = 'win-' + $Architecture.ToLowerInvariant()
+            $platform = if ($Architecture -eq 'x64') { 'x64' } else { 'ARM64' }
+            $project = Join-Path $PSScriptRoot 'winui/RedVoice.csproj'
+            $arguments = @('publish', $project, '-c', 'Release', '-r', $rid, '--self-contained', 'true',
+                "-p:Platform=$platform", "-p:Role=$name", "-p:BaseIntermediateOutputPath=$stage/obj/",
+                "-p:BaseOutputPath=$stage/bin/", '-o', $publish)
+            & dotnet @arguments
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $publish "$bundle.exe"))) {
+                throw "WinUI publish failed for $name (exit $LASTEXITCODE)."
+            }
+            $pendingZip = Join-Path $stage "$bundle.zip"
+            Compress-Archive -LiteralPath ($files + $publish) -DestinationPath $pendingZip
+            Copy-Item -LiteralPath $publish -Destination $out -Recurse -Force
+            Move-Item -LiteralPath $pendingZip -Destination $zip -Force
+            $exe = Join-Path $desktop "$bundle.exe"
+        } finally {
+            if ((Get-Item -LiteralPath $stage).Parent.FullName -eq (Get-Item -LiteralPath $out).FullName) {
+                Remove-Item -LiteralPath $stage -Recurse -Force
+            }
+        }
+    } else {
+        $exe = $legacyExe
+        $compilerArgs = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/codepage:65001',
+            '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Windows.Forms.dll',
+            '/reference:System.Drawing.dll', "/out:$exe")
+        if ($name -eq 'STT') { $compilerArgs += '/define:STT' }
+        & $framework @compilerArgs @sources
+        if ($LASTEXITCODE -ne 0) { throw "C# compiler failed for $name (exit $LASTEXITCODE)." }
+        Compress-Archive -LiteralPath ($files + $exe) -DestinationPath $zip -Force
+    }
     Write-Output $exe
     Write-Output $zip
 }

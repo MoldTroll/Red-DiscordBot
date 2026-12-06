@@ -107,7 +107,7 @@ $env:STT_MODEL = '../example-models/multilingual-whisper'
 .\.venv-stt\Scripts\python.exe tools/voice_services/service_stt.py
 ```
 
-사람은 위 명령을 터미널에서 실행합니다. 위임받은 자동화는 서비스 관리자에서 같은 작업 디렉터리, 같은 Python 실행 파일과 환경 변수를 설정해 시작합니다. STT 워커의 설정 인터페이스는 CLI이며 `main()`의 `Config.from_env()`가 두 경우에 같은 규칙을 적용합니다. 별도 설정 GUI나 MCP 도구는 제공하지 않습니다. 파일과 환경변수의 유효성만 점검하려면 해당 가상환경에서 `python -c "from tools.voice_services.service_stt import Config; Config.from_env()"`를 실행합니다.
+사람은 위 명령을 터미널에서 실행합니다. 위임받은 자동화는 서비스 관리자에서 같은 작업 디렉터리, 같은 Python 실행 파일과 환경 변수를 설정해 시작합니다. STT 워커의 설정 인터페이스는 CLI이며 `main()`의 `Config.from_env()`가 두 경우에 같은 규칙을 적용합니다. Windows에서는 [WinUI 3 트레이와 로컬 MCP](WINDOWS.md)로 이 설정을 관리할 수 있습니다. 파일과 환경변수의 유효성만 점검하려면 해당 가상환경에서 `python -c "from tools.voice_services.service_stt import Config; Config.from_env()"`를 실행합니다.
 
 트레이 등 외부 실행기가 파일 모드를 선택하면 자식 워커에는 `VOICE_SERVICE_TOKEN_FILE`만 전달하고 상속된 `VOICE_SERVICE_TOKEN`은 자식 환경에서 제거합니다. 실행기가 직접 호출하는 `/health`에도 같은 파일의 토큰을 사용합니다. 다른 프로세스나 부모 프로세스의 환경은 변경할 필요가 없습니다.
 

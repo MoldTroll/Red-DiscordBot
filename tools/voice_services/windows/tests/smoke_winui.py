@@ -1,0 +1,253 @@
+"""임시 폴더와 HTTP 대역으로 WinUI 트레이, CLI, MCP와 백그라운드 호스트를 검사한다."""
+
+import argparse
+from contextlib import ExitStack, contextmanager
+from itertools import count
+import json
+import os
+from pathlib import Path
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from threading import Timer
+
+from smoke_tray import TIMEOUT, Tray, exercise, expect, stop_if_running, until, watch_processes
+
+
+class Desktop(Tray):
+    def __init__(self, role, build, temporary, stack):
+        self.directory = temporary / role
+        self.exe = self.directory / "desktop" / f"RedVoice{role}.exe"
+        shutil.copytree(
+            build / f"RedVoice{role}" / "desktop", self.exe.parent, copy_function=os.link
+        )
+        subprocess.run(
+            [sys.executable, "-m", "venv", "--without-pip", str(self.directory / ".venv")],
+            check=True,
+            timeout=TIMEOUT,
+        )
+        shutil.copyfile(
+            Path(__file__).with_name("mock_worker.py"),
+            self.directory / f"service_{role.lower()}.py",
+        )
+        self.env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith(("VOICE_", "STT_", "TTS_", "CLOVA_", "HF_", "SMOKE_"))
+        }
+        self.env["MOCK_CONTENT"] = secrets.token_hex(24)
+        self.token = secrets.token_hex(24)
+        secret_file = temporary / f"{role}.token"
+        secret_file.write_text(self.token, encoding="ascii")
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            self.port = reservation.getsockname()[1]
+        patch = {"VOICE_PORT": str(self.port), "VOICE_SERVICE_TOKEN_FILE": str(secret_file)}
+        if role == "STT":
+            model = self.directory / "model"
+            model.mkdir()
+            for name in ("model.bin", "config.json", "tokenizer.json"):
+                (model / name).touch()
+            patch.update(STT_MODEL="model", STT_CPU_THREADS="3")
+            self.env.update(SMOKE_SETTING="STT_CPU_THREADS", SMOKE_EXPECTED="3")
+        else:
+            patch.update(TTS_BACKEND="qwen", TTS_TIMEOUT_SECONDS="40")
+            self.env.update(SMOKE_SETTING="TTS_TIMEOUT_SECONDS", SMOKE_EXPECTED="40")
+        profile = "CPU" if role == "STT" else "Local"
+        (self.directory / "voice-profile.txt").write_text(profile, encoding="ascii")
+        self.configure(patch)
+
+        self.output = stack.enter_context((self.directory / "output.txt").open("wb"))
+        self.owner = self.launch("--tray" if role == "STT" else "--background", stack)
+        self.generation()
+        if role == "TTS":
+            # 백그라운드 호스트가 먼저 시작된 경우 트레이 종료 후에도 워커가 살아 있어야 한다.
+            self.desktop = self.launch("--tray", stack)
+        # 기존 회귀 검사가 토큰 파일을 교체할 때 사용한다. 호스트는 저장한 설정만 읽는다.
+        self.env["VOICE_SERVICE_TOKEN_FILE"] = str(secret_file)
+
+    def launch(self, mode, stack):
+        process = subprocess.Popen(
+            [self.exe, mode],
+            cwd=self.directory,
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            stdout=self.output,
+            stderr=self.output,
+        )
+        stack.callback(stop_if_running, process)
+        return process
+
+    def command(self, *args):
+        # 중복 실행 검사에서 사용자 화면에 설정 창을 띄우지 않는다.
+        return super().command(*(args or ("--tray",)))
+
+    def configure(self, patch):
+        def cli(expected, *args):
+            result = subprocess.run(
+                [self.exe, *args],
+                cwd=self.directory,
+                env=self.env,
+                capture_output=True,
+                timeout=TIMEOUT,
+            )
+            self.check_private(result.stdout + result.stderr)
+            expect(result.returncode, expected, args[0])
+            return result.stdout.decode("utf-8").strip()
+
+        before = cli(0, "--revision")
+        cli(1, "--check")
+        path = self.directory / "patch.json"
+        path.write_text(json.dumps(patch), encoding="utf-8")
+        if self.directory.name == "TTS":
+            profile = self.directory / "voice-profile.txt"
+            profile.write_text("CLOVA", encoding="ascii")
+            cli(1, "--apply", path, "--expect", before)
+            expect(cli(0, "--revision"), before, "CLOVA installation rejects Qwen")
+            profile.write_text("Local", encoding="ascii")
+        self.env["VOICE_HOST"] = "localhost"
+        current = cli(0, "--apply", path, "--expect", before)
+        del self.env["VOICE_HOST"]
+        stored = json.loads((self.directory / "voice-settings.json").read_bytes())
+        expect(stored == patch, True, "save only explicit settings")
+        expect(current != before, True, "revision changed")
+        cli(0, "--check")
+        path.write_text('{"VOICE_PORT":"12345"}', encoding="utf-8")
+        cli(1, "--apply", path, "--expect", before)
+        path.write_text('{"VOICE_PORT":"0"}', encoding="utf-8")
+        cli(1, "--apply", path, "--expect", current)
+        expect(cli(0, "--revision"), current, "stale or invalid edits preserve settings")
+        self.check_private((self.directory / "voice-settings.json").read_bytes())
+
+    def check_private(self, content):
+        for marker in (self.token, self.env["MOCK_CONTENT"]):
+            for encoding in ("ascii", "utf-16-le"):
+                if marker.encode(encoding) in content:
+                    raise RuntimeError(f"{self.exe.name} exposed a test credential or content")
+
+    @contextmanager
+    def mcp(self, write=False):
+        args = [self.exe, "--mcp"]
+        if write:
+            args.append("--write")
+        with subprocess.Popen(
+            args,
+            cwd=self.directory,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self.output,
+        ) as server:
+            ids = count(1)
+
+            def send(message):
+                server.stdin.write(json.dumps({"jsonrpc": "2.0", **message}).encode() + b"\n")
+                server.stdin.flush()
+
+            def request(method, **params):
+                ticket = next(ids)
+                send({"id": ticket, "method": method, "params": params})
+                line = server.stdout.readline()
+                self.check_private(line)
+                reply = json.loads(line)
+                expect(reply["jsonrpc"], "2.0", method)
+                expect(reply["id"], ticket, method)
+                return reply
+
+            def call(name, error=False, **arguments):
+                reply = request("tools/call", name=name, arguments=arguments)
+                failed = "error" in reply or reply["result"].get("isError", False)
+                expect(failed, error, name)
+                if not failed:
+                    return json.loads(reply["result"]["content"][0]["text"])
+
+            # 응답이 누락돼도 표준 출력 읽기에서 시험이 무한 대기하지 않게 한다.
+            timeout = Timer(2 * TIMEOUT, server.kill)
+            timeout.start()
+            try:
+                version = "2025-11-25"
+                initialized = request(
+                    "initialize",
+                    protocolVersion=version,
+                    capabilities={},
+                    clientInfo={"name": "red-voice-test", "version": "1"},
+                )["result"]
+                expect(initialized["protocolVersion"], version, "MCP handshake")
+                send({"method": "notifications/initialized"})
+                tools = request("tools/list")["result"]["tools"]
+                expected = {"voice_settings", "voice_validate", "voice_status"}
+                if write:
+                    expected.update(("voice_apply", "voice_control", "voice_login"))
+                expect({tool["name"] for tool in tools}, expected, "MCP permissions")
+                yield call
+                server.stdin.close()
+                expect(server.wait(timeout=TIMEOUT), 0, "MCP exit")
+            finally:
+                timeout.cancel()
+                stop_if_running(server)
+
+    def exercise_mcp(self):
+        role = self.directory.name
+        field = "STT_MAX_SECONDS" if role == "STT" else "TTS_MAX_REQUESTS_PER_MINUTE"
+        with self.mcp() as call:
+            settings = call("voice_settings")
+            expect(settings["role"], role, "MCP role")
+            expect(settings["values"]["VOICE_PORT"], str(self.port), "MCP settings")
+            expect("VOICE_SERVICE_TOKEN_FILE" in settings["values"], False, "MCP private paths")
+            expect(call("voice_validate")["valid"], True, "MCP validation")
+            before = settings["revision"]
+            call("voice_apply", error=True, expected_revision=before, patch={field: "25"})
+            call("voice_control", error=True, action="stop")
+            expect(call("voice_status")["state"], "ready", "MCP read-only worker")
+
+        with self.mcp(write=True) as call:
+            updated = call("voice_apply", expected_revision=before, patch={field: "25"})
+            expect(updated["revision"] != before, True, "MCP revision changed")
+            call("voice_apply", error=True, expected_revision=before, patch={field: "20"})
+            expect(call("voice_settings")["values"][field], "25", "MCP stale patch")
+            previous = self.generation()
+            call("voice_control", action="restart")
+            self.generation(previous)
+            until(lambda: self.command("--status") == 0, "ready after MCP restart")
+            expect(call("voice_status")["revision"], updated["revision"], "MCP worker revision")
+        self.check_private((self.directory / "voice-settings.json").read_bytes())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build-dir", type=Path, default=Path("dist/voice-winui"))
+    options = parser.parse_args()
+    if sys.platform != "win32":
+        parser.error("Run this test in an interactive Windows session.")
+    build = options.build_dir.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="WinUI test ", dir=build) as name:
+        with ExitStack() as stack:
+            stt = Desktop("STT", build, Path(name), stack)
+            tts = Desktop("TTS", build, Path(name), stack)
+            for tray, other in ((stt, tts), (tts, stt)):
+                exercise(tray, other)
+                until(lambda: tray.command("--status") == 0, "ready after token recovery")
+                tray.exercise_mcp()
+
+            with watch_processes(stt.generation()) as exited:
+                stt.owner.kill()
+                stt.owner.wait(timeout=TIMEOUT)
+                until(exited, "STT child cleanup after forced tray termination")
+            expect(tts.command("--status"), 0, "TTS independent of STT")
+            expect(tts.command("--exit"), 0, "exit attached tray")
+            expect(tts.desktop.wait(timeout=TIMEOUT), 0, "attached tray exit")
+            expect(tts.command("--status"), 0, "background worker survives tray exit")
+            with watch_processes(tts.generation()) as exited:
+                expect(tts.command("--exit"), 0, "exit background host")
+                expect(tts.owner.wait(timeout=TIMEOUT), 0, "background host exit")
+                until(exited, "TTS child cleanup after host exit")
+        for tray in (stt, tts):
+            tray.check_private((tray.directory / "output.txt").read_bytes())
+    print("WinUI STT and TTS smoke test passed.")
+
+
+if __name__ == "__main__":
+    main()
