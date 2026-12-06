@@ -10,10 +10,11 @@ import subprocess
 import sys
 from threading import Event
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from redbot.cogs.voicechat import character_directory, configure, settings
+from redbot.cogs.voicechat import character_directory, configure, services, settings
 
 
 requires_character_management = pytest.mark.skipif(
@@ -44,6 +45,127 @@ def write_patch(directory, changes, name="changes.json"):
     patch = directory / name
     patch.write_text(json.dumps(changes, ensure_ascii=False), encoding="utf-8")
     return patch
+
+
+def test_two_characters_share_one_voice_policy_without_following_links(instance, monkeypatch):
+    policy = instance / "shared.md"
+    policy.write_text("  뒷말을 기다리세요.\n", encoding="utf-8-sig")
+    other = instance / "other"
+    other.mkdir()
+    settings.initialize(other)
+    profile = "당신은 보리입니다. [지침](../shared.md)"
+    (other / "character.md").write_text(profile, encoding="utf-8")
+    monkeypatch.delenv("RED_VOICECHAT_POLICY_FILE", raising=False)
+    assert settings.read_settings(other).voice_policy == ""
+
+    monkeypatch.setenv("RED_VOICECHAT_POLICY_FILE", str(policy))
+    first, second = map(settings.read_settings, (instance, other))
+    assert first.character != second.character == profile
+    assert first.voice_policy == second.voice_policy == "뒷말을 기다리세요."
+    assert settings.read_settings(other, text_only=True).voice_policy == ""
+    policy.write_text("가" * 2000, encoding="utf-8")
+    for directory, snapshot in ((instance, first), (other, second)):
+        updated = settings.read_settings(directory)
+        assert updated.character == snapshot.character
+        assert updated.voice_policy == "가" * 2000
+        assert snapshot.voice_policy == "뒷말을 기다리세요."
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"", b" \n", b"\xff", b"x" * 2001, b"x" + b" " * (16 * 1024)],
+    ids=["empty", "blank", "encoding", "characters", "bytes"],
+)
+def test_invalid_voice_policy_only_blocks_voice(instance, monkeypatch, data):
+    policy = instance / "shared.md"
+    policy.write_bytes(data)
+    monkeypatch.setenv("RED_VOICECHAT_POLICY_FILE", str(policy))
+    with pytest.raises(settings.SettingsError):
+        settings.read_settings(instance)
+    assert settings.read_settings(instance, text_only=True).voice_policy == ""
+
+
+@pytest.mark.parametrize("case", ["empty", "relative", "extension", "missing", "directory"])
+def test_voice_policy_path_validation_in_cli(instance, monkeypatch, capsys, case):
+    monkeypatch.chdir(instance)
+    (instance / "directory.md").mkdir()
+    (instance / "relative.md").write_text("지침", encoding="utf-8")
+    (instance / "other.txt").write_text("지침", encoding="utf-8")
+    paths = {
+        "empty": "",
+        "relative": "relative.md",
+        "extension": str(instance / "other.txt"),
+        "missing": str(instance / "missing.md"),
+        "directory": str(instance / "directory.md"),
+    }
+    monkeypatch.setenv("RED_VOICECHAT_POLICY_FILE", paths[case])
+    args = ["--directory", str(instance), "check"]
+    assert configure.main(args) == 1
+    assert str(instance) not in capsys.readouterr().err
+    assert configure.main([*args, "--text-only"]) == 0
+
+
+@pytest.mark.parametrize("field", ["character", *settings.CREDENTIAL_FILES])
+def test_voice_policy_cannot_be_character_or_credential(instance, monkeypatch, field):
+    values = json.loads((instance / "voicechat.json").read_bytes())
+    if field == "character":
+        path = instance / "character.md"
+    else:
+        path = instance / "private.md"
+        path.write_text("mock-private-value", encoding="utf-8")
+        values[field] = path.name
+    monkeypatch.setenv("RED_VOICECHAT_POLICY_FILE", str(path))
+    with pytest.raises(settings.SettingsError) as exc:
+        settings.read_settings(instance, values=values)
+    assert str(path) not in str(exc.value) and "mock-private-value" not in str(exc.value)
+
+
+@pytest.mark.parametrize("link", ["symlink", "hardlink"])
+def test_linked_voice_policy_is_rejected(instance, monkeypatch, link):
+    policy = instance / "shared.md"
+    target = instance / "target.md"
+    target.write_text("다른 지침", encoding="utf-8")
+    if link == "symlink":
+        try:
+            policy.symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows 심볼릭 링크 생성 권한이 필요합니다.")
+            raise
+    else:
+        policy.hardlink_to(target)
+    monkeypatch.setenv("RED_VOICECHAT_POLICY_FILE", str(policy))
+    with pytest.raises(settings.SettingsError):
+        settings.read_settings(instance)
+
+
+async def test_voice_policy_snapshot_only_in_voice_instructions(instance, monkeypatch):
+    from .test_voicechat_services import model_response
+
+    policy = instance / "shared.md"
+    rule = "전사가 어색하면 같은 화자의 앞선 말을 참고하세요."
+    policy.write_text(rule, encoding="utf-8")
+    monkeypatch.setenv("RED_VOICECHAT_POLICY_FILE", str(policy))
+    loaded = settings.read_settings(instance)
+    budget = Mock(group=loaded.budget_group)
+    engine = settings.build_clients(loaded, budget=budget).engine
+    policy.unlink()
+    request = AsyncMock(
+        side_effect=[
+            json.dumps(model_response({"reply": None, "end": False})).encode(),
+            json.dumps(model_response({"text": "안녕", "tone": "happy"})).encode(),
+        ]
+    )
+    monkeypatch.setattr(services, "_request", request)
+    turns = [services.Turn("A", "12:00", "그러면은")]
+    await engine.respond_voice(loaded.character, turns, names=loaded.names, followup=True)
+    await engine.respond(loaded.character, turns)
+    voice, text = [call.kwargs["json"] for call in request.await_args_list]
+    assert voice["instructions"].count(rule) == 1
+    assert rule not in voice["input"]
+    assert rule not in json.dumps(text, ensure_ascii=False)
+    assert loaded.character in voice["instructions"] and loaded.character in text["instructions"]
+    assert budget.reserve.call_args_list[0].args[1] >= len(json.dumps(voice, ensure_ascii=True))
 
 
 @pytest.mark.usefixtures("supports_acl_change")
