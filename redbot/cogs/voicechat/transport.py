@@ -103,12 +103,14 @@ class _Source:
     session: object
     epoch_authenticator: bytes
     consent: object
+    names: tuple[str, ...] | None = None
 
     def matches(self, other):
         # 같은 화자의 재동의나 같은 세션 객체의 MLS 그룹 재초기화도 구분한다.
         return (
             other is not None
             and self.consent is other.consent
+            and self.names == other.names
             and self.user_id == other.user_id
             and self.ssrc == other.ssrc
             and self.session is other.session
@@ -138,6 +140,7 @@ class _Receiver:
         self.channel = handle.channel
         self.callback = on_utterance
         self.capture = None
+        self.names = None
         self.streams: dict[int, _Stream] = {}
         self.utterances = asyncio.Queue(maxsize=_MAX_UTTERANCES)
         self.closed = False
@@ -191,7 +194,9 @@ class _Receiver:
         epoch = session.get_epoch_authenticator()
         if not epoch:
             return None
-        return _Source(user_id, ssrc, session, epoch, token)
+        # 지터 버퍼에 남아 있는 프레임에 새 별명이 소급되지 않도록 소켓에서도 고정한다.
+        names = None if self.names is None else tuple(self.names())
+        return _Source(user_id, ssrc, session, epoch, token, names)
 
     def feed(self, source, sequence, frame, now):
         user_id = source.user_id
@@ -253,7 +258,9 @@ class _Receiver:
         if not plc and audioop.rms(pcm, 2) >= 64:
             # VAD 무음과 STT 지연이 발화 시작 시각을 늦추지 않게 한다.
             if not stream.pcm and self.capture is not None:
-                stream.receipt = self.capture(stream.source.consent, now)
+                stream.receipt = self.capture(
+                    stream.source.consent, now, names=stream.source.names
+                )
             stream.last_voice = max(stream.last_voice, now)
         elif not stream.pcm or now - stream.last_voice >= _SILENCE:
             self._finish(stream)
@@ -263,7 +270,9 @@ class _Receiver:
         if len(stream.pcm) == _MAX_SEGMENT:
             self._finish(stream)
             if len(pcm) > available and self.capture is not None:
-                stream.receipt = self.capture(stream.source.consent, now)
+                stream.receipt = self.capture(
+                    stream.source.consent, now, names=stream.source.names
+                )
             stream.pcm.extend(pcm[available:])
 
     def tick(self, now):
@@ -656,8 +665,9 @@ class VoiceHandle:
         client.handle = self
         self.pump = asyncio.create_task(self._receive(), name="VoiceChat packet receiver")
 
-    def track_utterances(self, capture):
+    def track_utterances(self, capture, names):
         """첫 유음에 받은 표지를 분절 완료 때 그대로 전달한다."""
+        self.receiver.names = names
         self.receiver.capture = capture
         # 소켓 큐가 허용하는 최대 지연에 지터 버퍼와 수신 루프 간격을 더한다.
         return _SILENCE + _JITTER + 0.02

@@ -319,5 +319,23 @@ async def test_voice_receipt_excludes_trailing_vad_silence(receive):
     push(receiver, 1, 100, 3, 0, 10.04)
     flush_utterance(receiver, 10.1)
     await receiver.utterances.join()
-    receiver.capture.assert_called_once_with(token, 10)
+    receiver.capture.assert_called_once_with(token, 10, names=None)
     assert receiver.callback.await_args.kwargs == {"receipt": receipt, "ended": 10.02}
+
+
+async def test_name_change_drops_frames_waiting_in_jitter_buffer(receive):
+    receiver, _ = receive
+    names = ["예전 별명"]
+    receiver.names = lambda: names
+    receiver.capture = Mock(return_value=object())
+    receiver.callback = AsyncMock()
+    push(receiver, 1, 100, 1, 1200, 10)
+    assert receiver.streams[1].source.names == ("예전 별명",)
+    names[0] = "새 별명"
+    flush_utterance(receiver, 10)
+    receiver.capture.assert_not_called()
+    push(receiver, 1, 100, 2, 1200, 13)
+    flush_utterance(receiver, 13)
+    await receiver.utterances.join()
+    receiver.callback.assert_awaited_once()
+    assert receiver.capture.call_args.kwargs["names"] == ("새 별명",)

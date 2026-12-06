@@ -1055,3 +1055,31 @@ async def test_split_tail_started_before_deadline_can_finish_later(voice_bot):
     await asyncio.wait_for(session.queue.join(), 3)
     args = h.services.engine.respond_voice.await_args.args
     assert [turn.text for turn in args[1]] == ["레드야!", "오늘 점심 추천 좀"]
+
+
+@pytest.mark.parametrize("during_gpt", [False, True])
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_zero_cooldown_preserves_distinct_overlapping_new_calls(
+    voice_bot, during_gpt, duplicate
+):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    session.timing = DialogueTiming(cooldown_seconds=0, followup_seconds=0)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def silent(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        return VoiceDecision(None, False)
+
+    engine = h.services.engine.respond_voice
+    engine.side_effect = silent
+    h.services.stt.transcribe.side_effect = [TRIGGER, TRIGGER if duplicate else "레드 다른 질문"]
+    await handle.receive(1, PCM)
+    if during_gpt:
+        await asyncio.wait_for(entered.wait(), 2)
+    await handle.receive(1, PCM)
+    resume.set()
+    await asyncio.wait_for(session.queue.join(), 3)
+    assert engine.await_count == (1 if duplicate else 2)

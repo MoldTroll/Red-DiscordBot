@@ -57,7 +57,7 @@ class _Handled:
     order: int
     fingerprint: bytes
     next_call: float
-    blocks_followup: bool
+    blocks_pending: bool
 
 
 @dataclass(repr=False)
@@ -277,7 +277,7 @@ class _Session:
         # 스트리밍 첫 블록을 기다릴 때는 아직 다른 화자의 목소리를 받을 수 있다.
         return self.playing and getattr(self.handle, "playback", True) is not None
 
-    def capture(self, token, started=None):
+    def capture(self, token, started=None, *, names=None):
         """첫 음성 프레임이 도착했을 때의 이름과 후속 자격을 고정한다."""
         if token is None or self.consent_for(token.user_id) is not token or self.audible():
             return None
@@ -297,7 +297,7 @@ class _Session:
             speaker,
             b"",
             consent=token,
-            names=tuple(self.current_names()),
+            names=tuple(self.current_names()) if names is None else names,
             followup=dependencies
             if until - self.timing.followup_seconds <= received < until
             else frozenset(),
@@ -353,7 +353,7 @@ class _Session:
                 can_play=self.can_play,
             )
         if hasattr(self.handle, "track_utterances"):
-            self.frame_lag = self.handle.track_utterances(self.capture)
+            self.frame_lag = self.handle.track_utterances(self.capture, self.current_names)
         self.ready.set()
         async with asyncio.TaskGroup() as tasks:
             monitor = tasks.create_task(self.watch_permissions())
@@ -410,11 +410,7 @@ class _Session:
         ):
             return
         # 시계의 해상도가 낮아도 재생 직후 받은 발화와 처리 중 받은 발화를 구분한다.
-        if (
-            previous is not None
-            and recording.order <= previous.order
-            and (previous.blocks_followup or not followup)
-        ):
+        if previous is not None and recording.order <= previous.order and previous.blocks_pending:
             return
         self.active |= recording.followup
         first = turn
@@ -634,7 +630,7 @@ class _Session:
             return
         previous = self.handled.get(token)
         next_call = previous.next_call if previous else 0.0
-        if not followup:
+        if not followup and self.timing.cooldown_seconds:
             next_call = self.loop.time() + self.timing.cooldown_seconds
         played_through = None
         ended = False

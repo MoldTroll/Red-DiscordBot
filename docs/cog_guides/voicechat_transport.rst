@@ -39,8 +39,10 @@ calls ``invalidate(user_id)`` on disconnect. The cog also handles guild
 membership, channel departures and permission changes. Cancel affected work
 and call ``handle.stop_playback()`` to stop any affected reply.
 
-VoiceChat enables timing with ``handle.track_utterances(capture)`` before
-accepting consent. On the event loop, ``capture(token, started)`` returns
+VoiceChat enables timing with ``handle.track_utterances(capture, names)`` before
+accepting consent. The synchronous, read-only ``names()`` supplies a snapshot
+at socket admission. If the names change, pending frames with the old
+snapshot are discarded. On the event loop, ``capture(token, started, names=...)`` returns
 a receipt for the first voiced frame or ``None`` to skip the segment.
 Delivery then adds the keyword arguments ``receipt`` and ``ended``.
 Both timestamps use the local socket's monotonic clock. The end marks
