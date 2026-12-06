@@ -248,7 +248,9 @@ class _Session:
 
     def voice_disconnect(self, user_id):
         # 음성 게이트웨이의 퇴장 통보가 서버의 재입장 통보보다 늦게 올 수도 있다.
-        reentered = self.departures.pop(user_id, None)
+        count, reentered = self.departures.pop(user_id, (0, None))
+        if count > 1:
+            self.departures[user_id] = (count - 1, reentered)
         participating = user_id in self.consents or user_id in self.invitations
         self.invalidate(user_id)
         if participating and self.auto_join and reentered and self.stamp(user_id) == reentered:

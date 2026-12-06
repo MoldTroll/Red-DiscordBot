@@ -739,12 +739,14 @@ class VoiceChat(commands.Cog):
                         and self._accounts.enabled(member.id)
                         and (member.id in session.consents or member.id in session.invitations)
                     ):
-                        session.departures[member.id] = None
+                        count, _ = session.departures.get(member.id, (0, None))
+                        session.departures[member.id] = (count + 1, None)
                     if member.id in session.versions and (moved or after.mute or after.suppress):
                         session.invalidate(member.id)
                     if moved and after.channel == session.channel:
                         if member.id in session.departures:
-                            session.departures[member.id] = session.stamp(member.id)
+                            count, _ = session.departures[member.id]
+                            session.departures[member.id] = (count, session.stamp(member.id))
                         self._accounts.schedule(session, member.id)
             elif event in {"member_update", "member_remove"}:
                 if event == "member_update":

@@ -384,7 +384,10 @@ async def test_dm_revoke_follows_user_to_another_guild_until_account_changes(cog
     assert cog._accounts.enabled(7) and token is not None and second.consent_for(7) is token
 
 
-async def test_late_voice_disconnect_reinvites_only_the_always_participant(cog, start, notify):
+@pytest.mark.parametrize("moves", [1, 2])
+async def test_late_voice_disconnect_reinvites_only_the_always_participant(
+    cog, start, notify, moves
+):
     await cog.config.guild_from_id(123).audience.set("participants")
     session = await start(guest=True)
     assert await _change(cog, "always", session)
@@ -402,13 +405,15 @@ async def test_late_voice_disconnect_reinvites_only_the_always_participant(cog, 
     notify.side_effect = notice
     for uid in (7, 8):
         member = session.channel.guild.get_member(uid)
-        _move(cog, member, None)
-        _move(cog, member, session.channel)
+        for _ in range(moves):
+            _move(cog, member, None)
+            _move(cog, member, session.channel)
     await asyncio.wait_for(pending.wait(), 3)
     stale = session.version(7)
     # Discord의 음성 연결에서 늦게 도착한 퇴장 통지가 재입장 알림을 취소한다.
-    session.handle.on_leave(7)
-    session.handle.on_leave(8)
+    for _ in range(moves):
+        session.handle.on_leave(7)
+        session.handle.on_leave(8)
     assert not session.consents
     assert not session.accept_invitation(7, stale)
     await asyncio.wait_for(retry.wait(), 3)
