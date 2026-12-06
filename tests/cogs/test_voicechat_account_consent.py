@@ -26,20 +26,24 @@ async def notify(cog, monkeypatch):
 @pytest.fixture
 def start(cog, vc_ctx, monkeypatch, notify):
     clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
-    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
 
     async def connect(channel, callback, **kwargs):
         return SimpleNamespace(
-            channel=channel, close=AsyncMock(), forget=MagicMock(), stop_playback=MagicMock()
+            channel=channel,
+            close=AsyncMock(),
+            forget=MagicMock(),
+            stop_playback=MagicMock(),
+            on_leave=kwargs["on_leave"],
         )
 
-    monkeypatch.setattr(cog._sessions, "connect_voice", connect)
-
-    async def start_session(guild_id=123, *, guest=False):
+    async def start_session(guild_id=123, *, guest=False, cog=cog):
+        monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
+        monkeypatch.setattr(cog._sessions, "connect_voice", connect)
         ctx = vc_ctx if guild_id == vc_ctx.guild.id else voice_context(cog, guild_id, guild_id + 1)
         channel = ctx.author.voice.channel
         ctx.guild.me.voice = SimpleNamespace(channel=channel)
         if guest:
+            ctx.guild.owner_id = ctx.author.id
             member = SimpleNamespace(**{**vars(ctx.author), "id": 8})
             channel.members.append(member)
             ctx.guild.get_member = {7: ctx.author, 8: member}.get
@@ -320,3 +324,140 @@ async def test_global_revoke_stops_both_sessions_before_storage_unlocks(cog, sta
         assert not await _change(cog, "join", first)
     assert await asyncio.wait_for(revoke, 3)
     assert not cog._accounts.enabled(7)
+
+
+@pytest.mark.parametrize("from_other_guild", [False, True])
+async def test_reregistering_elsewhere_does_not_rejoin_a_paused_session(
+    cog, start, from_other_guild
+):
+    first = await start()
+    assert await _change(cog, "always", first)
+    assert await _change(cog, "leave", first)
+    assert await _change(cog, "revoke")
+    second = await start(456)
+    assert await _change(cog, "always", second if from_other_guild else None)
+    await _wait(first)
+    await _wait(second)
+    assert not second.consent_for(7).record_transcript
+    assert 7 in first.paused and first.consent_for(7) is None
+    assert await _change(cog, "join", first)
+    assert 7 not in first.paused and not first.consent_for(7).record_transcript
+
+
+async def test_failed_revoke_stays_blocked_across_cog_reload(cog, start, notify, monkeypatch):
+    first = await start()
+    assert await _change(cog, "always", first)
+    # 드라이버가 쓰기 전 실패하면 다음 Cog도 저장소에서 기존 동의를 읽는다.
+    with monkeypatch.context() as patch:
+        patch.setattr(cog.config._driver, "set", AsyncMock(side_effect=OSError))
+        with pytest.raises(OSError):
+            await _change(cog, "revoke")
+    assert first.consent_for(7) is None
+    bot = cog.bot
+    await bot.remove_cog("VoiceChat")
+    await voicechat.setup(bot)
+    fresh = bot.get_cog("VoiceChat")
+    assert await fresh.config.user_from_id(7).voice_opt_ins() == {"11": "v1"}
+    second = await start(456, cog=fresh)
+    await _wait(second)
+    assert second.consent_for(7) is None
+    notify.assert_not_awaited()
+    assert await _change(fresh, "revoke")
+    assert not await fresh.config.user_from_id(7).voice_opt_ins()
+    assert await _change(fresh, "always", second)
+    assert not second.consent_for(7).record_transcript
+
+
+async def test_dm_revoke_follows_user_to_another_guild_until_account_changes(cog, start):
+    first = await start()
+    assert await _change(cog, "always", first)
+    dm_marker = cog._accounts.version(7)
+    _move(cog, first.channel.guild.get_member(7), None)
+    second = await start(456)
+    await _wait(second)
+    assert first.consent_for(7) is None and second.consent_for(7)
+    assert await cog._accounts.change(7, dm_marker, "revoke", session=None)
+    assert not cog._accounts.enabled(7) and second.consent_for(7) is None
+    assert await _change(cog, "always", second)
+    token = second.consent_for(7)
+    assert not await cog._accounts.change(7, dm_marker, "revoke", session=None)
+    assert cog._accounts.enabled(7) and token is not None and second.consent_for(7) is token
+
+
+async def test_late_voice_disconnect_reinvites_only_the_always_participant(cog, start, notify):
+    await cog.config.guild_from_id(123).audience.set("participants")
+    session = await start(guest=True)
+    assert await _change(cog, "always", session)
+    assert await _change(cog, "record", session)
+    old_token = session.consent_for(7)
+    assert await _change(cog, "join", session, uid=8)
+    pending, retry = asyncio.Event(), asyncio.Event()
+
+    async def notice(*args):
+        if not pending.is_set():
+            pending.set()
+            await asyncio.Event().wait()
+        retry.set()
+
+    notify.side_effect = notice
+    for uid in (7, 8):
+        member = session.channel.guild.get_member(uid)
+        _move(cog, member, None)
+        _move(cog, member, session.channel)
+    await asyncio.wait_for(pending.wait(), 3)
+    stale = session.version(7)
+    # Discord의 음성 연결에서 늦게 도착한 퇴장 통지가 재입장 알림을 취소한다.
+    session.handle.on_leave(7)
+    session.handle.on_leave(8)
+    assert not session.consents
+    assert not session.accept_invitation(7, stale)
+    await asyncio.wait_for(retry.wait(), 3)
+    await _wait(session)
+    assert notify.await_count == 2
+    assert all(call.args[2].id == 7 for call in notify.await_args_list)
+    assert session.consent_for(8) is None
+    assert session.consent_for(7) is not old_token
+    assert not session.consent_for(7).record_transcript
+
+
+async def test_early_voice_disconnect_requires_evidence_of_reentry(cog, start, notify):
+    session = await start()
+    assert await _change(cog, "always", session)
+    assert await _change(cog, "record", session)
+    member = session.channel.guild.get_member(7)
+    session.handle.on_leave(7)
+    # 서버 캐시에 아직 같은 채널이 남아 있어도 재입장으로 간주하지 않는다.
+    assert member.voice.channel == session.channel
+    await _wait(session)
+    notify.assert_not_awaited()
+    assert session.consent_for(7) is None
+
+    _move(cog, member, None)
+    _move(cog, member, session.channel)
+    await _wait(session)
+    notify.assert_awaited_once_with(cog, session, member)
+    assert not session.consent_for(7).record_transcript
+
+
+async def test_other_bot_cannot_clear_a_pending_revocation(cog, start, notify, monkeypatch):
+    assert await _change(cog, "always")
+    with monkeypatch.context() as patch:
+        patch.setattr(cog.config._driver, "set", AsyncMock(side_effect=OSError))
+        with pytest.raises(OSError):
+            await _change(cog, "revoke")
+    assert cog._accounts.blocked(7)
+    cog.bot.user.id = 12
+    assert not cog._accounts.blocked(7)
+    assert await _change(cog, "always")
+    assert await _change(cog, "revoke")
+    assert await cog.config.user_from_id(7).voice_opt_ins() == {"11": "v1"}
+
+    cog.bot.user.id = 11
+    assert cog._accounts.blocked(7) and not cog._accounts.enabled(7)
+    session = await start()
+    await _wait(session)
+    notify.assert_not_awaited()
+    assert session.consent_for(7) is None
+    assert await _change(cog, "revoke")
+    assert not cog._accounts.blocked(7)
+    assert not await cog.config.user_from_id(7).voice_opt_ins()

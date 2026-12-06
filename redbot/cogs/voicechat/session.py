@@ -109,6 +109,8 @@ class _Session:
         self.consents = {}
         self.paused = set()
         self.invitations = {}
+        self.departures = {}
+        self.auto_join = None
         self.versions = {}
         self.serial = 0
         self.processing = None
@@ -244,6 +246,14 @@ class _Session:
         self.handle.forget(user_id)
         return True
 
+    def voice_disconnect(self, user_id):
+        # 음성 게이트웨이의 퇴장 통보가 서버의 재입장 통보보다 늦게 올 수도 있다.
+        reentered = self.departures.pop(user_id, None)
+        participating = user_id in self.consents or user_id in self.invitations
+        self.invalidate(user_id)
+        if participating and self.auto_join and reentered and self.stamp(user_id) == reentered:
+            self.auto_join(self, user_id)
+
     def invalidate(self, user_id):
         invitation = self.invitations.pop(user_id, None)
         if invitation is not None and invitation is not asyncio.current_task():
@@ -372,7 +382,7 @@ class _Session:
                 self.channel,
                 self.receive,
                 consent_for=self.consent_for,
-                on_leave=self.invalidate,
+                on_leave=self.voice_disconnect,
                 can_play=self.can_play,
             )
         if hasattr(self.handle, "track_utterances"):
@@ -744,6 +754,7 @@ class _Session:
         for invitation in self.invitations.values():
             invitation.cancel()
         self.invitations.clear()
+        self.departures.clear()
         self.paused.clear()
         self.consents.clear()
         self.incoming.clear()

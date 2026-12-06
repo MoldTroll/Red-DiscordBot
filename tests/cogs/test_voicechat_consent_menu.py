@@ -37,6 +37,7 @@ def setup():
         _closing=False,
         _accounts=SimpleNamespace(
             enabled=Mock(return_value=False),
+            blocked=Mock(return_value=False),
             version=Mock(return_value=object()),
             change=AsyncMock(return_value=True),
         ),
@@ -349,3 +350,89 @@ async def test_failed_revoke_explains_retry_without_exposing_error_details(setup
     assert "모든 서버에서 동의 철회" in message
     assert "다시 눌러" in message
     assert "비공개 상세 정보" not in caplog.text + message
+
+
+@pytest.mark.parametrize("source", ["auto", "notice"])
+@pytest.mark.parametrize("change", ["left", "ended", "new_session", "new_version"])
+async def test_private_revoke_survives_server_move_and_session_changes(setup, source, change):
+    cog, session, interaction = setup
+    cog._accounts.enabled.return_value = True
+    if source == "auto":
+        await notify_auto(cog, session, interaction.user)
+    else:
+        await _open(*setup)
+    menu = interaction.user.send.await_args.kwargs
+    interaction.guild_id = None
+    other = cog._sessions.sessions[2] = _session(2)
+    other.channel.guild.name = "다른 서버 이름"
+    session.channel.name = "변경된 채널 이름"
+    if change == "ended":
+        del cog._sessions.sessions[1]
+    elif change == "new_session":
+        session.session_id += "-new"
+    else:
+        session.version.return_value += 1
+        session.eligible.return_value = change == "new_version"
+    cog._accounts.enabled.return_value = False
+    await _buttons(menu)["모든 서버에서 동의 철회"].callback(interaction)
+    cog._accounts.change.assert_awaited_once_with(
+        7, menu["view"].account_version, "revoke", session=None, version=None
+    )
+    response = interaction.edit_original_response.await_args.kwargs
+    assert "철회했어요" in response["content"]
+    assert other.channel.guild.name not in response["content"]
+    assert (session.channel.name in response["content"]) == (change == "new_version")
+
+
+async def test_old_private_revoke_never_retries_with_new_account_marker(setup):
+    cog, session, interaction = setup
+    cog._accounts.enabled.return_value = True
+    await notify_auto(cog, session, interaction.user)
+    menu = interaction.user.send.await_args.kwargs
+    interaction.guild_id = None
+    cog._sessions.sessions.clear()
+    current = cog._accounts.version.return_value = object()
+    cog._accounts.change.side_effect = lambda uid, marker, *args, **kwargs: marker is current
+    await _buttons(menu)["모든 서버에서 동의 철회"].callback(interaction)
+    cog._accounts.change.assert_awaited_once_with(
+        7, menu["view"].account_version, "revoke", session=None, version=None
+    )
+    response = interaction.edit_original_response.await_args.kwargs
+    assert "적용하지 않았어요" in response["content"]
+    assert "이 봇에 항상 참여 · 켜짐" in response["content"]
+    assert response["view"].account_version is current
+
+
+async def test_private_channel_fallback_revoke_still_requires_original_session(setup):
+    cog, session, interaction = setup
+    interaction.user.send.side_effect = discord.Forbidden(
+        SimpleNamespace(status=403, reason=""), ""
+    )
+    await _open(*setup)
+    menu = interaction.edit_original_response.await_args.kwargs
+    interaction.message.flags.ephemeral = True
+    session.session_id += "-new"
+    await _buttons(menu)["모든 서버에서 동의 철회"].callback(interaction)
+    cog._accounts.change.assert_not_awaited()
+
+
+@pytest.mark.parametrize("has_session", [True, False])
+async def test_pending_revoke_only_offers_retry_and_refresh(setup, has_session):
+    cog, session, interaction = setup
+    cog._accounts.blocked.return_value = True
+    if not has_session:
+        cog._sessions.sessions.clear()
+    interaction.guild_id = None
+    ctx = SimpleNamespace(
+        guild=None, channel=interaction.channel, author=interaction.user, send=AsyncMock()
+    )
+    await open_menus(cog, ctx)
+    menu = ctx.send.await_args.kwargs
+    assert "철회 저장 대기" in menu["content"]
+    assert "재시작 전에" in menu["content"]
+    assert set(_buttons(menu)) == {"모든 서버에서 동의 철회", "상태 새로고침"}
+    cog._accounts.blocked.return_value = False
+    await _buttons(menu)["모든 서버에서 동의 철회"].callback(interaction)
+    response = interaction.edit_original_response.await_args.kwargs
+    assert "철회 저장 대기" not in response["content"]
+    assert "철회했어요" in response["content"]

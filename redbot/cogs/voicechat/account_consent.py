@@ -22,7 +22,8 @@ class AccountConsent:
         self.finish = finish
         self._preferences = {}
         self._versions = WeakValueDictionary()
-        self._blocked = set()
+        # 저장 실패 뒤 Cog만 다시 불러와도 이전 동의가 살아나지 않게 한다.
+        self._blocked = vars(cog.bot).setdefault("_voice_pending_revocations", {})
         self._writes = asyncio.Lock()
         self._notices = asyncio.Semaphore(3)
 
@@ -47,8 +48,13 @@ class AccountConsent:
         return (
             type(bot_id) is int
             and 0 < bot_id < 2**64
+            and not self.blocked(user_id)
             and self._preferences.get(user_id, {}).get(str(bot_id)) == POLICY
         )
+
+    def blocked(self, user_id):
+        pending = self._blocked.get(user_id, ())
+        return None in pending or self._bot_id() in pending
 
     def version(self, user_id):
         bot_id = self._bot_id()
@@ -65,23 +71,25 @@ class AccountConsent:
             and session.versions.get(user_id, (None,))[0] == version
         )
 
-    def _invalidate(self, user_id):
-        self._blocked.add(user_id)
+    def _invalidate(self, user_id, *, deleting=False):
+        self._blocked.setdefault(user_id, set()).add(None if deleting else self._bot_id())
         self._versions.pop(user_id, None)
         for session in self.cog._sessions.sessions.values():
             session.invalidate(user_id)
-            session.paused.discard(user_id)
+            session.departures.pop(user_id, None)
+            if deleting:
+                session.paused.discard(user_id)
 
     async def delete(self, user_id):
-        self._invalidate(user_id)
+        self._invalidate(user_id, deleting=True)
         async with self._writes:
-            self._invalidate(user_id)
+            self._invalidate(user_id, deleting=True)
             group = self.cog.config.user_from_id(user_id)
             async with group.get_lock():
                 await group.voice_opt_ins.set({})
                 await group.clear()
             self._preferences.pop(user_id, None)
-            self._blocked.discard(user_id)
+            self._blocked.pop(user_id, None)
 
     async def change(self, user_id, account_version, action, *, session=None, version=None):
         if (
@@ -91,13 +99,16 @@ class AccountConsent:
             or type(self._bot_id()) is not int
             or not 0 < self._bot_id() < 2**64
             or self.version(user_id) is not account_version
-            or (user_id in self._blocked and action != "revoke")
+            or (self.blocked(user_id) and action != "revoke")
             or (session is not None and not self._current(session, user_id, version))
         ):
             return False
         if action not in {"always", "revoke"}:
             return session is not None and await session.change_consent(user_id, version, action)
         if action == "revoke":
+            if None in self._blocked.get(user_id, ()):
+                await self.finish(self.delete(user_id))
+                return True
             # 다른 설정의 저장을 기다리는 동안에도 기존 발화·재생·자동 참여는 즉시 차단한다.
             self._invalidate(user_id)
         elif self.enabled(user_id) or (
@@ -141,7 +152,10 @@ class AccountConsent:
             if action == "always" and self.version(user_id) is not marker:
                 return False
             self._versions.pop(user_id, None)
-            self._blocked.discard(user_id)
+            if action == "revoke" and user_id in self._blocked:
+                self._blocked[user_id].discard(marker.bot_id)
+                if not self._blocked[user_id]:
+                    del self._blocked[user_id]
             if saved:
                 self._preferences[user_id] = saved
             else:
@@ -149,7 +163,7 @@ class AccountConsent:
             next_marker = self.version(user_id)
         if action == "always" and not self.cog._closing:
             if session is not None and self._current(session, user_id, version):
-                if session.consent_for(user_id) is None:
+                if session.consent_for(user_id) is None and user_id not in session.paused:
                     await session.change_consent(user_id, version, "join")
             if self.version(user_id) is next_marker:
                 for active in self.cog._sessions.sessions.values():
@@ -160,7 +174,6 @@ class AccountConsent:
         if (
             self.cog._closing
             or not self.enabled(user_id)
-            or user_id in self._blocked
             or user_id in session.paused
             or user_id in session.consents
             or user_id in session.invitations
@@ -179,7 +192,6 @@ class AccountConsent:
                 not self.cog._closing
                 and self.version(user_id) is marker
                 and self.enabled(user_id)
-                and user_id not in self._blocked
                 and self._current(session, user_id, version)
                 and user_id not in session.paused
                 and user_id not in session.consents

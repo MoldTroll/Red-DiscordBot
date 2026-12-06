@@ -20,6 +20,15 @@ def _name(item):
 
 
 def _description(view, session, token, automatic):
+    if view.blocked:
+        return (
+            f"**내 음성 참여 설정**\n봇 {_name(view.cog.bot.user)}\n"
+            "**이 봇에 항상 참여 · 철회 저장 대기**\n\n"
+            "내 음성 참여는 현재 차단됐어요. 철회 저장을 확인하기 전에 봇을 재시작하면 "
+            "이전 동의가 적용될 수 있어요. **상태 새로고침** 후에도 이 안내가 보이면 "
+            "**모든 서버에서 동의 철회**를 다시 눌러 주세요. 재시작 전에 저장 결과를 확인해 주세요.\n"
+            f"{_REOPEN}"
+        )
     heading = (
         f"**내 음성 참여 설정**\n봇 {_name(view.cog.bot.user)}\n"
         f"**이 봇에 항상 참여 · {'켜짐' if view.always else '꺼짐'}**\n"
@@ -168,18 +177,19 @@ class _PersonalView(_ConsentView):
         self.ephemeral = ephemeral
         self.version = session.version(user_id) if session else None
         self.account_version = cog._accounts.version(user_id)
+        self.blocked = cog._accounts.blocked(user_id)
         self.always = cog._accounts.enabled(user_id)
-        if session:
+        if session and not self.blocked:
             if not token and not automatic:
                 label = "이번 대화에 참여" if self.always else "이번 대화만 참여"
                 self._button("join", label, discord.ButtonStyle.success)
             # 자동 알림을 보내는 동안 메뉴를 새로 열어도 참여를 막을 수 있다.
             if token or automatic or (self.always and user_id not in session.paused):
                 self._button("leave", "이번 대화에서 빠지기", discord.ButtonStyle.danger)
-        if not self.always and not ephemeral:
+        if not self.always and not ephemeral and not self.blocked:
             self._button("always", "이 봇에 항상 참여", discord.ButtonStyle.primary)
         self._button("revoke", "모든 서버에서 동의 철회", discord.ButtonStyle.danger, row=1)
-        if token:
+        if token and not self.blocked:
             if token.record_transcript:
                 self._button("no_record", "원문 기록 철회", row=2)
             else:
@@ -210,15 +220,17 @@ class _PersonalView(_ConsentView):
             return await interaction.response.send_message(_EXPIRED, ephemeral=True)
         self.stop()
         await interaction.response.defer()
+        # 개인 DM의 전체 철회는 계정 세대에만 묶어 퇴장·서버 이동 뒤에도 허용한다.
+        account_revoke = action == "revoke" and not self.ephemeral
         session = self._session() if self.session_id else None
-        if not self._current() or (self.session_id and session is None):
+        if not self._current() or (self.session_id and session is None and not account_revoke):
             return await interaction.edit_original_response(content=_EXPIRED, view=None)
         changed = action == "refresh" or await self.cog._accounts.change(
             self.user_id,
             self.account_version,
             action,
-            session=session,
-            version=self.version,
+            session=None if account_revoke else session,
+            version=None if account_revoke else self.version,
         )
         if session and (
             not await session.eligible(self.user_id) or session is not self._session()

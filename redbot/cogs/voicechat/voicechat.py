@@ -650,6 +650,7 @@ class VoiceChat(commands.Cog):
             )
             notice = None
             session = self._sessions.sessions[guild_id]
+            session.auto_join = self._accounts.schedule
             for member in channel.members:
                 self._accounts.schedule(session, member.id)
         except SettingsError as exc:
@@ -731,11 +732,19 @@ class VoiceChat(commands.Cog):
                     ):
                         self._interrupt(guild_id)
                 else:
-                    if member.id in session.versions and (
-                        before.channel != after.channel or after.mute or after.suppress
+                    moved = before.channel != after.channel
+                    if (
+                        moved
+                        and before.channel == session.channel
+                        and self._accounts.enabled(member.id)
+                        and (member.id in session.consents or member.id in session.invitations)
                     ):
+                        session.departures[member.id] = None
+                    if member.id in session.versions and (moved or after.mute or after.suppress):
                         session.invalidate(member.id)
-                    if before.channel != after.channel and after.channel == session.channel:
+                    if moved and after.channel == session.channel:
+                        if member.id in session.departures:
+                            session.departures[member.id] = session.stamp(member.id)
                         self._accounts.schedule(session, member.id)
             elif event in {"member_update", "member_remove"}:
                 if event == "member_update":
