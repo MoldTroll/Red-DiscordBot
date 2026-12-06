@@ -33,11 +33,11 @@ async def chat(red, empty_guild, monkeypatch, tmp_path):
     monkeypatch.setattr(data_manager, "config_file", tmp_path / "config.json")
     monkeypatch.setattr(data_manager, "_instance_name", "red-test")
     red.owner_ids.add(7)
-    owner = SimpleNamespace(author=discord.Object(id=7), send=AsyncMock())
     await voicechat.setup(red)
     cog = red.get_cog("VoiceChat")
     guild = MagicMock(spec=discord.Guild)
     guild.id, guild.owner_id, guild.unavailable = empty_guild.id, 7, False
+    owner = SimpleNamespace(guild=guild, author=discord.Object(id=7), send=AsyncMock())
     guild.me = MagicMock(spec=discord.Member)
     guild.me.id, guild.me.bot = BOT_ID, True
     monkeypatch.setattr(red._connection, "user", guild.me)
@@ -1204,7 +1204,7 @@ async def test_channel_capacity_and_expiry_release_history_without_new_message(c
     cog = chat.cog
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
     monkeypatch.setattr(text, "MAX_TEXT_CHANNELS", 1)
-    monkeypatch.setattr(text, "HISTORY_SECONDS", 0.5)
+    monkeypatch.setattr(text, "SECONDS_PER_MINUTE", 0.25)
     await cog._text.handle(chat.message(f"{MENTION} 사라질 질문"))
     await cog._text.handle(chat.message(f"{MENTION} 다른 채널", target=chat.thread))
     chat.thread.send.assert_not_awaited()
@@ -1223,6 +1223,7 @@ async def test_channel_capacity_and_expiry_release_history_without_new_message(c
         ("revoke", None),
         ("unload", None),
         ("revoke_then_unload", None),
+        ("history", None),
         ("delete", None),
         ("revoke", discord.NotFound),
         ("revoke", discord.Forbidden),
@@ -1246,6 +1247,8 @@ async def test_invalidation_removes_late_discord_post(chat, action, delete_error
     await asyncio.wait_for(accepted.wait(), 3)
     if action == "revoke":
         invalidation = cog.revoke.callback(cog, chat.owner, chat.guild.id)
+    elif action == "history":
+        invalidation = cog.history.callback(cog, chat.owner, 1, 0)
     elif action in ("unload", "revoke_then_unload"):
         if action == "revoke_then_unload":
             await cog.revoke.callback(cog, chat.owner, chat.guild.id)
@@ -1259,7 +1262,7 @@ async def test_invalidation_removes_late_discord_post(chat, action, delete_error
         async with asyncio.timeout(3):
             while cog._text.channels or (action == "revoke_then_unload" and not cog._closing):
                 await asyncio.sleep(0)
-        if action != "revoke":
+        if action not in ("revoke", "history"):
             assert not invalidate.done()
     finally:
         release.set()
@@ -1407,17 +1410,83 @@ async def test_participant_limit_resets_derived_text_alongside_its_tags(chat, mo
     assert len(room.participants) == len(room.history) == 1
 
 
-async def test_oldest_question_and_reply_are_trimmed_together(chat):
-    from redbot.cogs.voicechat.session import MAX_TURNS
+async def test_history_command_checks_owner_and_persists_per_guild(chat, gateway, monkeypatch):
+    from redbot.core import commands
+
+    cog = chat.cog
+    setting = cog.config.guild_from_id(chat.guild.id).text_history
+    with pytest.raises(commands.CheckFailure):
+        await cog.history.callback(cog, SimpleNamespace(author=chat.author), 5, 12)
+    cog.bot.owner_ids.add(chat.author.id)
+    monkeypatch.setattr(cog.bot, "command_prefix", AsyncMock(return_value=["!"]))
+    send = AsyncMock()
+    monkeypatch.setattr(commands.Context, "send", send)
+    await gateway(chat.message("!voicechat history"))
+    assert "2분" in send.await_args.args[0] and "9쌍" in send.await_args.args[0]
+    await gateway(chat.message("!voicechat history 5 12"))
+    assert await setting() == {"minutes": 5, "pairs": 12}
+    assert await cog.config.guild_from_id(chat.guild.id + 1).text_history() == {
+        "minutes": 2,
+        "pairs": 9,
+    }
+
+
+async def test_history_change_forgets_channels_and_zero_pairs_keeps_no_history(chat):
+    cog = chat.cog
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    for target in (chat.channel, chat.thread):
+        await cog._text.handle(chat.message(f"{MENTION} 이전 대화", target=target))
+    for args in ((), (2, 9), (3,), (0, 1), (61, 1), (1, -1), (1, 31)):
+        await cog.history.callback(cog, chat.owner, *args)
+        assert len(cog._text.channels) == 2
+        assert await cog.config.guild_from_id(chat.guild.id).text_history() == {
+            "minutes": 2,
+            "pairs": 9,
+        }
+    await cog.history.callback(cog, chat.owner, 5, 0)
+    assert not cog._text.channels
+    for question in ("처음", "다음"):
+        await cog._text.handle(chat.message(f"{MENTION} {question}"))
+        assert sent_texts(chat.request.await_args) == [question]
+        assert not cog._text.channels
+    assert chat.channel.send.await_count == 3
+
+
+async def test_history_expiry_is_independent_of_current_request_deadline(chat, monkeypatch):
+    from redbot.cogs.voicechat import text
 
     cog = chat.cog
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
-    for i in range(MAX_TURNS):
+    await cog.history.callback(cog, chat.owner, 1, 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(text, "SECONDS_PER_MINUTE", 0)
+        await cog._text.handle(chat.message(f"{MENTION} 짧은 기록"))
+    chat.channel.send.assert_awaited_once()
+    assert not cog._text.channels
+    await cog.history.callback(cog, chat.owner, 60, 30)
+    monkeypatch.setattr(text, "TEXT_REQUEST_SECONDS", 0)
+    await cog._text.handle(chat.message(f"{MENTION} 처리 기한이 지난 멘션"))
+    chat.request.assert_awaited_once()
+    assert not cog._text.channels
+
+
+@pytest.mark.parametrize(("minutes", "pairs"), [(2, 9), (1, 1), (60, 30)])
+async def test_oldest_question_and_reply_are_trimmed_together(chat, minutes, pairs):
+    loop = asyncio.get_running_loop()
+
+    cog = chat.cog
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    if (minutes, pairs) != (2, 9):
+        await cog.history.callback(cog, chat.owner, minutes, pairs)
+    for i in range(pairs + 2):
+        start = loop.time()
         await cog._text.handle(chat.message(f"{MENTION} 질문 {i}"))
+    history = cog._text.channels[chat.guild.id, chat.channel.id].history
+    assert len(history) == pairs
+    assert start + minutes * 60 <= history[-1][0] <= loop.time() + minutes * 60
     turns = sent_texts(chat.request.await_args)
-    assert len(turns) <= MAX_TURNS
-    assert turns[1::2] == [REPLY.text] * (len(turns) // 2)
-    assert turns[::2] == [f"질문 {i}" for i in range(MAX_TURNS - (len(turns) // 2 + 1), MAX_TURNS)]
+    assert turns[1::2] == [REPLY.text] * pairs
+    assert turns[::2] == [f"질문 {i}" for i in range(1, pairs + 2)]
 
 
 @pytest.mark.parametrize("stage", ["engine", "send"])
@@ -1480,6 +1549,7 @@ async def test_current_channel_and_member_access_after_red_policy_wait(
 async def test_followup_without_history_permission_sends_only_current_question(chat, denied):
     cog = chat.cog
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    await cog.history.callback(cog, chat.owner, 60, 30)
     await cog._text.handle(chat.message(f"{MENTION} 이전 사람의 문장"))
     question = chat.message(f"{MENTION} 제 질문")
     reader = MagicMock(spec=discord.Member)

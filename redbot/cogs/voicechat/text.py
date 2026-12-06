@@ -12,16 +12,28 @@ from datetime import datetime, timezone
 
 import discord
 
-from .services import MAX_TRANSCRIPT_CHARS, ServiceError, Turn
-from .session import HISTORY_SECONDS, MAX_TURNS
+from .services import MAX_TEXT_PAIRS, MAX_TRANSCRIPT_CHARS, ServiceError, Turn
+from .session import MAX_TURNS
 from .settings import SettingsError, build_engine, read_settings
 
 
 log = logging.getLogger("red.cogs.voicechat")
 MAX_TEXT_CHANNELS = 64
+MAX_TEXT_MINUTES = 60
+SECONDS_PER_MINUTE = 60
+TEXT_REQUEST_SECONDS = 120
 DISCORD_TIMEOUT = 30
 _ADDRESS = re.compile(r"<@([!&]?)([0-9]+)>\s+")
 _EXTRA_MENTION = re.compile(r"<@[!&]?[0-9]+>")
+
+
+def valid_history_limits(minutes, pairs):
+    return (
+        type(minutes) is int
+        and 1 <= minutes <= MAX_TEXT_MINUTES
+        and type(pairs) is int
+        and 0 <= pairs <= MAX_TEXT_PAIRS
+    )
 
 
 def _question(message):
@@ -124,8 +136,8 @@ async def _delete_invalid_reply(posted):
 @dataclass
 class _Conversation:
     private_thread: discord.Thread | None
-    # 다음 질문까지 포함해 엔진의 한도를 지키고 질문과 답을 항상 쌍으로 만료시킨다.
-    history: deque = field(default_factory=lambda: deque(maxlen=(MAX_TURNS - 1) // 2))
+    minutes: int = 0
+    history: deque = field(default_factory=lambda: deque(maxlen=0))
     speaker_key: bytes = field(default_factory=lambda: os.urandom(16))
     participants: set[str] = field(default_factory=set)
     requester: str | None = None
@@ -277,7 +289,9 @@ class TextMentions:
         room.task = asyncio.current_task()
         room.requester = room.speaker(message.author.id)
         self._active[room.task] = key, room
-        expires = asyncio.get_running_loop().time() + HISTORY_SECONDS
+        loop = asyncio.get_running_loop()
+        received = loop.time()
+        deadline = received + TEXT_REQUEST_SECONDS
 
         async def permitted(history_used=False):
             return (
@@ -285,7 +299,7 @@ class TextMentions:
                 and self.cog._is_allowed(key[0])
                 and self.channels.get(key) is room
                 and (role is None or _dedicated_role(self.cog.bot, message.guild, role))
-                and asyncio.get_running_loop().time() < expires
+                and loop.time() < deadline
             )
 
         async def requester_permitted(history_used=False):
@@ -301,6 +315,15 @@ class TextMentions:
             return await permitted(history_used)
 
         try:
+            if not room.minutes:
+                # 한도를 바꾸면 기존 방을 비운다. 저장 중 생긴 방은 새 설정을 기다린다.
+                setting = self.cog.config.guild_from_id(key[0]).text_history
+                async with setting.get_lock():
+                    limits = await setting()
+                if not valid_history_limits(limits["minutes"], limits["pairs"]):
+                    raise SettingsError("텍스트 대화 기록 한도를 확인하세요.")
+                room.minutes = limits["minutes"]
+                room.history = deque(maxlen=limits["pairs"])
             if not await permitted():
                 return
             self._expire(key, room)
@@ -326,14 +349,11 @@ class TextMentions:
                 message, uncached_author, history_used=True
             )
             turns = [turn for _, pair in room.history for turn in pair] if history_used else []
-            earliest_expiry = room.history[0][0] if history_used else expires
+            earliest_expiry = room.history[0][0] if history_used else deadline
 
             async def can_send():
                 # 원장 잠금을 기다리는 동안 바뀐 권한과 전송할 문맥의 만료를 확인한다.
-                return (
-                    await requester_permitted(history_used)
-                    and asyncio.get_running_loop().time() < earliest_expiry
-                )
+                return await requester_permitted(history_used) and loop.time() < earliest_expiry
 
             reply = await engine.respond(character, [*turns, current], can_send=can_send)
             if not await requester_permitted(history_used):
@@ -356,8 +376,10 @@ class TextMentions:
                 if role is not None:
                     log.info("전용 역할 멘션 답변 전송 완료")
                 answer = Turn("캐릭터", datetime.now(timezone.utc).isoformat(), reply.text)
-                room.history.append((expires, (current, answer)))
-                room.participants.add(room.requester)
+                expires = received + room.minutes * SECONDS_PER_MINUTE
+                if room.history.maxlen and loop.time() < expires:
+                    room.history.append((expires, (current, answer)))
+                    room.participants.add(room.requester)
         except asyncio.CancelledError:
             if self.channels.get(key) is room:
                 raise
