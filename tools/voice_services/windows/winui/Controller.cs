@@ -1,14 +1,25 @@
 using System.ComponentModel;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 namespace RedVoiceTray;
 
-internal sealed record Result(bool Success, string Message, string Revision, string State);
+internal sealed record Result(bool Success, string Message, string Revision, string State)
+{
+#if STT
+    internal const string TraceUnavailable = "전사 기록 상태를 확인할 수 없습니다.";
+    public int DebugSeconds { get; init; }
+    public string DebugFile { get; init; } = "";
+    public string DebugError { get; init; } = "";
+#endif
+}
 
 internal static class Controller
 {
@@ -29,27 +40,42 @@ internal static class Controller
             PipeTransmissionMode.Message, PipeOptions.Asynchronous, 0, 0, security);
     }
 
+    [DllImport("kernel32.dll")]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out int pid);
+
+    private static async Task<ReadOnlyMemory<byte>> ExchangeAsync(string name, string command, NativeJob job = null)
+    {
+        using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut,
+            PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
+        int connectTimeout = command == "status" ? 1200 : 6000;
+        await pipe.ConnectAsync(job == null ? connectTimeout : 500);
+        if (!User.Equals(pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))))
+            throw new UnauthorizedAccessException();
+        // 전사 기록 명령은 이번에 시작한 워커의 파이프에만 보낸다.
+        if (job != null && (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out int pid) || !job.ContainsProcess(pid)))
+            throw new UnauthorizedAccessException();
+        pipe.ReadMode = PipeTransmissionMode.Message;
+        using var timeout = new CancellationTokenSource(job == null ? 8000 : 1000);
+        await pipe.WriteAsync(Encoding.ASCII.GetBytes(command), timeout.Token);
+        var response = new byte[job == null ? 4096 : 256];
+        int count = await pipe.ReadAsync(response, timeout.Token);
+        if (count == 0 || !pipe.IsMessageComplete) throw new IOException();
+        return response.AsMemory(0, count);
+    }
+
     internal static async Task<Result> SendAsync(string command)
     {
-        if (command is not ("start" or "stop" or "restart" or "status" or "exit"))
+        bool supported = command is "start" or "stop" or "restart" or "status" or "exit";
+#if STT
+        supported |= command is "debug-start" or "debug-stop" or "debug-status";
+#endif
+        if (!supported)
             return new(false, "지원하지 않는 명령입니다.", "", "error");
         try
         {
-            using var pipe = new NamedPipeClientStream(".", Name, PipeDirection.InOut,
-                PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
-            await pipe.ConnectAsync(command == "status" ? 1200 : 6000);
-            if (!User.Equals(pipe.GetAccessControl().GetOwner(typeof(SecurityIdentifier))))
-                throw new UnauthorizedAccessException();
-            pipe.ReadMode = PipeTransmissionMode.Message;
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
-            await pipe.WriteAsync(Encoding.ASCII.GetBytes(command), timeout.Token);
-            var response = new byte[4096];
-            int count = await pipe.ReadAsync(response, timeout.Token);
-            if (count > 0 && pipe.IsMessageComplete)
-            {
-                var result = JsonSerializer.Deserialize<Result>(response.AsSpan(0, count));
-                if (result != null) return result;
-            }
+            var response = await ExchangeAsync(Name, command);
+            var result = JsonSerializer.Deserialize<Result>(response.Span);
+            if (result != null) return result;
         }
         catch (TimeoutException) { return new(false, "백그라운드 작업에 연결할 수 없습니다.", "", "offline"); }
         catch (UnauthorizedAccessException) { return new(false, "작업을 실행한 Windows 계정을 확인하세요.", "", "error"); }
@@ -65,7 +91,7 @@ internal static class Controller
         using (pipe)
         using (var service = new Supervisor())
         {
-            service.Act("start");
+            service.Start();
             while (!stop.IsCancellationRequested)
             {
                 try
@@ -98,7 +124,7 @@ internal static class Controller
             timeout.CancelAfter(Timeout.Infinite);
             string command = Encoding.ASCII.GetString(buffer, 0, count);
             service.Refresh();
-            var result = service.Act(command);
+            var result = await service.ActAsync(command);
             exit = command == "exit";
             timeout.CancelAfter(2000);
             await pipe.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(result), timeout.Token);
@@ -118,11 +144,24 @@ internal static class Controller
         private long retryAt;
         private Result status = new(false, "중지됨", "", "stopped");
 
-        internal Result Act(string command)
+        internal async ValueTask<Result> ActAsync(string command)
         {
             switch (command)
             {
+#if STT
+                case "debug-start":
+                case "debug-stop":
+                case "debug-status":
+                    if (command == "debug-start" && !status.Success)
+                        return status with { Success = false, DebugError = "워커가 준비된 뒤 다시 시작하세요." };
+                    if (worker != null) await UpdateTraceAsync(command);
+                    return status with { Success = status.DebugError.Length == 0 };
+#endif
                 case "status":
+#if STT
+                    if (status.DebugSeconds > 0 || status.DebugError == Result.TraceUnavailable)
+                        await UpdateTraceAsync("debug-status");
+#endif
                     return status;
                 case "exit":
                 case "stop":
@@ -139,7 +178,37 @@ internal static class Controller
             }
         }
 
-        private void Start()
+#if STT
+        private async Task UpdateTraceAsync(string command)
+        {
+            try
+            {
+                var response = await ExchangeAsync(worker.TracePipe, command, worker.Job);
+                using var doc = JsonDocument.Parse(response);
+                var data = doc.RootElement;
+                int seconds = data.GetProperty("seconds").GetInt32();
+                string file = data.GetProperty("file").GetString();
+                bool error = data.GetProperty("error").GetBoolean();
+                if (data.EnumerateObject().Count() != 3 || seconds is < 0 or > 600 ||
+                    file == null || (seconds > 0 && file.Length == 0) ||
+                    (file.Length != 0 && !Regex.IsMatch(file, @"\A[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}\.jsonl\z")))
+                    throw new FormatException();
+                status = status with
+                {
+                    DebugSeconds = seconds,
+                    DebugFile = file,
+                    DebugError = error ? "전사 기록에 실패했습니다. 파일과 권한을 확인하세요." : ""
+                };
+            }
+            catch (Exception)
+            {
+                // 제어 응답이 유실되면 다음 조회에서 기록 여부만 다시 확인한다.
+                status = status with { DebugError = Result.TraceUnavailable };
+            }
+        }
+#endif
+
+        internal void Start()
         {
             retryAt = 0;
             try
@@ -194,9 +263,9 @@ internal static class Controller
             {
                 string error = health.Result;
                 if (error == null)
-                    status = new(true, "정상 동작 중", status.Revision, "ready");
+                    status = status with { Success = true, Message = "정상 동작 중", State = "ready" };
                 else if (error != "Waiting for worker listener" || status.State != "starting")
-                    status = new(false, HealthMessage(error), status.Revision, "error");
+                    status = status with { Success = false, Message = HealthMessage(error), State = "error" };
                 health = null;
             }
             if (health == null && Environment.TickCount64 >= nextProbe)

@@ -130,15 +130,20 @@ namespace RedVoiceTray
                     if (Marshal.ReadInt32(row, v6 ? 48 : 0) != 5) continue; // ESTABLISHED
                     if (!MatchesEndpoint(row, v6 ? 0 : 4, server, v6) ||
                         !MatchesEndpoint(row, v6 ? 24 : 12, client, v6)) continue;
-                    using (var owner = OpenProcess(0x400, false, Marshal.ReadInt32(row, v6 ? 52 : 20)))
-                    {
-                        bool member;
-                        return !owner.IsInvalid && IsProcessInJob(owner, job, out member) && member;
-                    }
+                    return ContainsProcess(Marshal.ReadInt32(row, v6 ? 52 : 20));
                 }
                 return false;
             }
             finally { Marshal.FreeHGlobal(table); }
+        }
+
+        internal bool ContainsProcess(int pid)
+        {
+            using (var owner = OpenProcess(0x400, false, pid))
+            {
+                bool member;
+                return !owner.IsInvalid && IsProcessInJob(owner, job, out member) && member;
+            }
         }
 
         private static bool MatchesEndpoint(IntPtr row, int offset, IPEndPoint endpoint, bool v6)
