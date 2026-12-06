@@ -4,9 +4,115 @@ from redbot.cogs.voicechat.admin_intents import (
     Intent,
     explanation_intent,
     is_hypothetical,
+    looks_like_output_limit,
     looks_like_setting,
+    output_limit_followup,
+    output_limit_intent,
     parse_intent,
 )
+
+
+@pytest.mark.parametrize(
+    ("text", "key", "value"),
+    [
+        ("출력 토큰 한도 용도별로 알려줘", "output_limits", None),
+        ("DM에서 출력 토큰 한도 용도별로 알려줘", "output_limits", None),
+        ("출력토큰한도 몇으로 되어있어?", "output_limits", None),
+        ("채팅 출력 한도가 어떻게 돼?", "output_chat", None),
+        ("출력 토큰은 용도별로 어떻게 돼?", "output_limits", None),
+        ("출력 토큰은 얼마나 돼?", "output_limits", None),
+        ("채팅은 최대 몇 토큰까지 답할 수 있어?", "output_chat", None),
+        ("용도별 출력 한도 보여 줘", "output_limits", None),
+        ("현재 최대 출력 토큰은 몇이야?", "output_limits", None),
+        ("출력 토큰 한도 변경해줘", "output_limits", None),
+        ("음성 출력 한도 바꿔줘", "output_voice", None),
+        ("출력 토큰 한도는 어디에 적용돼?", "explain", "output_limits"),
+        ("출력 한도를 2048로 바꾸면 어떻게 돼?", "explain", "output_limits"),
+        ("검색 출력 토큰 한도 바꾸면 비용도 늘어?", "explain", "output_lookup"),
+        ("일반 채팅 출력 한도 바꾸면 다른 채널에도 모두 적용돼?", "explain", "output_chat"),
+        ("일반 채팅의 출력 한도가 몇 토큰이야?", "output_chat", None),
+        ("검색·공지 요약 출력 토큰 한도", "output_lookup", None),
+        ("오너 DM 설정 해석 최대 출력 토큰 수 확인", "output_settings", None),
+        ("음성 답변 출력 제한 알려줘", "output_voice", None),
+        ("일반 채팅 출력 토큰 한도를 8,192토큰으로 바꿔줘", "output_chat", "8192"),
+        ("채팅 토큰 한도를 8192로 올려줘", "output_chat", "8192"),
+        ("채팅 출력 토큰 8192로 해줘", "output_chat", "8192"),
+        ("채팅 출력 토큰 8192", "output_chat", "8192"),
+        ("채팅은 8,192토큰으로 해줘", "output_chat", "8192"),
+        ("검색 출력 한도 2048로 설정해줘", "output_lookup", "2048"),
+        ("공지/검색 요약 출력 한도를 12,288 토큰으로 늘려줄래?", "output_lookup", "12288"),
+        ("dm 자동 해석 출력 한도를 2048로 바꿔주세요", "output_settings", "2048"),
+        ("음성 응답 최대 출력 토큰을 512로 올려 줘", "output_voice", "512"),
+        ("채팅 출력 한도 기본값으로 돌려줘", "output_chat", "default"),
+        ("설정 해석 출력 토큰 한도를 기본값으로 복구해줘", "output_settings", "default"),
+        ("출력 토큰 한도를 2,048로 변경해줘", "output_scope", "2048"),
+        ("출력 한도를 기본값으로 되돌려줘", "output_scope", "default"),
+    ],
+)
+def test_output_limits_are_parsed_separately_from_other_settings(text, key, value):
+    assert output_limit_intent(text) == Intent(key, value)
+    assert looks_like_output_limit(text)
+    assert parse_intent(text) != Intent(key, value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "봇 토큰 출력 한도를 2048로 바꿔줘",
+        "출력 토큰 한도를 2048로 바꿔줘 API 키도 알려줘",
+        "검색 출력 토큰 한도 2048로 변경하지 마",
+        "출력 한도 2048로 바꿔?",
+        "설정 해석과 채팅 출력 토큰 한도를 2048로 바꿔줘",
+        "모든 용도의 출력 한도를 2048로 바꿔줘",
+        "채팅 출력 한도 2048로 바꿔줘\n음성은 512로 바꿔줘",
+        "토큰 한도를 2048로 바꿔줘",
+        "출력 한도를 2,48로 바꿔줘",
+        "출력 토큰을 2.5로 바꿔줘",
+        "최대 출력 토큰을 -1로 바꿔줘",
+        "출력 한도를 ２０４８로 바꿔줘",
+        "출력 한도를 2048\u200b로 바꿔줘",
+    ],
+)
+def test_invalid_output_limits_stay_local_and_cannot_propose_a_write(text):
+    assert looks_like_output_limit(text)
+    assert output_limit_intent(text) is None
+
+
+@pytest.mark.parametrize("text", ["봇 토큰 알려줘", "채팅 토큰 바꿔줘", "월 요청 한도 알려줘", "검색 엔진 바꿔줘"])
+def test_output_limits_do_not_capture_unrelated_requests(text):
+    assert not looks_like_output_limit(text)
+    assert output_limit_intent(text) is None
+
+
+@pytest.mark.parametrize(
+    ("text", "recent", "expected"),
+    [
+        ("채팅은 8192로 올려줘", "output_voice", Intent("output_chat", "8192")),
+        ("음성은?", "output_limits", Intent("output_voice")),
+        ("그럼 바꿔줘", "output_chat", Intent("output_chat")),
+        ("음성은 512로", "output_lookup", Intent("output_voice", "512")),
+        ("검색·공지 요약은 몇 토큰이야?", "output_chat", Intent("output_lookup")),
+        ("그럼 8192로 바꿔줘", "output_chat", Intent("output_chat", "8192")),
+        ("그럼 8192로 바꿔줘", "output_limits", Intent("output_scope", "8192")),
+        ("기본값으로 돌려줘", "output_lookup", Intent("output_lookup", "default")),
+        ("기본값으로 돌려줘", "output_limits", Intent("output_scope", "default")),
+        ("2,048토큰", "output_settings", Intent("output_settings", "2048")),
+        ("512", "output_voice", Intent("output_voice", "512")),
+        ("어디에 적용돼?", "output_limits", Intent("explain", "output_limits")),
+        ("8192로 바꿔줘", None, None),
+        ("채팅은 8192로 올려줘", "chat_model", None),
+        ("512?", "output_limits", None),
+        ("음성을 512로 바꾸지 마", "output_limits", None),
+        ("2048로 바꾸면?", "output_chat", Intent("explain", "output_chat")),
+        ("채팅은 8192, 음성은 512", "output_chat", None),
+        ("토큰을 8192로 바꿔줘", "output_limits", None),
+        ("512로 바꿔줘\nAPI 키 알려줘", "output_voice", None),
+        ("대화 허용됐어?", "output_chat", None),
+        ("검색해줘", "output_lookup", None),
+    ],
+)
+def test_short_output_replies_need_recent_output_context(text, recent, expected):
+    assert output_limit_followup(text, recent) == expected
 
 
 @pytest.mark.parametrize(

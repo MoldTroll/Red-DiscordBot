@@ -19,17 +19,18 @@ from . import budget as budget_store
 from . import scope
 from .budget import BudgetError, is_busy, paid_cache_writes, valid_model
 from .chat_reasoning import listed_chat_models
+from .output_limits import DEFAULTS as OUTPUT_DEFAULTS
 
 MAX_PCM_BYTES = 16_000 * 2 * 30
 MAX_TRANSCRIPT_CHARS = 400
 MAX_TEXT_PAIRS = 30
 MAX_CHARACTER_CHARS = 4096
 MAX_VOICE_POLICY_CHARS = 2000
-MAX_OUTPUT_TOKENS = 200
-SETTING_OUTPUT_TOKENS = 1024
-CHAT_OUTPUT_TOKENS = 4096
+MAX_OUTPUT_TOKENS = OUTPUT_DEFAULTS["output_voice"]
+SETTING_OUTPUT_TOKENS = OUTPUT_DEFAULTS["output_settings"]
+CHAT_OUTPUT_TOKENS = OUTPUT_DEFAULTS["output_chat"]
 MAX_CHAT_UNITS = 1900
-LOOKUP_OUTPUT_TOKENS = 4096
+LOOKUP_OUTPUT_TOKENS = OUTPUT_DEFAULTS["output_lookup"]
 MAX_REPLY_CHARS = 160
 MAX_WAV_BYTES = 8 * 1024 * 1024
 MAX_WAV_SECONDS = 120
@@ -39,6 +40,12 @@ MAX_PCM_BLOCK = 65_536
 TONES = ("neutral", "happy", "sad", "angry")
 _RESPONSES_URL = URL("https://api.openai.com/v1/responses")
 _MODELS_URL = URL("https://api.openai.com/v1/models")
+_OUTPUT_KEYS = {
+    "owner_setting": "output_settings",
+    "character_reply": "output_chat",
+    "source_summary": "output_lookup",
+    "voice_decision": "output_voice",
+}
 _REPLY_SCHEMA = {
     "type": "object",
     "properties": {"text": {"type": "string"}, "tone": {"type": "string", "enum": list(TONES)}},
@@ -670,6 +677,7 @@ class CharacterEngine:
         *,
         budget=None,
         voice_policy: str = "",
+        output_limit: Callable[[str], Awaitable[int]] | None = None,
     ):
         self.session = session
         self._key = _check_token(api_key)
@@ -677,6 +685,7 @@ class CharacterEngine:
             raise ServiceError("A Responses API model is required.")
         self.model = model
         self.budget = budget
+        self._output_limit = output_limit
         if not isinstance(voice_policy, str) or len(voice_policy) > MAX_VOICE_POLICY_CHARS:
             raise ServiceError("Invalid voice policy.")
         self.voice_policy = voice_policy
@@ -998,7 +1007,6 @@ class CharacterEngine:
             "reasoning": {"effort": effort},
             "service_tier": "default",
             "store": False,
-            "max_output_tokens": LOOKUP_OUTPUT_TOKENS,
             "tools": [{"type": "web_search", "search_context_size": "low"}],
             "tool_choice": "required",
             "max_tool_calls": 1,
@@ -1011,7 +1019,7 @@ class CharacterEngine:
             ),
             "input": query,
         }
-        return await self._dispatch(payload, can_send, lookup=True, web=True)
+        return await self._dispatch(payload, can_send, "output_lookup", web=True)
 
     async def _complete(
         self,
@@ -1031,7 +1039,6 @@ class CharacterEngine:
             "model": model or self.model,
             "service_tier": "default",
             "store": False,
-            "max_output_tokens": MAX_OUTPUT_TOKENS,
             "instructions": _SCOPE_RULE + "\n\n" + instructions + "\n\n" + character,
             "input": json.dumps(context, ensure_ascii=False),
             "text": {
@@ -1043,16 +1050,9 @@ class CharacterEngine:
                 }
             },
         }
-        lookup = name == "source_summary"
-        if lookup:
-            payload["max_output_tokens"] = LOOKUP_OUTPUT_TOKENS
-        elif name == "owner_setting":
+        if name == "owner_setting":
             # 캐릭터의 작업 거절 규칙은 설정 도구 선택에 적용하지 않는다.
             payload["instructions"] = instructions
-            payload["max_output_tokens"] = SETTING_OUTPUT_TOKENS
-        elif name == "character_reply":
-            # 추론 수준을 생략해도 모델의 기본 추론량과 답변이 같은 한도를 사용한다.
-            payload["max_output_tokens"] = CHAT_OUTPUT_TOKENS
         if effort is not None:
             payload["reasoning"] = {"effort": effort}
         allowed = set()
@@ -1068,10 +1068,17 @@ class CharacterEngine:
                     raise ServiceError("Invalid character tool configuration.")
                 allowed.add(tool["name"])
             payload.update(tools=list(tools), tool_choice="auto", parallel_tool_calls=False)
-        result = await self._dispatch(payload, can_send, lookup=lookup)
+        result = await self._dispatch(payload, can_send, _OUTPUT_KEYS[name])
         return _chat_message(result, allowed) if name == "character_reply" else _message(result)
 
-    async def _dispatch(self, payload, can_send, *, lookup=False, web=False):
+    async def _dispatch(self, payload, can_send, output_key, *, web=False):
+        # 음성 연결 중에도 요청마다 다시 읽되, 예약과 전송에는 같은 값을 쓰도록 고정한다.
+        lookup = output_key == "output_lookup"
+        payload["max_output_tokens"] = (
+            await self._output_limit(output_key)
+            if self._output_limit is not None
+            else OUTPUT_DEFAULTS[output_key]
+        )
         # 텍스트, 지시문, 스키마를 모두 포함한 ASCII JSON 바이트 수에
         # 메시지 프레이밍 여유분을 더해 전송 전 입력 비용을 보수적으로 예약한다.
         max_input = len(json.dumps(payload, ensure_ascii=True)) + 1024
@@ -1093,9 +1100,7 @@ class CharacterEngine:
                     self._key,
                     media_type="application/json",
                     max_bytes=128 * 1024,
-                    timeout=85
-                    if lookup or payload["max_output_tokens"] > MAX_OUTPUT_TOKENS
-                    else 30,
+                    timeout=30 if output_key == "output_voice" else 85,
                     json=payload,
                     trace_request_ctx=progress,
                 )

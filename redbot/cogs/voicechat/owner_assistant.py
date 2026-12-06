@@ -17,18 +17,22 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
+from . import output_limits
 from .admin_intents import (
     Intent,
     explanation_intent,
     is_chat_effort_request,
     is_chat_model_request,
     is_unqualified_effort,
+    looks_like_output_limit,
     looks_like_setting,
+    output_limit_followup,
+    output_limit_intent,
     parse_intent,
 )
 from .budget import BudgetError
 from .services import MAX_TRANSCRIPT_CHARS, ServiceError
-from .setting_tools import TOOLS, explain_setting, guild_name
+from .setting_tools import TOOLS, chat_cost, explain_setting, guild_name
 from .settings import SettingsError, build_engine, read_settings
 from .text import _MentionReply, _dedicated_role, _delete_invalid_reply, _question
 
@@ -38,6 +42,7 @@ _HELP = (
     "• 전역 설정 보여줘 / 서버 목록 보여줘 / 성격 보여줘 / 채팅 모델과 생각 깊이 알려줘\n"
     "• 쓸 수 있는 모델과 추론 깊이 알려줘\n"
     "• 채팅 추론 수준을 높음으로 바꿔줘 / 채팅 추론 수준을 기본값으로 돌려줘\n"
+    "• 출력 토큰 한도 알려줘 / 채팅 출력 한도를 2,048토큰으로 바꿔줘 (오너 DM 전용)\n"
     "• DM 자동 해석 켜줘 / DM 자동 해석 꺼줘 (이 봇에 DM으로만 요청)\n"
     "• 앞으로 존댓말로 말해줘 / 성격을 “짧고 친절하게 답해.”로 교체해줘\n"
     "• 전역 접두사를 !로 바꿔줘 / 임베드 꺼줘 / 언어를 한국어로 바꿔줘\n"
@@ -197,6 +202,7 @@ class OwnerAssistant:
             "status",
             "explain",
             "needs_value",
+            "output_scope",
         }:
             raise ValueError("설정 도구 이름이 중복됩니다.")
         self.menus = {}
@@ -368,7 +374,10 @@ class OwnerAssistant:
             except ServiceError as exc:
                 log.warning("소유자 설정 도구 응답 실패 (%s)", exc.code)
                 message = {
-                    "output_limit": "AI가 해석을 끝내기 전에 출력 한도에 도달했어요. 요청을 나누어 보내 주세요.",
+                    "output_limit": (
+                        "AI가 해석을 끝내기 전에 출력 한도에 도달했어요. 요청을 나누거나 "
+                        "DM에서 ‘DM 설정 해석 출력 한도 알려줘’로 한도를 확인해 주세요."
+                    ),
                     "timeout": "AI 응답 시간이 초과됐어요. 잠시 후 다시 요청해 주세요.",
                     "rate_limit": "AI 서비스의 요청 한도에 도달했어요. 잠시 후 다시 요청해 주세요.",
                 }.get(exc.code, "AI 해석 결과를 확인할 수 없어요. 잠시 후 다시 요청해 주세요.")
@@ -422,6 +431,36 @@ class OwnerAssistant:
             await self.run(ctx, partial(self._auto_setting, ctx, mode.lastgroup))
             return True
         scope, target, question = _scope(text)
+        # 인증정보 차단의 예외는 허용된 용도와 숫자로 문장 전체를 해석한 오너 DM뿐이다.
+        local = re.sub(r"^봇 *설정 +", "", text)
+        output = output_limit_intent(local)
+        if output is not None:
+            scope, target = None, None
+        elif scope:
+            local = question
+            output = output_limit_intent(local)
+        recent = self._recent(request)
+        followup = None
+        if dm and scope is None and recent and output is None:
+            followup = output_limit_followup(local, recent.key)
+        if (
+            dm
+            and not _SECRET.search(text)
+            and (output or followup or looks_like_output_limit(text))
+        ):
+
+            async def handle_limit():
+                if scope not in (None, "global"):
+                    return await self._send(request, "출력 한도는 이 봇 전체 설정이에요. 서버 이름을 빼고 요청해 주세요.")
+                if followup and recent is not self._recent(request):
+                    return await self._send(request, "직전 설정을 다시 확인해 주세요.\n" + output_limits.GUIDE)
+                if not (output or followup):
+                    # 불완전한 표현에도 실제 한도를 보여 주고, 다음 DM에서 용도와 숫자를 받는다.
+                    return await self._preview(request, None, Intent("output_limits"))
+                await self._route(request, scope, target, output or followup, local)
+
+            await self.run(ctx, handle_limit)
+            return True
         intent = parse_intent(question)
         if dm and intent in (None, Intent("unclear")):
             # '다른 서버에 적용돼?' 속 서버는 조회 대상 서버 이름이 아니다.
@@ -441,7 +480,13 @@ class OwnerAssistant:
         unclear = intent is None or intent.key == "unclear"
         secret = _SECRET.search(text)
         auto = dm and unclear and await self._auto_enabled(request)
-        if intent is None and not secret and not auto and not looks_like_setting(question):
+        if (
+            intent is None
+            and not secret
+            and not auto
+            and not output
+            and not looks_like_setting(question)
+        ):
             dm_question = dm and re.search(r"(?:[?？]|줘요?|고 *싶어(?:요)?|궁금해(?:요)?)[.!~]*$", question)
             if not dm_question and not any(
                 t.trigger and t.trigger(question) for t in self.tools.values()
@@ -449,7 +494,9 @@ class OwnerAssistant:
                 return False
         if message.attachments or not await self._owner(request):
             return True
-        if secret or re.search(r"토큰|token", question, re.I) or (unclear and _sensitive(text)):
+        if not dm and output and not secret:
+            action = partial(self._send, request, "출력 한도는 이 봇에 DM으로 요청해 주세요.")
+        elif secret or re.search(r"토큰|token", question, re.I) or (unclear and _sensitive(text)):
             action = partial(self._send, request, "인증 정보는 설정 도우미에서 다룰 수 없어요.")
         elif (
             unclear
@@ -500,7 +547,7 @@ class OwnerAssistant:
         ]
         offers = {}
         for tool in self.tools.values():
-            if not tool.ai:
+            if not tool.ai or (ctx.guild is not None and tool.key == "output_limits"):
                 continue
             global_scope = scope == "global" or (
                 scope is None and (not ctx.guild or not tool.guild_command)
@@ -529,7 +576,11 @@ class OwnerAssistant:
             self._progress(ctx, "settings", permitted)
             settings = await asyncio.to_thread(read_settings, self.cog.directory, text_only=True)
             engine = await asyncio.to_thread(
-                build_engine, settings, self.cog._http, budget=self.cog._budget
+                build_engine,
+                settings,
+                self.cog._http,
+                budget=self.cog._budget,
+                output_limit=self.cog._output_limit,
             )
             tools = await self._offers(ctx, scope, target)
             if is_chat_model_request(question):
@@ -582,6 +633,16 @@ class OwnerAssistant:
         return await self._send(ctx, f"‘{tool.label}’에 어떤 값을 쓸까요?\n{tool.note}", menu)
 
     async def _route(self, ctx, scope, target, intent, question=""):
+        if intent.key == "output_scope":
+            value = output_limits.parse_limit(intent.value)
+            label = "기본값" if value is None else f"{value:,}토큰"
+            menu = _Menu(self, ctx)
+            for key, purpose in output_limits.LABELS.items():
+                menu.button(purpose, partial(self._preview, ctx, None, Intent(key, intent.value)))
+            self._clear_recent(ctx.author.id)
+            return await self._send(
+                ctx, f"어느 용도의 출력 한도를 {label}으로 바꿀까요? 선택한 뒤 ‘적용’을 눌러야 저장돼요.", menu
+            )
         if intent.key == "needs_value":
             return await self._ask_value(ctx, scope, target, intent.value)
         if intent.key == "explain":
@@ -761,7 +822,7 @@ class OwnerAssistant:
                 raise SettingsError("이 설정 도구를 사용할 수 없어요.")
         else:
             await self._check(guild, Intent(key), tool)
-        answer = partial(self._send, ctx, explain_setting(tool, guild, question))
+        answer = partial(self._send, ctx, await explain_setting(self.cog, tool, guild, question))
         return await self._reply_about(ctx, guild, key, answer)
 
     async def _preview(self, ctx, guild, intent):
@@ -792,6 +853,8 @@ class OwnerAssistant:
             lines = [scope]
             has_summary = False
             for tool in self.tools.values():
+                if ctx.guild is not None and tool.key == "output_limits":
+                    continue
                 name = tool.guild_command if guild else tool.global_command
                 if not tool.overview or not name or not self.bot.get_command(name):
                     continue
@@ -815,6 +878,17 @@ class OwnerAssistant:
             scope = "같은 예산 그룹의 모든 봇"
         title = f"{scope} · {tool.label}"
         if intent.value is None or after is None:
+            if key == "output_limits":
+                before += (
+                    "\n한도에는 추론도 포함돼요. OpenAI 웹 검색은 요약과 같은 한도를 써요.\n"
+                    f"바꾸려면 2분 안에 ‘채팅은 8192로 올려줘’처럼 용도와 새 값({output_limits.RANGE})을 보내 주세요. "
+                    "‘음성은 기본값으로 돌려줘’처럼 초기화할 수도 있어요."
+                )
+            elif key in output_limits.DEFAULTS:
+                before += (
+                    f"\n{tool.note}\n바꾸려면 2분 안에 새 값({output_limits.RANGE})이나 "
+                    "‘기본값으로 돌려줘’를 보내 주세요."
+                )
             return await self._send(ctx, f"{title}\n{before}")
         menu = _Menu(self, ctx)
         menu.button(
@@ -823,6 +897,8 @@ class OwnerAssistant:
             discord.ButtonStyle.success,
         )
         note = tool.note
+        if key == "chat_effort":
+            note += "\n" + await chat_cost(self.cog)
         if key == "provider" and not snapshot["web"]:
             note += "\n이 서버는 웹 검색이 꺼져 있어요. 사용하려면 별도로 ‘웹 검색 켜줘’를 요청하세요."
         return await self._send(

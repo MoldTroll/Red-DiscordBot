@@ -349,7 +349,11 @@ def _check_loaded_group(settings: Settings, budget):
 
 
 def build_engine(
-    settings: Settings, session: aiohttp.ClientSession | None = None, *, budget=None
+    settings: Settings,
+    session: aiohttp.ClientSession | None = None,
+    *,
+    budget=None,
+    output_limit=None,
 ) -> CharacterEngine:
     """음성 워커의 인증 파일을 열지 않고 인스턴스의 캐릭터 엔진을 준비한다."""
     _check_loaded_group(settings, budget)
@@ -359,11 +363,16 @@ def build_engine(
         settings.model,
         budget=budget,
         voice_policy=settings.voice_policy,
+        output_limit=output_limit,
     )
 
 
 def build_clients(
-    settings: Settings, session: aiohttp.ClientSession | None = None, *, budget=None
+    settings: Settings,
+    session: aiohttp.ClientSession | None = None,
+    *,
+    budget=None,
+    output_limit=None,
 ) -> Services:
     """Cog와 오프라인 검사에서 동일한 경로로 인증 파일과 서비스 설정을 검증합니다."""
     _check_loaded_group(settings, budget)
@@ -378,5 +387,5 @@ def build_clients(
             settings.tts_url,
             _read_worker_token(settings.tts_token_file, "tts_token_file", 4096),
         ),
-        build_engine(settings, session, budget=budget),
+        build_engine(settings, session, budget=budget, output_limit=output_limit),
     )

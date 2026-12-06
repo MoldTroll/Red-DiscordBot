@@ -99,7 +99,12 @@ async def test_slow_ai_edits_progress_with_menu_or_error(dm_cog, greeting, monke
         assert greeting.state.current == "반가워"
 
 
-async def test_registered_tool_can_answer_without_sending_current_value(dm_cog, greeting):
+async def test_registered_tool_can_answer_without_sending_current_value(
+    dm_cog, greeting, monkeypatch
+):
+    reserve = Mock(wraps=dm_cog._budget.reserve)
+    monkeypatch.setattr(dm_cog._budget, "reserve", reserve)
+    await dm_cog.config.output_settings.set(384)
     question = "환영 문구가 뭐였지?"
     greeting.propose("greeting", None)
     ctx = await ask(dm_cog, question)
@@ -107,6 +112,7 @@ async def test_registered_tool_can_answer_without_sending_current_value(dm_cog, 
     await click(ctx, "AI로 해석")
     payload = greeting.request.await_args.kwargs["json"]
     assert json.loads(payload["input"]) == {"question": question}
+    assert payload["max_output_tokens"] == reserve.call_args.args[2] == 384
     assert greeting.tool.ai in payload["instructions"]
     keys = set(advertised_keys(greeting))
     assert "greeting" in keys
@@ -116,6 +122,34 @@ async def test_registered_tool_can_answer_without_sending_current_value(dm_cog, 
     assert greeting.state.current in ctx.send.await_args.args[0]
     assert "view" not in ctx.send.await_args.kwargs
     greeting.tool.apply.assert_not_awaited()
+
+
+async def test_existing_voice_engine_reads_new_limit_and_reset(dm_cog, greeting, monkeypatch):
+    from redbot.cogs.voicechat.settings import SettingsError, read_settings
+
+    config = read_settings(dm_cog.directory)
+    for path in (config.stt_token_file, config.tts_token_file):
+        path.write_text("test-only", encoding="ascii")
+    engine = (await dm_cog._services(config)).engine
+    reserve = Mock(wraps=dm_cog._budget.reserve)
+    monkeypatch.setattr(dm_cog._budget, "reserve", reserve)
+    decision = model_response({"end": False, "reply": None})
+    greeting.request.return_value = json.dumps(decision).encode()
+
+    async def ask_voice():
+        await engine.respond_voice(
+            "성격", [services.Turn("화자", "지금", "레드야")], names=["레드"], followup=False
+        )
+
+    for value, expected in ((None, 200), (512, 512), (None, 200)):
+        await dm_cog.config.output_voice.set(value)
+        await ask_voice()
+        payload = greeting.request.await_args.kwargs["json"]
+        assert payload["max_output_tokens"] == reserve.call_args.args[2] == expected
+    await dm_cog.config.output_voice.set(True)
+    with pytest.raises(SettingsError):
+        await ask_voice()
+    assert greeting.request.await_count == reserve.call_count == 3
 
 
 async def preview(dm_cog, greeting):
