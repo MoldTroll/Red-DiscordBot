@@ -1083,3 +1083,24 @@ async def test_zero_cooldown_preserves_distinct_overlapping_new_calls(
     resume.set()
     await asyncio.wait_for(session.queue.join(), 3)
     assert engine.await_count == (1 if duplicate else 2)
+
+
+async def test_phonetic_call_waits_for_tail_without_rewriting_history(voice_bot):
+    h = voice_bot
+    await h.manager.start(h.guild, ["별램비"], "한국어로 대답.", h.services, phonetic_names=("별램비",))
+    session = h.manager.sessions[1]
+    handle = h.handles[-1]
+    assert await session.change_consent(1, session.version(1), "join")
+    h.services.stt.transcribe.side_effect = ["별림빅", "추천 좀"]
+    await handle.receive(1, PCM)
+    await until(lambda: bool(session.history))
+    h.services.engine.respond_voice.assert_not_awaited()
+    await handle.receive(1, PCM)
+    await asyncio.wait_for(session.queue.join(), 3)
+    h.services.engine.respond_voice.assert_awaited_once()
+    args = h.services.engine.respond_voice.await_args
+    assert args.kwargs["names"] == ("별램비", "별림빅")
+    assert [t.text for t in args.args[1]] == ["별림빅", "추천 좀"]
+    assert session.history[0][1].text == "별림빅"
+    assert session.current_names() == ("별램비",)
+    handle.play_wav.assert_awaited_once()

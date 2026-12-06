@@ -7,7 +7,7 @@ from pathlib import Path
 import aiohttp
 
 from .budget import BudgetError, validate_group
-from .names import valid_name
+from .names import MAX_NAMES, valid_name, valid_phonetic_name
 from .services import MAX_CHARACTER_CHARS, CharacterEngine, WorkerClient
 
 
@@ -43,6 +43,7 @@ TIMING_DEFAULTS = asdict(DialogueTiming())
 DEFAULT_SETTINGS = {
     "name": "레드",
     "aliases": [],
+    "phonetic_names": [],
     "stt_url": "http://127.0.0.1:8765",
     "tts_url": "http://127.0.0.1:8766",
     "model": "gpt-4.1-mini",
@@ -64,6 +65,7 @@ class Settings:
     openai_key_file: Path
     budget_group: str = "default"
     timing: DialogueTiming = DialogueTiming()
+    phonetic_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -231,9 +233,23 @@ def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
     except OSError:
         raise SettingsError("character.md를 읽을 수 없습니다.") from None
     # 기존 JSON은 유지하고 생략된 선택 항목의 기본값만 채운다.
-    raw = {**CREDENTIAL_FILES, **TIMING_DEFAULTS, "budget_group": "default", "aliases": [], **raw}
+    raw = {
+        **CREDENTIAL_FILES,
+        **TIMING_DEFAULTS,
+        "budget_group": "default",
+        "aliases": [],
+        "phonetic_names": [],
+        **raw,
+    }
     if raw.keys() != DEFAULT_SETTINGS.keys():
         raise SettingsError("voicechat.json 항목을 운영 가이드의 예시와 맞춰 주세요.")
+    phonetic = [] if text_only else raw["phonetic_names"]
+    if (
+        not isinstance(phonetic, list)
+        or len(phonetic) > MAX_NAMES
+        or not all(map(valid_phonetic_name, phonetic))
+    ):
+        raise SettingsError("phonetic_names에는 한글 3~32음절의 호출 이름을 최대 17개까지 지정하세요.")
     aliases = raw["aliases"]
     if not isinstance(aliases, list) or len(aliases) > 15:
         raise SettingsError("aliases에는 별칭을 최대 15개까지 지정할 수 있습니다.")
@@ -253,6 +269,7 @@ def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
         raw["tts_url"],
         raw["model"],
         budget_group=_budget_group(raw),
+        phonetic_names=tuple(dict.fromkeys(phonetic)),
         timing=DialogueTiming()
         if text_only
         else DialogueTiming(**{key: raw[key] for key in TIMING_LIMITS}),

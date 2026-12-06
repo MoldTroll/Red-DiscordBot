@@ -876,6 +876,7 @@ async def test_live_server_names_and_mentions(cog, vc_ctx, monkeypatch):
     config = cog.directory / "voicechat.json"
     data = json.loads(config.read_text(encoding="utf-8"))
     data["aliases"] = ["별칭"]
+    data["phonetic_names"] = ["별램비"]
     data.update(cooldown_seconds=0, followup_seconds=0, split_wait_seconds=0)
     config.write_text(json.dumps(data), encoding="utf-8")
     await cog.names.callback(cog, vc_ctx)
@@ -919,6 +920,13 @@ async def test_live_server_names_and_mentions(cog, vc_ctx, monkeypatch):
     await speak("구름아", 4)
     await speak("야 새봇 말 좀 해봐", 5)
     await speak("야 별칭 말 좀 해봐", 6)
+    assert "비슷한 발음 허용" not in report
+    guild.me.nick = "별램비"
+    await cog.names.callback(cog, vc_ctx)
+    assert "비슷한 발음 허용" in vc_ctx.send.await_args.args[0]
+    await speak("별름비, 안녕?", 7)
+    guild.me.nick = "다른봇"
+    await speak("별림빅, 안녕?", 7)
 
 
 async def test_names_require_current_guild_permission(cog, vc_ctx, monkeypatch):
