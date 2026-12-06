@@ -87,6 +87,64 @@ _CHAT_EFFORTS = {
     "최고": "max",
     "최대": "max",
 }
+_CONDITIONAL = re.compile(
+    r"만약|가정하|다면|다고 *하면|(?:바꾸|바뀌|높이|낮추|올리|내리|켜|끄|쓰|되돌리|늘리|줄이|"
+    r"(?:변경|설정|적용|사용|전환|허용|차단) *하|로 *하)(?:면|려면|게 *되면)"
+    r"|(?:바꿔|올려|내려|높여|낮춰|켜|꺼)(?:도| *놓으면)"
+    r"|(?:바꿀|바꿨을|올렸을|높였을|켰을|껐을|(?:변경|설정|적용|사용) *(?:할|했을)) *(?:때|경우)"
+)
+_DESTINATION = r"(?:채널|서버|봇|음성(?: *대화)?|채팅|검색|요약|공지|DM|디엠)"
+_SCOPE_QUESTION = re.compile(
+    rf"{_DESTINATION} *(?:별로|마다|(?:에서?)?(?:만|도)|까지)|전역(?:이야|인가)"
+    r"|(?:적용|반영|변경) *범위|(?:적용|반영|공유) *(?:돼|되|안 *돼)|영향",
+    re.I,
+)
+_EFFECT = re.compile(
+    r"달라|바뀌|차이|효과|어디까지|어떻게 *[되돼]|비용|요금|과금|돈|(?:더 *)?비싸|"
+    r"(?:(?:답변|응답|반응)(?:은|는|이|도)? *)?(?:더 *)?(?:느려|느리|빨라|속도|시간|오래 *걸)"
+)
+
+
+def explanation_intent(text: str) -> Intent | None:
+    """변경의 범위나 효과를 묻는 문장에서 설명할 설정만 찾는다."""
+    sentence = re.sub(rf"^{_FOLLOWUP}", "", text.strip())
+    topic = _TOPIC.match(sentence)
+    condition = _CONDITIONAL.search(sentence)
+    scope = _SCOPE_QUESTION.search(sentence)
+    effect = _EFFECT.search(sentence, topic.end() if topic else 0)
+    tail = sentence.rstrip(" .!?。！？~")
+    if not (
+        scope
+        or (effect and (condition or topic or effect.start() == 0))
+        or (condition and tail.endswith(("면", "때는", "경우는")))
+    ):
+        return None
+    # '모든 채널에 적용해 줘'와 '모든 채널에 적용돼?'를 구분한다.
+    if re.search(rf"(?:바꿔|올려|내려|높여|낮춰|켜|꺼|적용해|설정해|변경해){_PLEASE}$", tail):
+        return None
+    if not (
+        condition
+        or re.search(r"[?？]", sentence)
+        or re.search(r"(?:돼|어|야|지|나|까|줘|도|만|까지|져|니|죠)요?$", tail)
+    ):
+        return None
+
+    # '웹 검색에도 적용돼?'의 웹 검색은 변경 대상이 아니다.
+    key = None
+    if topic and not re.match(r" *(?:에|도|까지)", sentence[topic.end() :]):
+        key = topic.lastgroup
+        if key == "chat_model" and re.search(_EFFORT, topic[0]):
+            key = "chat_effort"
+        elif key == "effort" and not re.search(_SUMMARY, topic[0]):
+            key = None
+        elif key in ("status", "guilds"):
+            key = None
+    return Intent("explain", key)
+
+
+def is_hypothetical(text: str) -> bool:
+    """가정이나 효과 질문에 AI가 설정 변경을 제안하지 못하게 한다."""
+    return bool(_CONDITIONAL.search(text) or explanation_intent(text))
 
 
 def is_unqualified_effort(text: str) -> bool:

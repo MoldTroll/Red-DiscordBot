@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import discord
 import pytest
 
-from redbot.cogs.voicechat import services
+from redbot.cogs.voicechat import owner_assistant, services
 from redbot.cogs.voicechat.setting_tools import SettingTool
 
 from .test_voicechat_admin_dm import ask, click, dm_cog, set_dm_chat_model
@@ -156,6 +156,126 @@ async def auto_setting(dm_cog, monkeypatch):
 
 _UNKNOWN = "어떤 엔진으로 얘기 중이니?"
 _AVAILABLE_MODELS = "쓸 수 있는 모델과 추론깊이 알려줘"
+_SCOPE_QUESTION = "high로 바꾸면 다른 채널에도 모두 적용돼?"
+
+
+def short_reply(ctx):
+    ctx.send.assert_awaited_once()
+    assert "view" not in ctx.send.await_args.kwargs
+    text = ctx.send.await_args.args[0]
+    assert len(text) < 400 and "서버 목록 보여줘" not in text
+    return text
+
+
+@pytest.mark.parametrize("auto", [False, True])
+async def test_dm_scope_followup_after_effort_read_stays_local(
+    dm_cog, greeting, auto_setting, auto
+):
+    set_dm_chat_model(dm_cog, "gpt-6.1-terra")
+    if auto:
+        await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    await ask(dm_cog, "추론 수준은 어느정도야")
+    text = short_reply(await ask(dm_cog, _SCOPE_QUESTION))
+    assert all(word in text for word in ("모든", "서버", "채널", "일반 채팅", "다른 봇", "음성", "요약"))
+    assert await dm_cog.config.chat_effort_override() is None
+    greeting.request.assert_not_awaited()
+    assert dm_cog._budget.report()["totals"]["requests"] == 0
+
+
+async def test_dm_scope_followup_tracks_the_last_read_and_rechecks_permissions(dm_cog, greeting):
+    await ask(dm_cog, "채팅 모델 알려줘")
+    await ask(dm_cog, "서버 456 요약 추론 수준 알려줘")
+    setting = dm_cog.config.guild_from_id(456).lookup
+    before = await setting()
+    text = short_reply(await ask(dm_cog, _SCOPE_QUESTION))
+    assert "456" in text and "요약" in text and "채널" in text
+    assert await setting() == before
+    dm_cog.bot.get_command("voicechat lookup").disable_in(dm_cog.bot.get_guild(456))
+    text = short_reply(await ask(dm_cog, _SCOPE_QUESTION))
+    assert "비활성" in text or "사용할 수 없" in text
+    greeting.request.assert_not_awaited()
+
+
+async def test_explicit_setting_impact_question_overrides_previous_scope(dm_cog, greeting):
+    await ask(dm_cog, "서버 456 요약 모델 알려줘")
+    ctx = await ask(dm_cog, "일반 채팅 추론 수준을 high로 바꾸면 비용도 늘어?")
+    text = short_reply(ctx)
+    assert "456" not in text and "비용" in text and "4,096" in text
+    assert await dm_cog.config.chat_effort_override() is None
+    greeting.request.assert_not_awaited()
+
+
+@pytest.mark.parametrize("reason", ["another_owner", "expired", "forgotten"])
+async def test_dm_scope_question_without_recent_context_explains_both_scopes(
+    dm_cog, greeting, monkeypatch, reason
+):
+    if reason == "expired":
+        monkeypatch.setattr(owner_assistant, "_READ_TTL", 0.01)
+    await ask(dm_cog, "서버 456 요약 모델 알려줘")
+    user = 7
+    if reason == "another_owner":
+        ctx = await ask(dm_cog, _SCOPE_QUESTION, user=8)
+        ctx.send.assert_not_awaited()
+        dm_cog.bot.owner_ids.add(8)
+        user = 8
+    elif reason == "expired":
+        await asyncio.sleep(0.03)
+    else:
+        dm_cog._assistant.forget(user)
+    text = short_reply(await ask(dm_cog, _SCOPE_QUESTION, user=user))
+    assert "456" not in text and "채팅" in text and "요약" in text
+    assert "어떤 설정" in short_reply(await ask(dm_cog, "그럼 음성도?", user=user))
+    greeting.request.assert_not_awaited()
+
+
+@pytest.mark.parametrize("key", [None, "chat_model"])
+async def test_ai_explains_a_setting_without_sending_recent_context(
+    dm_cog, greeting, auto_setting, key
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    previous = "너 지금 채팅 대화 모델, 생각 깊이까지 알고싶어"
+    if key is None:
+        await ask(dm_cog, previous)
+    greeting.propose("explain", key)
+    question = "그거 여파가 어디까지야?" if key is None else "대화 엔진 쪽 여파가 궁금해"
+    text = short_reply(await ask(dm_cog, question))
+    assert "일반 채팅" in text and "채널" in text
+    greeting.request.assert_awaited_once()
+    payload = greeting.request.await_args.kwargs["json"]
+    assert "explain" in advertised_keys(greeting)
+    assert json.loads(payload["input"]) == {"question": question}
+    assert previous not in json.dumps(payload, ensure_ascii=False)
+    assert await dm_cog.config.chat_effort_override() is None
+
+
+async def test_ambiguous_ai_result_is_brief_but_explicit_help_lists_commands(
+    dm_cog, greeting, auto_setting
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    greeting.propose("unclear", None)
+    assert "어떤 설정" in short_reply(await ask(dm_cog, _UNKNOWN))
+    ctx = await ask(dm_cog, "설정 도움말")
+    assert "서버 목록 보여줘" in ctx.send.await_args.args[0]
+    greeting.request.assert_awaited_once()
+
+
+async def test_ai_cannot_turn_a_hypothetical_request_into_a_write(dm_cog, greeting, auto_setting):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    greeting.propose("greeting", "반가워")
+    short_reply(await ask(dm_cog, "환영 문구가 반가워라고 뜬다면 괜찮을까?"))
+    greeting.request.assert_awaited_once()
+    greeting.tool.apply.assert_not_awaited()
+    assert greeting.state.current == "예전 환영 문구"
+
+
+async def test_dm_explanation_keeps_pending_change_unapplied(dm_cog):
+    set_dm_chat_model(dm_cog, "gpt-6.1-terra")
+    pending = await ask(dm_cog, "채팅 추론 수준을 high로 바꿔줘")
+    for question in ("다른 서버에 적용돼?", "그럼 음성도?", "비용 더 들어?"):
+        assert "일반 채팅" in short_reply(await ask(dm_cog, question))
+        assert await dm_cog.config.chat_effort_override() is None
+    await click(pending)
+    assert (await dm_cog.config.chat_effort_override())["effort"] == "high"
 
 
 async def test_dm_available_models_lists_only_live_known_models_without_generation(

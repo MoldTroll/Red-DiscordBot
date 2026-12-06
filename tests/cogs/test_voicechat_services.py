@@ -562,6 +562,8 @@ async def test_owner_setting_sends_only_approved_question_with_guard(
         {"key": "command", "value": "shutdown"},
         {"key": "character", "value": "새 성격"},
         {"key": "unclear", "value": "off"},
+        {"key": "explain", "value": "unknown_tool"},
+        {"key": "explain", "value": ["embeds"]},
         {"key": "nickname", "value": "질문에 없는 별명"},
         {"key": "prefix", "value": "!"},
         {"key": "limit", "value": 10},

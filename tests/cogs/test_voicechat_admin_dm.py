@@ -178,13 +178,13 @@ async def test_dm_effort_followup_rechecks_server_command_permission(dm_cog):
 @pytest.mark.parametrize("reason", ["expired", "erased"])
 async def test_dm_summary_read_context_is_temporary(dm_cog, monkeypatch, reason):
     if reason == "expired":
-        monkeypatch.setattr(owner_assistant, "_MODEL_READ_TTL", 0.01)
+        monkeypatch.setattr(owner_assistant, "_READ_TTL", 0.01)
     await ask(dm_cog, "서버 123 요약 모델 알려줘")
     if reason == "expired":
         await asyncio.sleep(0.03)
     else:
         await dm_cog.red_delete_data_for_user(requester="user_strict", user_id=7)
-    assert 7 not in dm_cog._assistant._summary_reads
+    assert 7 not in dm_cog._assistant._recent_settings
     ctx = await ask(dm_cog, "생각 깊이는 어느정도야")
     assert "채팅" in ctx.send.await_args.args[0]
 
