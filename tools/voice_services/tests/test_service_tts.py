@@ -815,9 +815,6 @@ class LocalModelLoadingTests(unittest.TestCase):
             backend._enable_fast()
         self.assertIsNone(backend.stream)
 
-
-@unittest.skipUnless(importlib.util.find_spec("numpy"), "requires the optional local environment")
-class LocalWaveTests(unittest.TestCase):
     def test_character_refuses_changed_tuning_before_loading_model(self):
         module = Mock()
         module.load_profile.return_value = {"pitch": -1, "speed": 1}
@@ -830,6 +827,9 @@ class LocalWaveTests(unittest.TestCase):
                 tts.QwenCharacterBackend("a" * 32).load()
             load.assert_not_called()
 
+
+@unittest.skipUnless(importlib.util.find_spec("numpy"), "requires the optional local environment")
+class LocalWaveTests(unittest.TestCase):
     def test_character_reuses_unmodified_reference_and_prompt(self):
         import numpy as np
 
