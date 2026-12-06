@@ -314,7 +314,8 @@ def reported_usage(input_tokens=87, output_tokens=15, cached_tokens=32):
 
 
 async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
-    turns = [Turn("화자 1", f"12:00:{i:02}", f"전사 {i}") for i in range(25)]
+    limit = 2 * services.MAX_TEXT_PAIRS + 1
+    turns = [Turn("화자 1", str(i), f"전사 {i}") for i in range(limit + 2)]
     called = []
 
     async def handler(request):
@@ -326,9 +327,12 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
         assert body["store"] is False
         assert body["max_output_tokens"] == services.MAX_OUTPUT_TOKENS
         assert "캐릭터 설정 예시" in body["instructions"]
+        assert "'캐릭터'는 당신" in body["instructions"]
+        assert "맞장구" in body["instructions"]
+        assert "매번 질문을 붙이지" in body["instructions"]
         assert "전사" not in body["instructions"]
         assert json.loads(body["input"]) == [
-            {"speaker": t.speaker, "timestamp": t.timestamp, "text": t.text} for t in turns[-20:]
+            {"speaker": t.speaker, "timestamp": t.timestamp, "text": t.text} for t in turns[-limit:]
         ]
         spec = body["text"]["format"]
         assert spec["type"] == "json_schema" and spec["strict"] is True
@@ -464,6 +468,7 @@ async def test_voice_decision_uses_one_shared_budget_request(tmp_path, monkeypat
         assert payload["text"]["format"]["strict"] is True
         assert payload["text"]["format"]["name"] == "voice_decision"
         assert "가람" not in payload["instructions"]
+        assert "매번 질문을 붙이지" not in payload["instructions"]
         context = json.loads(payload["input"])
         assert context["names"] == ["가람"] and context["followup"] is True
         assert len(context["history"]) == 19

@@ -23,7 +23,7 @@ from .budget_admin import budget_report, format_budget
 from .character_directory import CharacterDirectory
 from .consent_menu import NoticeView, open_menus
 from .names import name_report, spoken_names
-from .services import ServiceError, request_trace_config
+from .services import MAX_TEXT_PAIRS, ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
 from .settings import (
     MAX_FILE_BYTES,
@@ -33,7 +33,7 @@ from .settings import (
     read_budget_group,
     read_settings,
 )
-from .text import TextMentions
+from .text import MAX_TEXT_MINUTES, TextMentions, valid_history_limits
 
 
 log = logging.getLogger("red.cogs.voicechat")
@@ -120,7 +120,7 @@ class VoiceChat(commands.Cog):
         self.config.register_global(
             allowed_guilds=[], budget={"month": "", "used": 0, "limit": 300}, budget_identity={}
         )
-        self.config.register_guild(audience="owner")
+        self.config.register_guild(audience="owner", text_history={"minutes": 2, "pairs": 9})
         self.config.register_user(voice_opt_ins={})
         self._accounts = AccountConsent(self, _finish_before_cancellation)
         self._audio_config = None
@@ -367,6 +367,45 @@ class VoiceChat(commands.Cog):
     async def consent(self, ctx):
         """DM에서 내 음성 참여와 공용 전사 기록 동의를 관리합니다."""
         await open_menus(self, ctx)
+
+    @voicechat.command(ignore_extra=False)
+    @commands.guild_only()
+    @commands.is_owner()
+    async def history(self, ctx, minutes: int = None, pairs: int = None):
+        """이 서버에서 텍스트 멘션에 참고할 대화 기록의 한도를 조회하거나 바꿉니다.
+
+        분과 쌍 수를 차례로 입력하세요. 0쌍이면 기록을 끕니다.
+        한도를 바꾸면 이 서버의 임시 텍스트 기록을 비우고 진행 중인 답변을 중단합니다.
+        """
+        await self._require_owner(ctx)
+        update = minutes is not None or pairs is not None
+        if update and not valid_history_limits(minutes, pairs):
+            return await ctx.send(
+                f"시간(1~{MAX_TEXT_MINUTES}분)과 대화 수(0~{MAX_TEXT_PAIRS}쌍)를 함께 입력하세요. "
+                "0쌍이면 텍스트 기록을 끕니다."
+            )
+        guild_id = ctx.guild.id
+        setting = self.config.guild_from_id(guild_id).text_history
+        async with setting.get_lock():
+            current = await setting()
+            changed = update and (minutes, pairs) != (current["minutes"], current["pairs"])
+            if changed:
+                await self._require_owner(ctx)
+                self._check_open()
+                self._text.forget(guild_id)
+                await _finish_before_cancellation(setting.set({"minutes": minutes, "pairs": pairs}))
+            else:
+                minutes, pairs = current["minutes"], current["pairs"]
+        if pairs:
+            status = (
+                f"이 서버에서는 같은 채널이나 스레드의 최근 {minutes}분, 최대 {pairs}쌍을 참고합니다. "
+                "질문자와 봇 모두 메시지 기록 읽기 권한이 있어야 합니다."
+            )
+        else:
+            status = f"이 서버의 텍스트 기록은 꺼져 있습니다({minutes}분, 0쌍). 현재 멘션에만 답합니다."
+        if changed:
+            status += " 이 서버의 기존 임시 텍스트 기록을 비웠습니다."
+        await ctx.send(status)
 
     @voicechat.command(ignore_extra=False)
     @commands.is_owner()
