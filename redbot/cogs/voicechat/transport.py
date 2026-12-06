@@ -8,6 +8,7 @@ import io
 import logging
 import queue
 import struct
+import threading
 import time
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -29,7 +30,7 @@ _MAX_SEGMENT = 15 * 16_000 * 2
 _MAX_UTTERANCES = 8
 _MAX_PENDING = 12
 _FRAME = 960 * 2 * 2  # discord.py가 한 번에 읽는 48 kHz 스테레오 PCM 20 ms의 바이트 수
-UtteranceCallback = Callable[[int, bytes], Awaitable[None]]
+UtteranceCallback = Callable[[int, bytes, object], Awaitable[None]]
 
 
 def _omit_voice_frames(record: logging.LogRecord) -> bool:
@@ -95,22 +96,27 @@ def _human_in_channel(channel, user_id):
     )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False, repr=False)
 class _Source:
     user_id: int
     ssrc: int
     session: object
     epoch_authenticator: bytes
+    consent: object
 
-    def matches_session(self, session):
-        # 같은 세션 객체를 재초기화해도 새 MLS 그룹의 인증값은 달라진다.
+    def matches(self, other):
+        # 같은 화자의 재동의나 같은 세션 객체의 MLS 그룹 재초기화도 구분한다.
         return (
-            self.session is session
-            and self.epoch_authenticator == session.get_epoch_authenticator()
+            other is not None
+            and self.consent is other.consent
+            and self.user_id == other.user_id
+            and self.ssrc == other.ssrc
+            and self.session is other.session
+            and self.epoch_authenticator == other.epoch_authenticator
         )
 
 
-@dataclass
+@dataclass(repr=False)
 class _Stream:
     source: _Source
     last_received: float
@@ -139,9 +145,8 @@ class _Receiver:
         while not self.closed:
             source, pcm = await self.utterances.get()
             try:
-                session = self._session_for(source.user_id, source.ssrc)
-                if source.matches_session(session):
-                    await self.callback(source.user_id, pcm)
+                if source.matches(self.source_for(source.ssrc)):
+                    await self.callback(source.user_id, pcm, source.consent)
             except asyncio.CancelledError:
                 # 콜백이 기다리던 하위 작업만 취소됐으면 다음 발화를 계속 처리한다.
                 if self.worker.cancelling():
@@ -149,6 +154,7 @@ class _Receiver:
             except Exception:
                 log.warning("VoiceChat utterance callback failed")
             finally:
+                del source, pcm
                 self.utterances.task_done()
 
     def _finish(self, stream):
@@ -157,25 +163,30 @@ class _Receiver:
                 self.utterances.put_nowait((stream.source, bytes(stream.pcm)))
             stream.pcm.clear()
 
-    def _session_for(self, user_id, ssrc):
+    def source_for(self, ssrc):
         client = self.handle.client
+        user_id = client.speakers.get(ssrc)
+        if type(user_id) is not int or not 0 < user_id < 2**64:
+            return None
+        if self.handle.consent_for is None:
+            return None
+        token = self.handle.consent_for(user_id)
         if (
-            self.handle._can_listen()
-            and client.speakers.get(ssrc) == user_id
-            and _human_in_channel(self.channel, user_id)
+            token is None
+            or not self.handle._can_listen()
+            or not _human_in_channel(self.channel, user_id)
         ):
-            return client._connection.dave_session
-        return None
+            return None
+        session = client._connection.dave_session
+        epoch = session.get_epoch_authenticator()
+        if not epoch:
+            return None
+        return _Source(user_id, ssrc, session, epoch, token)
 
-    def feed(self, user_id, ssrc, sequence, frame, now):
-        session = self._session_for(user_id, ssrc)
-        if session is None:
-            self.streams.pop(user_id, None)
-            return
+    def feed(self, source, sequence, frame, now):
+        user_id = source.user_id
         stream = self.streams.get(user_id)
-        if stream is not None and (
-            stream.source.ssrc != ssrc or not stream.source.matches_session(session)
-        ):
+        if stream is not None and not stream.source.matches(source):
             del self.streams[user_id]
             stream = None
         if stream is None or now - stream.last_received >= _SILENCE:
@@ -184,7 +195,6 @@ class _Receiver:
             if stream is not None:
                 self._drain(stream, now)
                 self._finish(stream)
-            source = _Source(user_id, ssrc, session, session.get_epoch_authenticator())
             stream = self.streams[user_id] = _Stream(source, now, sequence)
         # 화자의 최근 순번을 기준으로 16비트 RTP 순번의 순환을 보정한다.
         pos = stream.highest + ((sequence - stream.highest + 32768) % 65536 - 32768)
@@ -244,8 +254,7 @@ class _Receiver:
     def tick(self, now):
         for user_id, stream in list(self.streams.items()):
             source = stream.source
-            session = self._session_for(user_id, source.ssrc)
-            if not source.matches_session(session):
+            if not source.matches(self.source_for(source.ssrc)):
                 del self.streams[user_id]
                 continue
             self._drain(stream, now)
@@ -502,26 +511,29 @@ class _VoiceClient(discord.VoiceClient):
             self.gateway = ws
         op, data = message["op"], message["d"]
         if op == ws.CLIENT_DISCONNECT:
-            self._forget(int(data["user_id"]))
+            user_id = int(data["user_id"])
+            self._map_speaker(user_id, None)
+            if self.handle and self.handle.on_leave is not None:
+                self.handle.on_leave(user_id)
         elif op == ws.SPEAKING:
             user_id, ssrc = int(data["user_id"]), data["ssrc"]
             previous = self.speakers.get(ssrc)
             if previous == user_id:
                 return
             if previous is not None:
-                self._forget(previous)
-            self._forget(user_id)
-            # 게이트웨이 매핑과 길드 멤버·음성 상태 캐시는 별도로 갱신된다.
-            # 오디오를 처리할 때 채널, 봇 및 음소거 상태를 확인한다.
-            if len(self.speakers) < 256:
-                self.speakers[ssrc] = user_id
+                self._map_speaker(previous, None)
+            self._map_speaker(user_id, ssrc)
 
-    def _forget(self, user_id):
-        for ssrc, mapped in tuple(self.speakers.items()):
+    def _map_speaker(self, user_id, ssrc):
+        for old, mapped in tuple(self.speakers.items()):
             if mapped == user_id:
-                del self.speakers[ssrc]
+                del self.speakers[old]
+        if ssrc is not None and len(self.speakers) < 256:
+            self.speakers[ssrc] = user_id
+        # 새 매핑을 게시한 뒤 큐를 교체해야 소켓 콜백이 매핑 변경을 가로질러도
+        # 변경 전에 도착한 패킷을 새 화자의 음성으로 처리하지 않는다.
         if self.handle:
-            self.handle.receiver.forget(user_id)
+            self.handle.forget(user_id)
 
     def _can_speak(self):
         member = self.guild.me
@@ -535,6 +547,14 @@ class _VoiceClient(discord.VoiceClient):
             and self.handle is not None
             and self.handle.closing is None
         )
+
+    def send_audio_packet(self, data, *, encode=True):
+        # stop() 이전에 스레드가 이미 읽은 프레임도 실제 송신 직전에 차단한다.
+        handle = self.handle
+        if handle is not None:
+            with handle._send_lock:
+                if handle._sending:
+                    super().send_audio_packet(data, encode=encode)
 
     def _get_voice_packet(self, opus):
         if not self._can_speak():
@@ -570,9 +590,14 @@ class _VoiceClient(discord.VoiceClient):
 
 
 class VoiceHandle:
-    def __init__(self, channel, client, on_utterance):
+    def __init__(self, channel, client, on_utterance, *, consent_for=None, on_leave=None):
         self.channel = channel
         self.client = client
+        self.consent_for = consent_for
+        self.on_leave = on_leave
+        self._send_lock = threading.Lock()
+        self._sending = False
+        self._play_generation = object()
         self.receiver = _Receiver(self, on_utterance)
         self.packets = queue.Queue(maxsize=128)
         self.closing = None
@@ -582,13 +607,40 @@ class VoiceHandle:
         self.pump = asyncio.create_task(self._receive(), name="VoiceChat packet receiver")
 
     def _from_socket(self, data):
-        # 소켓 수신 스레드가 바쁜 이벤트 루프에 콜백을 무제한으로 예약하지
-        # 않도록 크기가 제한된 큐에 패킷을 넣는다.
+        # 동의나 SSRC 변경과 겹치면 교체 전 큐에만 쓰여 폐기된다.
+        packets = self.packets
+        received = time.monotonic()
         if 12 <= len(data) <= 2048 and data[0] >> 6 == 2 and data[1] & 0x7F == 120:
+            sequence, _, ssrc = struct.unpack_from(">HII", data, 2)
             try:
-                self.packets.put_nowait((time.monotonic(), data))
-            except queue.Full:
-                pass
+                source = self.receiver.source_for(ssrc)
+            except Exception:
+                # 게이트웨이 캐시 갱신 중 조회에 실패하면 오디오와 예외를 남기지 않는다.
+                return
+            if source is not None:
+                try:
+                    packets.put_nowait((received, source, sequence, data))
+                except queue.Full:
+                    pass
+
+    def forget(self, user_id):
+        """해당 화자의 암호화된 패킷, 디코더, 부분 발화와 대기 발화를 버린다."""
+        previous = self.packets
+        keep = queue.Queue(maxsize=previous.maxsize)
+        for _ in range(previous.qsize()):
+            packet = previous.get_nowait()
+            if packet[1].user_id != user_id:
+                keep.put_nowait(packet)
+        self.packets = keep
+        self.receiver.forget(user_id)
+
+    def stop_playback(self):
+        """진행 중인 송신이 끝나면 추가 송신을 막고 재생 스레드를 중단한다."""
+        self._play_generation = object()
+        with self._send_lock:
+            sending, self._sending = self._sending, False
+        if sending:
+            self.client.stop()
 
     def _owned(self):
         return (
@@ -623,27 +675,28 @@ class VoiceHandle:
                     self.receiver.reset()
                 for _ in range(128):
                     try:
-                        received, data = self.packets.get_nowait()
+                        packet = self.packets.get_nowait()
                     except queue.Empty:
                         break
-                    if not listening or now - received >= _SILENCE:
-                        continue
-                    sequence, _, ssrc = struct.unpack_from(">HII", data, 2)
-                    user_id = self.client.speakers.get(ssrc)
-                    if user_id is None or not _human_in_channel(self.channel, user_id):
-                        continue
-                    try:
-                        frame = _authenticate_packet(data, bytes(state.secret_key))
-                    except Exception:
-                        # 인증에 실패했거나 통화 중 키가 바뀐 패킷을 버린다.
-                        continue
-                    self.receiver.feed(user_id, ssrc, sequence, frame, received)
+                    if listening:
+                        self._process_packet(*packet, now, state)
+                    del packet
                 self.receiver.tick(now)
                 await asyncio.sleep(0.02)
         except Exception:
             log.error("Discord voice receiver stopped")
         finally:
             self._start_close()
+
+    def _process_packet(self, received, source, sequence, data, now, state):
+        if now - received >= _SILENCE or not source.matches(self.receiver.source_for(source.ssrc)):
+            return
+        try:
+            frame = _authenticate_packet(data, bytes(state.secret_key))
+        except Exception:
+            # 인증에 실패했거나 통화 중 키가 바뀐 패킷을 버린다.
+            return
+        self.receiver.feed(source, sequence, frame, received)
 
     async def play_wav(self, wav_bytes: bytes) -> None:
         """PCM16 WAV 재생이 끝날 때까지 기다린다. 호출을 취소하면 재생도 중단한다."""
@@ -656,6 +709,7 @@ class VoiceHandle:
         requested_at: float,
     ) -> None:
         """60 ms 또는 짧은 발화 전체가 준비되면 수신과 재생을 병행한다."""
+        generation = self._play_generation
         source = _PCMSource()
         async for block in blocks:
             source.feed(block)
@@ -671,6 +725,8 @@ class VoiceHandle:
             return time.monotonic()
 
         async def play():
+            if self._play_generation is not generation:
+                raise asyncio.CancelledError
             if receiver.done():
                 receiver.result()
             await self._play(lambda: source)
@@ -711,6 +767,7 @@ class VoiceHandle:
         def finished(error):
             # stop()은 종료를 요청할 뿐이다. 스레드의 마지막 송신 뒤에 재생 슬롯을 비운다.
             if self.playback is future:
+                self._sending = False
                 self.playback = None
             if not future.done():
                 if error is None:
@@ -718,11 +775,13 @@ class VoiceHandle:
                 else:
                     future.set_exception(error)
 
+        self._sending = True
         try:
             self.client.play(
                 source, after=lambda exc: self.loop.call_soon_threadsafe(finished, exc)
             )
         except BaseException:
+            self._sending = False
             source.cleanup()
             raise
         self.playback = future
@@ -730,11 +789,12 @@ class VoiceHandle:
             await future
         except asyncio.CancelledError:
             if self.playback is future:
-                self.client.stop()
+                self.stop_playback()
             raise
 
     def _start_close(self):
         if self.closing is None:
+            self.stop_playback()
             self.client._connection.stop_connecting()
             operation = self._close()
         elif self.closing.done() and (
@@ -764,6 +824,7 @@ class VoiceHandle:
 
     async def _close(self):
         self.pump.cancel()
+        self.packets = queue.Queue(maxsize=self.packets.maxsize)
         if self.playback and not self.playback.done():
             self.playback.set_exception(RuntimeError("VoiceChat closed during playback"))
         try:
@@ -780,9 +841,13 @@ class VoiceHandle:
 
 
 async def connect_voice(
-    channel: discord.VoiceChannel, on_utterance: UtteranceCallback
+    channel: discord.VoiceChannel,
+    on_utterance: UtteranceCallback,
+    *,
+    consent_for: Callable[[int], object | None] | None = None,
+    on_leave: Callable[[int], None] | None = None,
 ) -> VoiceHandle:
-    """비어 있는 길드 음성 연결을 획득해 화자별 16 kHz 모노 s16le를 전달한다."""
+    """비어 있는 길드 음성 연결을 획득해 동의한 화자의 16 kHz 모노 s16le를 전달한다."""
     if not isinstance(channel, discord.VoiceChannel):
         raise ValueError("VoiceChat requires a regular guild voice channel")
     guild = channel.guild
@@ -829,7 +894,9 @@ async def connect_voice(
             raise RuntimeError("Guild voice connection changed during join")
         if client.mode != _MODE or not client._connection.dave_protocol_version:
             raise RuntimeError("Discord did not negotiate DAVE voice")
-        handle = VoiceHandle(channel, client, on_utterance)
+        handle = VoiceHandle(
+            channel, client, on_utterance, consent_for=consent_for, on_leave=on_leave
+        )
         client._connection.add_socket_listener(handle._from_socket)
         return handle
     except BaseException:

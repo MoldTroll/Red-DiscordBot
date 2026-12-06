@@ -3,7 +3,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 from aiohttp import web
@@ -42,17 +42,34 @@ async def voice_bot(monkeypatch):
     can_process = AsyncMock(return_value=True)
     handles = []
 
-    async def connect(target, receive):
+    async def connect(target, receive, *, consent_for, on_leave):
+        async def deliver(uid, pcm):
+            await receive(uid, pcm, consent_for(uid))
+
         handle = SimpleNamespace(
-            channel=target, play_wav=AsyncMock(), close=AsyncMock(), receive=receive
+            channel=target,
+            play_wav=AsyncMock(),
+            close=AsyncMock(),
+            receive=deliver,
+            forget=Mock(),
+            stop_playback=Mock(),
         )
         handles.append(handle)
         return handle
 
-    manager = voice.SessionManager(allowed.__contains__, connect, can_process=can_process)
+    manager = voice.SessionManager(
+        allowed.__contains__,
+        connect,
+        can_process=can_process,
+        present=lambda *args: True,
+        can_participate=AsyncMock(return_value=True),
+    )
 
     async def start(target=guild):
         await manager.start(target, ["레드", "R.ed"], "한국어로 대답.", services)
+        session = manager.sessions[target.guild.id]
+        for uid in range(1, voice.QUEUE_SIZE + 1):
+            assert await session.change_consent(uid, session.version(uid), "join")
         return handles[-1]
 
     yield SimpleNamespace(
@@ -126,7 +143,12 @@ async def test_oversized_transcript_after_playback_does_not_block_next_turn(voic
         return web.json_response({"text": next(answers)})
 
     app = web.Application()
-    app.router.add_post("/transcribe", transcribe)
+
+    async def health(request):
+        return web.json_response({"status": "ok", "transcription": "redvoice-v2"})
+
+    app.router.add_get("/health", health)
+    app.router.add_post("/v2/transcribe", transcribe)
     h = voice_bot
     async with TestServer(app) as server, aiohttp.ClientSession() as client:
         h.services.stt = WorkerClient(client, str(server.make_url("/")), "test-token")
@@ -140,7 +162,7 @@ async def test_oversized_transcript_after_playback_does_not_block_next_turn(voic
             await asyncio.wait_for(session.queue.join(), 3)
             assert session.stt_backoff_until == 0
             assert handle.play_wav.await_count == expected_plays
-        assert [turn.text for _, turn in session.history] == [TRIGGER, valid, TRIGGER]
+        assert [turn.text for _, turn, _ in session.history] == [TRIGGER, valid, TRIGGER]
         assert h.services.engine.respond.await_count == h.services.tts.synthesize.await_count == 2
     assert caplog.text.count("Voice STT transcript discarded") == 2
     assert "Voice utterance processing failed" not in caplog.text
@@ -158,7 +180,7 @@ async def test_idle_expiry_and_stale_queued_recordings(voice_bot, monkeypatch):
     await until(lambda: not history)
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def slow_transcribe(pcm):
+    async def slow_transcribe(pcm, **kwargs):
         started.set()
         await release.wait()
         return TRIGGER
@@ -279,7 +301,7 @@ async def test_preflight_capacity_revoke_connect_and_reconnect(voice_bot):
     h = voice_bot
     entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
-    async def late_connector(target, receive):
+    async def late_connector(target, receive, **kwargs):
         entered.set()
         try:
             await asyncio.Future()
@@ -287,7 +309,7 @@ async def test_preflight_capacity_revoke_connect_and_reconnect(voice_bot):
             # 연결을 취소한 뒤에도 새 연결 핸들을 반환하는 경우를 재현한다.
             cancelled.set()
             await release.wait()
-        return await h.connect(target, receive)
+        return await h.connect(target, receive, **kwargs)
 
     h.manager.connect_voice = late_connector
     pending = asyncio.create_task(h.start())
@@ -471,7 +493,7 @@ async def test_names_are_fixed_when_utterances_enter_the_queue(voice_bot):
     entered = asyncio.Event()
     resume = asyncio.Event()
 
-    async def transcribe(pcm):
+    async def transcribe(pcm, **kwargs):
         entered.set()
         await resume.wait()
         return "산호야!"
@@ -488,3 +510,132 @@ async def test_names_are_fixed_when_utterances_enter_the_queue(voice_bot):
     await handle.receive(1, PCM)
     await asyncio.wait_for(active.queue.join(), 3)
     h.services.engine.respond.assert_awaited_once()
+
+
+async def test_consent_is_bound_to_speaker_session_and_generation(voice_bot):
+    h = voice_bot
+    await h.start()
+    await h.start(channel(2))
+    first, second = h.manager.sessions.values()
+    original = first.consent_for(1)
+    stale_menu = first.version(1)
+    assert await first.change_consent(1, stale_menu, "leave")
+    assert not await first.change_consent(1, stale_menu, "join")
+    assert not await first.change_consent(1, first.version(1), "record")
+    assert await first.change_consent(1, first.version(1), "join")
+    for uid, token in (
+        (1, original),
+        (1, second.consent_for(1)),
+        (None, original),
+        (1, None),
+        (2, first.consent_for(1)),
+    ):
+        await first.receive(uid, PCM, token)
+    assert first.queue.empty()
+    h.services.stt.transcribe.assert_not_awaited()
+    assert await first.change_consent(1, first.version(1), "record")
+    recording = first.consent_for(1)
+    await first.receive(1, PCM, recording)
+    assert not first.queue.empty()
+    assert await first.change_consent(1, first.version(1), "no_record")
+    await first.receive(1, PCM, recording)
+    assert first.queue.empty()
+    await first.receive(1, PCM, first.consent_for(1))
+    await first.queue.join()
+    assert h.services.stt.transcribe.await_args.kwargs["record_transcript"] is False
+    assert second.consent_for(1)
+
+
+async def test_withdrawal_drops_queued_audio_and_rechecks_upload(voice_bot):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    entered = asyncio.Event()
+    checks = []
+
+    async def delay(pcm, *, check_consent, record_transcript):
+        checks.append(check_consent)
+        if record_transcript:
+            entered.set()
+            await asyncio.Future()
+        return "남은 사람"
+
+    h.services.stt.transcribe.side_effect = delay
+    assert await session.change_consent(1, session.version(1), "record")
+    await handle.receive(1, PCM)
+    await asyncio.wait_for(entered.wait(), 2)
+    await handle.receive(1, PCM)
+    await handle.receive(2, PCM)
+    session.invalidate(1)
+    assert await session.change_consent(1, session.version(1), "join")
+    with pytest.raises(voice.SessionError):
+        await checks[0]()
+    await asyncio.wait_for(session.queue.join(), 2)
+    assert len(checks) == 2
+    assert [t.user_id for _, _, t in session.history] == [2]
+
+
+@pytest.mark.parametrize("stage", ["gpt", "tts", "play"])
+async def test_withdrawal_of_context_speaker_cancels_other_speakers_answer(voice_bot, stage):
+    h = voice_bot
+    handle = await h.start()
+    session = h.manager.sessions[1]
+    h.services.stt.transcribe.side_effect = ["지난 대화", TRIGGER]
+    entered, stopped = asyncio.Event(), asyncio.Event()
+    guards = []
+
+    async def delay(*args, **kwargs):
+        if "can_send" in kwargs:
+            guards.append(kwargs["can_send"])
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    steps = {
+        "gpt": h.services.engine.respond,
+        "tts": h.services.tts.synthesize,
+        "play": handle.play_wav,
+    }
+    steps[stage].side_effect = delay
+    await handle.receive(1, PCM)
+    await handle.receive(2, PCM)
+    await asyncio.wait_for(entered.wait(), 2)
+    assert await session.change_consent(1, session.version(1), "leave")
+    assert await session.change_consent(1, session.version(1), "join")
+    await asyncio.wait_for(session.queue.join(), 2)
+    assert stopped.is_set() and session.live()
+    assert [t.user_id for _, _, t in session.history] == [2]
+    handle.stop_playback.assert_called_once()
+    if guards:
+        assert not await guards[0]()
+    if stage != "play":
+        handle.play_wav.assert_not_awaited()
+
+
+async def test_concurrent_join_and_stale_policy_fail_closed(voice_bot):
+    h = voice_bot
+    await h.start()
+    session = h.manager.sessions[1]
+    version = session.version(99)
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def check(*args):
+        entered.set()
+        await resume.wait()
+        return True
+
+    session.can_participate = check
+    pending = asyncio.create_task(session.change_consent(99, version, "join"))
+    await entered.wait()
+    session.invalidate(99)
+    resume.set()
+    assert not await pending
+    assert session.consent_for(99) is None
+    token = session.consent_for(1)
+    session.present = lambda *args: "정책 변경"
+    assert session.consent_for(1) is None
+    assert not await session.permitted((token,))
+    session.present = lambda *args: True
+    assert session.consent_for(1) is None

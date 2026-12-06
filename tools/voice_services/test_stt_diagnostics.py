@@ -36,8 +36,11 @@ class TestSTTDiagnostics(unittest.IsolatedAsyncioTestCase):
         await client.start_server()
         return client
 
-    async def post(self, client, pcm=PCM):
-        async with client.post("/transcribe", headers=WAV_HEADERS, data=wav(pcm)) as response:
+    async def post(self, client, pcm=PCM, *, opt_in=True):
+        headers = {**WAV_HEADERS, "Content-Type": "application/vnd.redvoice.wav-v2"}
+        if opt_in:
+            headers["X-RedVoice-Record"] = "1"
+        async with client.post("/v2/transcribe", headers=headers, data=wav(pcm)) as response:
             self.assertEqual(response.status, 200)
             return (await response.json())["text"]
 
@@ -70,6 +73,7 @@ class TestSTTDiagnostics(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 401)
         async with client.post("/transcribe", headers=WAV_HEADERS, data=b"bad") as response:
             self.assertEqual(response.status, 400)
+        self.assertEqual(await self.post(client, opt_in=False), value)
         responses = [await self.post(client, bytes(2)), await self.post(client)]
         after = datetime.now(timezone.utc)
         self.assertEqual(self.command(b"debug-stop")["seconds"], 0)

@@ -38,9 +38,10 @@ async def test_authenticated_workers_exchange_pcm16_in_memory(monkeypatch):
         nonlocal audio
         captured.append((request.method, request.path, request.headers["Authorization"]))
         if request.path.endswith("/health"):
-            return web.Response()
-        if request.path.endswith("/transcribe"):
-            assert request.content_type == "audio/wav"
+            return web.json_response({"status": "ok", "transcription": "redvoice-v2"})
+        if request.path.endswith("/v2/transcribe"):
+            assert request.content_type == "application/vnd.redvoice.wav-v2"
+            assert request.headers.getall("X-RedVoice-Record") == ["0"]
             audio = await request.read()
             with wave.open(io.BytesIO(audio)) as reader:
                 assert reader.getparams()[:4] == (1, 2, 16_000, len(pcm) // 2)
@@ -55,17 +56,96 @@ async def test_authenticated_workers_exchange_pcm16_in_memory(monkeypatch):
         monkeypatch.setattr(session, "request", http)
         stt = WorkerClient(session, str(url / "stt"), "stt-secret")
         tts = WorkerClient(session, str(url / "tts"), "tts-secret")
-        await stt.health()
+        await stt.stt_health()
         await tts.health()
         assert await stt.transcribe(pcm) == "안녕"
         assert await tts.synthesize(reply) == audio
-        assert [call.kwargs["timeout"].total for call in http.call_args_list] == [5, 5, 30, 75]
+        assert [call.kwargs["timeout"].total for call in http.call_args_list] == [5, 5, 5, 30, 75]
     assert captured == [
         ("GET", "/stt/health", "Bearer stt-secret"),
         ("GET", "/tts/health", "Bearer tts-secret"),
-        ("POST", "/stt/transcribe", "Bearer stt-secret"),
+        ("GET", "/stt/health", "Bearer stt-secret"),
+        ("POST", "/stt/v2/transcribe", "Bearer stt-secret"),
         ("POST", "/tts/synthesize", "Bearer tts-secret"),
     ]
+
+
+async def test_stt_refuses_legacy_worker_even_after_successful_start():
+    requests = []
+
+    async def handler(request):
+        requests.append((request.path, await request.read()))
+        if len(requests) == 1:
+            return web.json_response({"status": "ok", "transcription": "redvoice-v2"})
+        return web.json_response({"status": "ok"})
+
+    async with local_service(handler) as (url, session):
+        stt = WorkerClient(session, str(url), "test")
+        await stt.stt_health()
+        with pytest.raises(ServiceError):
+            await stt.transcribe(b"\x01\x00", record_transcript=True)
+    assert requests == [("/health", b""), ("/health", b"")]
+
+
+async def test_stt_does_not_fall_back_if_worker_changes_after_health():
+    paths = []
+
+    async def handler(request):
+        paths.append(request.path)
+        if request.path == "/health":
+            return web.json_response({"status": "ok", "transcription": "redvoice-v2"})
+        assert request.content_type != "audio/wav"
+        raise web.HTTPNotFound
+
+    async with local_service(handler) as (url, session):
+        stt = WorkerClient(session, str(url), "test")
+        with pytest.raises(ServiceError, match="HTTP 404"):
+            await stt.transcribe(b"\x01\x00")
+    assert paths == ["/health", "/v2/transcribe"]
+
+
+async def test_stt_checks_consent_after_connection_acquisition_before_audio():
+    connected = False
+    received = []
+    trace = aiohttp.TraceConfig()
+
+    async def before_headers(session, ctx, params):
+        nonlocal connected
+        if params.method == "POST":
+            connected = True
+
+    async def check():
+        if connected:
+            raise ServiceError("Consent expired.")
+
+    async def handler(request):
+        if request.path == "/health":
+            return web.json_response({"status": "ok", "transcription": "redvoice-v2"})
+        received.append(await request.read())
+        return web.json_response({"text": ""})
+
+    trace.on_request_headers_sent.append(before_headers)
+    async with local_service(handler) as (url, _):
+        async with aiohttp.ClientSession(trace_configs=[trace]) as session:
+            stt = WorkerClient(session, str(url), "test")
+            with pytest.raises(ServiceError):
+                await stt.transcribe(b"\x01\x00", check_consent=check)
+    assert connected
+    assert not any(received)
+
+
+async def test_stt_records_only_explicitly_opted_in_requests():
+    from tools.voice_services.service_stt import Config, create_app
+
+    recording = Mock()
+    app = create_app(Config(token="test"), lambda _: "예시", recording=recording)
+    async with TestServer(app) as server, aiohttp.ClientSession() as session:
+        stt = WorkerClient(session, str(server.make_url("/")), "test")
+        await stt.transcribe(b"\x01\x00", record_transcript=True)
+        await stt.transcribe(b"\x01\x00")
+        with pytest.raises(ServiceError):
+            await stt.transcribe(b"\x01\x00", record_transcript="false")
+    recording.record.assert_called_once_with(recording.ticket.return_value, 0.0625, "예시")
 
 
 async def test_stream_request_accepts_legacy_wav_without_retry():
@@ -651,6 +731,43 @@ async def test_cog_checks_month_and_permission_after_dns(network_cog, monkeypatc
     assert (prior["requests"], prior["held_usd"], prior["unknown_usage"]) == (0, "0", 0)
 
 
+@pytest.mark.parametrize("decision", ["revoke", "new_month"])
+async def test_responses_checks_again_before_body_write(network_cog, monkeypatch, decision):
+    cog, _ = network_cog
+    month = "2030-12"
+    monkeypatch.setattr(services.budget_store, "utc_month", lambda: month)
+    allowed = True
+    received = []
+
+    async def permitted():
+        return allowed
+
+    async def after_headers(*args):
+        nonlocal allowed, month
+        if decision == "revoke":
+            allowed = False
+        else:
+            month = "2031-01"
+
+    async def handler(request):
+        received.append(await request.read())
+        return local_reply()
+
+    probe = aiohttp.TraceConfig()
+    probe.on_request_headers_sent.append(after_headers)
+    probe.freeze()
+    cog._http.trace_configs.append(probe)
+    async with local_service(handler) as (url, _):
+        monkeypatch.setattr(services, "_RESPONSES_URL", url / "responses")
+        engine = CharacterEngine(cog._http, "example-key", "gpt-4.1-mini", budget=cog._budget)
+        with pytest.raises(ServiceError):
+            await engine.respond("캐릭터", [Turn("가", "12:00", "호출")], can_send=permitted)
+    assert not allowed or month == "2031-01"
+    assert not received
+    month = "2030-12"
+    assert cog._budget.report()["totals"]["requests"] == 0
+
+
 @pytest.mark.parametrize("sent", [True, False])
 async def test_known_settlement_retries_after_sqlite_writer_releases(tmp_path, monkeypatch, sent):
     ledger = BudgetLedger(tmp_path / "budget")
@@ -753,8 +870,10 @@ async def test_worker_redirect_and_error_do_not_forward_tokens_or_reveal_bodies(
 
     async def handler(request):
         requests.append(request.path)
-        if request.path == "/health":
+        if len(requests) == 1:
             raise web.HTTPTemporaryRedirect("/another-service")
+        if request.path == "/health":
+            return web.json_response({"status": "ok", "transcription": "redvoice-v2"})
         return web.Response(status=503, text="secret transcript")
 
     async with local_service(handler) as (url, session):
@@ -763,7 +882,7 @@ async def test_worker_redirect_and_error_do_not_forward_tokens_or_reveal_bodies(
             await client.health()
         with pytest.raises(ServiceError, match="^Service returned HTTP 503\\.$"):
             await client.transcribe(b"\x00\x00")
-    assert requests == ["/health", "/transcribe"]
+    assert requests == ["/health", "/health", "/v2/transcribe"]
 
 
 @pytest.mark.parametrize(
@@ -830,6 +949,8 @@ async def test_chunked_wav_enforces_body_limit(monkeypatch):
 )
 async def test_worker_rejects_invalid_responses(data, media_type, method):
     async def handler(request):
+        if request.path == "/health":
+            return web.json_response({"status": "ok", "transcription": "redvoice-v2"})
         return web.Response(body=data, content_type=media_type)
 
     async with local_service(handler) as (url, session):

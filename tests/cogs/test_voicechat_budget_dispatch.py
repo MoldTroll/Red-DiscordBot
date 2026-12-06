@@ -215,3 +215,38 @@ def test_settlement_does_not_recreate_ticket_missing_from_restored_database(ledg
     restored = budget.BudgetLedger(ledger.directory, expected_generation=ledger.generation)
     assert restored.report()["totals"]["requests"] == 0
     assert not list(ledger.directory.glob("*.usage"))
+
+
+async def test_reused_connection_rechecks_permission_before_headers(ledger, monkeypatch):
+    import aiohttp
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    received = []
+    allowed = True
+
+    async def permitted():
+        return allowed
+
+    async def handler(request):
+        received.append(request.method)
+        return web.Response(body=REPLY, content_type="application/json")
+
+    async def revoke(*args):
+        nonlocal allowed
+        allowed = False
+
+    trace = services.request_trace_config()
+    trace.on_connection_reuseconn.append(revoke)
+    app = web.Application()
+    app.router.add_route("*", "/responses", handler)
+    async with TestServer(app) as server, aiohttp.ClientSession(trace_configs=[trace]) as client:
+        endpoint = server.make_url("/responses")
+        monkeypatch.setattr(services, "_RESPONSES_URL", endpoint)
+        async with client.get(endpoint) as response:
+            await response.read()
+        engine = services.CharacterEngine(client, "example", "gpt-4.1-mini", budget=ledger)
+        with pytest.raises(services.ServiceError, match="permitted"):
+            await engine.respond("예시", TURNS, can_send=permitted)
+    assert not allowed and received == ["GET"]
+    assert ledger.report()["totals"]["requests"] == 0

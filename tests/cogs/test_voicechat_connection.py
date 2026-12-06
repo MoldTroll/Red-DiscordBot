@@ -239,7 +239,9 @@ async def test_cancelled_audio_thread_finishes_sending_before_next_play(endpoint
     voice.client = SimpleNamespace(loop=loop)
     voice._connection.ws = SimpleNamespace(speak=AsyncMock())
     sent = []
-    voice.send_audio_packet = lambda opus, *, encode: sent.append(opus)
+    monkeypatch.setattr(
+        discord.VoiceClient, "send_audio_packet", lambda self, opus, *, encode: sent.append(opus)
+    )
     reading = asyncio.Event()
     release = threading.Event()
 
@@ -273,7 +275,7 @@ async def test_cancelled_audio_thread_finishes_sending_before_next_play(endpoint
         assert not player.is_alive()
         first_packets = list(sent)
         await asyncio.wait_for(handle.play_wav(b"next"), 2)
-        assert first_packets == [b"first", *([discord.player.OPUS_SILENCE] * 5)]
+        assert not first_packets
         assert sent[len(first_packets) :] == [b"next", *([discord.player.OPUS_SILENCE] * 5)]
     finally:
         release.set()
@@ -331,7 +333,7 @@ async def test_sender_mapping_and_receive_gate(endpoint, monkeypatch):
         bot=user == 9,
         voice=SimpleNamespace(channel=endpoint, self_mute=False, mute=False, suppress=False),
     )
-    handle = await transport.connect_voice(endpoint, AsyncMock())
+    handle = await transport.connect_voice(endpoint, AsyncMock(), consent_for={8: object()}.get)
     voice = handle.client
     ws = SimpleNamespace(CLIENT_DISCONNECT=13, SPEAKING=5)
     voice.gateway = ws  # connect_voice가 반환될 때 게이트웨이 협상은 끝난 상태다.
@@ -346,7 +348,6 @@ async def test_sender_mapping_and_receive_gate(endpoint, monkeypatch):
         authenticate = Mock(return_value=b"frame")
         monkeypatch.setattr(transport, "_authenticate_packet", authenticate)
         voice._connection.secret_key = bytes(32)
-        voice._connection.dave_session = object()
         handle.receiver.feed = Mock()
 
         async def receive():
@@ -360,12 +361,110 @@ async def test_sender_mapping_and_receive_gate(endpoint, monkeypatch):
         guild.me.voice.self_deaf = False
         await receive()
         authenticate.assert_called_once_with(packet, bytes(32))
-        assert handle.receiver.feed.call_args.args[:4] == (8, 12, 13, b"frame")
+        source, sequence, frame, _ = handle.receiver.feed.call_args.args
+        assert (source.user_id, source.ssrc, sequence, frame) == (8, 12, 13, b"frame")
+        assert source.consent is handle.consent_for(8)
         voice._connection.can_encrypt = False
         await receive()
         handle.receiver.feed.assert_called_once()
         with pytest.raises(RuntimeError, match="DAVE"):
             await handle.play_wav(wav_sample())
+    finally:
+        await handle.close()
+
+
+async def test_socket_admission_and_queued_packets_require_same_consent(endpoint, monkeypatch):
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+    packet = struct.pack(">BBHII", 0x80, 120, 13, 42, 12) + b"payload"
+    authenticate = Mock(return_value=b"frame")
+    monkeypatch.setattr(transport, "_authenticate_packet", authenticate)
+    handle.client._connection.secret_key = bytes(32)
+    handle.receiver.feed = Mock()
+    try:
+        handle.client.speakers[12] = 8
+        handle._from_socket(packet)
+        assert handle.packets.empty()
+
+        # 값이 같은 객체도 재동의 전후로 교환해서 쓸 수 없다.
+        tokens = {7: ["join"]}
+        handle.consent_for = tokens.get
+        handle._from_socket(packet)
+        del handle.client.speakers[12]
+        tokens[8] = ["join"]
+        handle._from_socket(packet)
+        assert handle.packets.empty()
+
+        handle.client.speakers[12] = 8
+        handle._from_socket(packet)
+        assert handle.packets.qsize() == 1
+        del tokens[8]
+        handle._from_socket(packet)
+        assert handle.packets.qsize() == 1
+        tokens[8] = ["join"]
+        handle._from_socket(packet)
+        await asyncio.sleep(0.05)
+        authenticate.assert_called_once()
+        handle.receiver.feed.assert_called_once()
+        assert handle.receiver.feed.call_args.args[0].consent is tokens[8]
+    finally:
+        await handle.close()
+
+
+async def test_mapping_changed_during_socket_callback_drops_old_packet(endpoint):
+    tokens = {7: object(), 8: object()}
+    left = Mock()
+    handle = await transport.connect_voice(
+        endpoint, AsyncMock(), consent_for=tokens.get, on_leave=left
+    )
+    voice = handle.client
+    ws = voice.gateway = SimpleNamespace(CLIENT_DISCONNECT=13, SPEAKING=5)
+    voice.speakers[12] = 8
+    captured = threading.Event()
+    resume = threading.Event()
+
+    def pause(user_id):
+        captured.set()
+        assert resume.wait(3)
+        return tokens[user_id]
+
+    handle.consent_for = pause
+    packet = struct.pack(">BBHII", 0x80, 120, 13, 42, 12) + b"payload"
+    try:
+        thread = threading.Thread(target=handle._from_socket, args=(packet,))
+        thread.start()
+        assert captured.wait(1)
+        await voice._voice_event(ws, {"op": 13, "d": {"user_id": "8"}})
+        left.assert_called_once_with(8)
+        for user_id in (7, 8):
+            await voice._voice_event(ws, {"op": 5, "d": {"user_id": str(user_id), "ssrc": 12}})
+        tokens[8] = object()
+        resume.set()
+        thread.join(1)
+        assert not thread.is_alive()
+        assert handle.packets.empty()
+        handle._from_socket(packet)
+        assert handle.packets.qsize() == 1
+        handle.forget(8)
+        assert handle.packets.empty()
+    finally:
+        resume.set()
+        await handle.close()
+
+
+async def test_stop_between_pcm_permission_and_player_start(endpoint):
+    handle = await transport.connect_voice(endpoint, AsyncMock())
+
+    async def blocks():
+        yield bytes(2880)
+
+    async def permit():
+        asyncio.get_running_loop().call_soon(handle.stop_playback)
+        return True
+
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await handle.play_pcm(blocks(), permit, time.monotonic())
+        handle.client.play.assert_not_called()
     finally:
         await handle.close()
 
@@ -388,8 +487,8 @@ async def test_socket_registration_error_releases_connection(endpoint):
 def queue_utterance(handle, user_id, pcm):
     # 연결 테스트에서 지터·Opus 단계를 건너뛰고 실제 발화 완료 경로를 사용한다.
     handle.client.speakers[user_id] = user_id
-    session = handle.client._connection.dave_session
-    source = transport._Source(user_id, user_id, session, session.get_epoch_authenticator())
+    source = handle.receiver.source_for(user_id)
+    assert source is not None
     stream = transport._Stream(source, 0, 0, decoder=Mock(), pcm=bytearray(pcm))
     handle.receiver._finish(stream)
 
@@ -398,7 +497,7 @@ async def test_cancelled_callback_child_keeps_delivering(endpoint):
     delivered = []
     done = asyncio.Event()
 
-    async def callback(user, pcm):
+    async def callback(user, pcm, token):
         delivered.append((user, pcm))
         if pcm == b"first":
             child = asyncio.create_task(asyncio.sleep(0))
@@ -407,7 +506,9 @@ async def test_cancelled_callback_child_keeps_delivering(endpoint):
         else:
             done.set()
 
-    handle = await transport.connect_voice(endpoint, callback)
+    handle = await transport.connect_voice(
+        endpoint, callback, consent_for={7: object(), 8: object(), 9: object()}.get
+    )
     try:
         for user_id, pcm in [(7, b"first"), (8, b"second")]:
             queue_utterance(handle, user_id, pcm)
@@ -422,14 +523,16 @@ async def test_close_completes_when_callback_handles_cancellation(endpoint):
     started = asyncio.Event()
     cancelled = asyncio.Event()
 
-    async def callback(user, pcm):
+    async def callback(user, pcm, token):
         started.set()
         try:
             await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.set()
 
-    handle = await transport.connect_voice(endpoint, callback)
+    handle = await transport.connect_voice(
+        endpoint, callback, consent_for={7: object(), 8: object(), 9: object()}.get
+    )
     try:
         queue_utterance(handle, 7, b"first")
         await asyncio.wait_for(started.wait(), 1)
@@ -462,7 +565,7 @@ async def test_queued_utterance_rechecks_listening_state(
     changed = asyncio.Event()
     delivered = []
 
-    async def callback(user, pcm):
+    async def callback(user, pcm, token):
         delivered.append((user, pcm))
         if pcm == b"first":
             first_started.set()
@@ -471,7 +574,9 @@ async def test_queued_utterance_rechecks_listening_state(
             state.setattr(attrgetter(owner)(handle), field, value)
             changed.set()
 
-    handle = await transport.connect_voice(endpoint, callback)
+    handle = await transport.connect_voice(
+        endpoint, callback, consent_for={7: object(), 8: object(), 9: object()}.get
+    )
     try:
         with monkeypatch.context() as state:
             queue_utterance(handle, 7, b"first")
@@ -491,7 +596,7 @@ async def test_same_ssrc_rejoin_discards_only_departed_speakers_queued_audio(end
     release = asyncio.Event()
     finished = asyncio.Event()
 
-    async def callback(user_id, pcm):
+    async def callback(user_id, pcm, token):
         delivered.append((user_id, pcm))
         if pcm == b"first":
             started.set()
@@ -499,7 +604,9 @@ async def test_same_ssrc_rejoin_discards_only_departed_speakers_queued_audio(end
         elif pcm == b"new":
             finished.set()
 
-    handle = await transport.connect_voice(endpoint, callback)
+    handle = await transport.connect_voice(
+        endpoint, callback, consent_for={7: object(), 8: object(), 9: object()}.get
+    )
     voice = handle.client
     ws = voice.gateway = SimpleNamespace(CLIENT_DISCONNECT=13, SPEAKING=5)
     try:
@@ -534,11 +641,13 @@ async def test_gateway_and_callback_logs_omit_private_payloads(endpoint, caplog)
     caplog.set_level(logging.DEBUG, logger="discord.gateway")
     callback_done = asyncio.Event()
 
-    async def callback(user, pcm):
+    async def callback(user, pcm, token):
         callback_done.set()
         raise ValueError(secret)
 
-    handle = await transport.connect_voice(endpoint, callback)
+    handle = await transport.connect_voice(
+        endpoint, callback, consent_for={7: object(), 8: object(), 9: object()}.get
+    )
     try:
         # 테스트용 키로 discord.py 2.7.1 웹소켓의 실제 로깅 경로를 실행한다.
         ws = discord.gateway.DiscordVoiceWebSocket(AsyncMock(), asyncio.get_running_loop())

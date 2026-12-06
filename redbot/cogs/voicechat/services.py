@@ -60,36 +60,42 @@ class _RequestProgress:
     can_send: Callable[[], Awaitable[bool]] | None
     # 추적이 없는 세션에서는 송신 여부를 확정할 수 없다.
     definitely_unsent: bool = False
-    waited_for_connection: bool = False
+    body_started: bool = False
 
 
 def request_trace_config() -> aiohttp.TraceConfig:
-    """헤더 송신 전에 Responses 요청의 예약 월과 연결 대기 중 권한 변경을 확인한다."""
+    """Responses 헤더와 본문 송신 전에 예약 월과 최신 권한을 확인한다."""
     trace = aiohttp.TraceConfig()
 
     async def started(session, ctx, params):
         if isinstance(ctx.trace_request_ctx, _RequestProgress):
             ctx.trace_request_ctx.definitely_unsent = True
 
-    async def waiting(session, ctx, params):
-        if isinstance(ctx.trace_request_ctx, _RequestProgress):
-            ctx.trace_request_ctx.waited_for_connection = True
-
     async def sending_headers(session, ctx, params):
         progress = ctx.trace_request_ctx
         if isinstance(progress, _RequestProgress):
-            if progress.waited_for_connection and progress.can_send is not None:
-                if not await progress.can_send():
-                    raise ServiceError("Character request is no longer permitted.")
+            if progress.can_send is not None and not await progress.can_send():
+                raise ServiceError("Character request is no longer permitted.")
             # aiohttp가 헤더를 직렬화하기 직전에 예약 월을 확인한다.
             if progress.month != budget_store.utc_month():
                 raise _ReservationExpired
             progress.definitely_unsent = False
 
+    async def sending_chunk(session, ctx, params):
+        progress = ctx.trace_request_ctx
+        if not isinstance(progress, _RequestProgress):
+            return
+        # aiohttp는 별도 작업에서 본문을 쓸 수 있다. 이 훅은 실제 쓰기 직전에 호출된다.
+        permitted = progress.can_send is None or await progress.can_send()
+        if not permitted or progress.month != budget_store.utc_month():
+            # 첫 본문을 쓰기 전에 명시적으로 차단한 경우에만 예약을 반환한다.
+            progress.definitely_unsent = not progress.body_started
+            raise ServiceError("Character request is no longer permitted.")
+        progress.body_started = True
+
     trace.on_request_start.append(started)
-    trace.on_connection_queued_start.append(waiting)
-    trace.on_connection_create_start.append(waiting)
     trace.on_request_headers_sent.append(sending_headers)
+    trace.on_request_chunk_sent.append(sending_chunk)
     return trace
 
 
@@ -131,14 +137,16 @@ async def _response(
     *,
     media_type: str | None = None,
     accept: tuple[str, ...] = (),
+    record_transcript: bool | None = None,
     timeout: int = 30,
     **kwargs: Any,
 ) -> AsyncIterator[aiohttp.ClientResponse]:
     headers = CIMultiDict({"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"})
     for value in accept:
         headers.add("Accept", value)
-    if "data" in kwargs:
-        headers["Content-Type"] = "audio/wav"
+    if record_transcript is not None:
+        headers["Content-Type"] = "application/vnd.redvoice.wav-v2"
+        headers["X-RedVoice-Record"] = "1" if record_transcript else "0"
     try:
         async with session.request(
             method,
@@ -256,14 +264,47 @@ class WorkerClient:
     async def health(self) -> None:
         await _request(self.session, "GET", self.base_url / "health", self._token, timeout=5)
 
-    async def transcribe(self, pcm: bytes) -> str:
+    async def stt_health(self) -> None:
+        """발화별 기록 동의를 지원하는 STT 워커인지 오디오 없이 확인한다."""
+        data = await _request(
+            self.session,
+            "GET",
+            self.base_url / "health",
+            self._token,
+            media_type="application/json",
+            timeout=5,
+        )
+        health = _json_object(data)
+        if health.get("status") != "ok" or health.get("transcription") != "redvoice-v2":
+            raise ServiceError("STT worker must support per-request recording consent.")
+
+    async def transcribe(
+        self,
+        pcm: bytes,
+        *,
+        record_transcript: bool = False,
+        check_consent: Callable[[], Awaitable[None]] | None = None,
+    ) -> str:
+        if not isinstance(record_transcript, bool):
+            raise ServiceError("Invalid recording consent.")
+        audio = _wav(pcm)
+        # 워커가 재시작되거나 교체될 수 있어 호환성 결과를 캐시하지 않는다.
+        await self.stt_health()
+
+        async def upload():
+            # 연결 대기까지 끝난 뒤 한 번에 보내며 철회된 발화는 첫 바이트도 쓰지 않는다.
+            if check_consent is not None:
+                await check_consent()
+            yield audio
+
         data = await _request(
             self.session,
             "POST",
-            self.base_url / "transcribe",
+            self.base_url / "v2" / "transcribe",
             self._token,
             media_type="application/json",
-            data=_wav(pcm),
+            record_transcript=record_transcript,
+            data=upload(),
         )
         text = _json_object(data).get("text")
         if not isinstance(text, str):
