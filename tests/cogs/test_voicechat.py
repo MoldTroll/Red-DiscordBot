@@ -773,18 +773,20 @@ async def test_cancelled_permission_command_keeps_saved_and_live_state_in_sync(
 @pytest.mark.parametrize(
     "username,aliases,accepted,rejected",
     [
-        ("대램지", [], "대램지", ["곤뇽이", "레드"]),
-        ("곤뇽이", [], "곤뇽이", ["대램지", "레드"]),
-        ("곤뇽이", None, "곤뇽이", ["대램지", "레드"]),
-        ("대램지", ["Ｒ.ed", "r.ED"], "R.Ed", ["RxEd", "레드"]),
-        ("대램지", ["레드"], "레드", ["곤뇽이"]),
-        (None, [], "예비이름", ["레드", "대램지"]),
-        (" " * 2, [], "레드", ["곤뇽이"]),
+        ("샘플봇", [], "샘플봇", ["예시봇", "레드"]),
+        ("예시봇", [], "예시봇", ["샘플봇", "레드"]),
+        ("예시봇", None, "예시봇", ["샘플봇", "레드"]),
+        ("샘플봇", ["Ｒ.ed", "r.ED"], "R.Ed", ["RxEd", "레드"]),
+        ("샘플봇", ["레드"], "레드", ["예시봇"]),
+        (None, [], "예비이름", ["레드", "샘플봇"]),
+        (" " * 2, [], "레드", ["예시봇"]),
         ("x" * 33, ["루비"], "루비", ["x" * 33]),
         ("x" * 33, [], "레드", ["x" * 33]),
     ],
 )
-async def test_spoken_account_name(cog, vc_ctx, monkeypatch, username, aliases, accepted, rejected):
+async def test_spoken_account_name(
+    cog, vc_ctx, monkeypatch, username, aliases, accepted, rejected
+):
     from redbot.cogs.voicechat import session
     from redbot.cogs.voicechat.services import Reply
 
