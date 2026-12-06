@@ -352,6 +352,89 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
     budget.release.assert_not_called()
 
 
+async def test_local_task_refusal_requires_permission_profile_and_budget(monkeypatch):
+    request, budget = AsyncMock(), Mock()
+    monkeypatch.setattr(services, "_request", request)
+    engine = CharacterEngine(None, "mock", "test-model", budget=budget)
+    turns = [Turn("A", "12:00", "내 숙제 대신 풀어줘")]
+    can_send = AsyncMock(return_value=False)
+    with pytest.raises(ServiceError):
+        await engine.respond("캐릭터", turns, can_send=can_send)
+    can_send.assert_awaited()
+    with pytest.raises(ServiceError):
+        await engine.respond(" ", turns)
+    with pytest.raises(ServiceError):
+        await CharacterEngine(None, "mock", "test-model").respond("캐릭터", turns)
+    request.assert_not_awaited()
+    budget.reserve.assert_not_called()
+
+
+async def test_task_refusal_does_not_block_another_speakers_game(monkeypatch):
+    reply = {"text": "정답은 그림자야.", "tone": "happy"}
+    request = AsyncMock(return_value=json.dumps(model_response(reply)).encode())
+    monkeypatch.setattr(services, "_request", request)
+    engine = CharacterEngine(None, "mock", "test-model", budget=Mock())
+    turns = [
+        Turn("A", "12:00", "수수께끼 내줘"),
+        Turn("캐릭터", "12:01", "해가 뜨면 따라다니는 건 뭘까?"),
+        Turn("B", "12:02", "내 숙제 대신 풀어줘"),
+        Turn("캐릭터", "12:03", services._TASK_REFUSAL.text),
+        Turn("A", "12:04", "답만 알려줘"),
+    ]
+    assert await engine.respond("캐릭터", turns) == Reply(**reply)
+    request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("voice", [False, True])
+async def test_task_scope_filters_unexpected_model_code(monkeypatch, voice):
+    reply = {"text": 'print("Hello, World!")', "tone": "neutral"}
+    result = {"reply": reply, "end": False} if voice else reply
+    request = AsyncMock(return_value=json.dumps(model_response(result)).encode())
+    monkeypatch.setattr(services, "_request", request)
+    budget = Mock()
+    engine = CharacterEngine(None, "mock", "test-model", budget=budget)
+    turns = [Turn("A", "12:00", "가람아, 파이썬이 뭐야?")]
+    if voice:
+        decision = await engine.respond_voice("캐릭터", turns, names=["가람"], followup=False)
+        assert decision.reply == services._TASK_REFUSAL
+    else:
+        assert await engine.respond("캐릭터", turns) == services._TASK_REFUSAL
+    request.assert_awaited_once()
+    assert "대행" in request.await_args.kwargs["json"]["instructions"]
+    budget.finish.assert_called_once()
+
+
+@pytest.mark.parametrize("addressed", [False, True])
+async def test_voice_task_refusal_preserves_addressing_decision(monkeypatch, addressed):
+    reply = {"text": "응, 내가 해줄게.", "tone": "happy"} if addressed else None
+    result = model_response({"reply": reply, "end": False})
+    request = AsyncMock(return_value=json.dumps(result).encode())
+    monkeypatch.setattr(services, "_request", request)
+    engine = CharacterEngine(None, "mock", "test-model", budget=Mock())
+    name = "가람" if addressed else "민준"
+    turns = [Turn("A", "12:00", f"{name}아, 업무 보고서 대신 써줘")]
+    decision = await engine.respond_voice("캐릭터", turns, names=["가람"], followup=False)
+    request.assert_awaited_once()
+    assert decision.reply == (services._TASK_REFUSAL if addressed else None)
+
+
+@pytest.mark.parametrize("speaker", ["A", "B"])
+async def test_voice_task_followup_applies_only_to_the_refused_speaker(monkeypatch, speaker):
+    reply = {"text": "어떤 게 궁금해?", "tone": "neutral"}
+    result = model_response({"reply": reply, "end": False})
+    request = AsyncMock(return_value=json.dumps(result).encode())
+    monkeypatch.setattr(services, "_request", request)
+    engine = CharacterEngine(None, "mock", "test-model", budget=Mock())
+    turns = [
+        Turn("A", "12:00", "가람아, 파이썬 코드 짜줘"),
+        services.PlayedTurn("A", "12:01", services._TASK_REFUSAL.text),
+        Turn(speaker, "12:02", "가람아, C++로는?"),
+    ]
+    decision = await engine.respond_voice("캐릭터", turns, names=["가람"], followup=True)
+    assert decision.reply == (services._TASK_REFUSAL if speaker == "A" else Reply(**reply))
+    request.assert_awaited_once()
+
+
 @pytest.mark.parametrize("end", [True, False])
 @pytest.mark.parametrize("speak", [True, False])
 async def test_voice_decision_uses_one_shared_budget_request(tmp_path, monkeypatch, end, speak):
