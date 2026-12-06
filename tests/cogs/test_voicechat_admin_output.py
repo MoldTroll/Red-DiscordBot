@@ -53,6 +53,38 @@ async def test_output_limit_without_purpose_requires_a_choice_and_confirmation(d
     assert await dm_cog.config.output_chat() is None
 
 
+@pytest.mark.parametrize(
+    ("choice", "key"),
+    [
+        ("채팅", "output_chat"),
+        ("검색·공지 요약", "output_lookup"),
+        ("DM 설정 해석으로 해줘", "output_settings"),
+        ("음성이요", "output_voice"),
+    ],
+)
+async def test_output_purpose_reply_retains_limit_until_confirmation(
+    dm_cog, greeting, auto_setting, choice, key
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    first = await ask(dm_cog, "출력 토큰 한도를 8192로")
+    assert "용도만" in answer(first)
+    ctx = await ask(dm_cog, choice)
+    assert view(first).is_finished()
+    assert "8,192" in answer(ctx) and output_limits.LABELS[key] in answer(ctx)
+    setting = getattr(dm_cog.config, key)
+    assert await setting() is None
+    await click(ctx)
+    assert await setting() == 8192
+    greeting.request.assert_not_awaited()
+
+
+async def test_output_purpose_menu_does_not_capture_a_different_question(dm_cog):
+    await ask(dm_cog, "출력 한도 8192로 바꿔줘")
+    ctx = await ask(dm_cog, "채팅 모델 알려줘")
+    assert "8,192" not in answer(ctx)
+    assert await dm_cog.config.output_chat() is None
+
+
 @pytest.mark.parametrize("reason", ["stale", "revoked", "disabled", "cancelled", "expired"])
 async def test_output_limit_change_requires_a_valid_preview(dm_cog, reason):
     ctx = await ask(dm_cog, "채팅 출력 한도를 2048로 변경해줘")

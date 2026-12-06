@@ -17,7 +17,7 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
-from . import output_limits
+from . import dm_dialogue, output_limits
 from .admin_instance import effort_options
 from .admin_intents import (
     Intent,
@@ -28,9 +28,11 @@ from .admin_intents import (
     is_unqualified_effort,
     looks_like_output_limit,
     looks_like_setting,
+    missing_setting_value,
     output_limit_followup,
     output_limit_intent,
     parse_intent,
+    setting_followup,
 )
 from .budget import BudgetError
 from .services import MAX_TRANSCRIPT_CHARS, ServiceError
@@ -87,6 +89,7 @@ class _RecentSetting:
     key: str
     guild_id: int | None
     expiry: asyncio.TimerHandle
+    read: bool | None = None
 
 
 def _sensitive(text):
@@ -101,7 +104,7 @@ def _sensitive(text):
 
 
 def _scope(text):
-    """서버를 추측하거나 이전 대화에서 가져오지 않는다."""
+    """문장 앞에 명시된 범위를 설정 요청에서 분리한다."""
     text = re.sub(r"^(?:지금|현재) +", "", text)
     match = re.match(r"^(?:전역|봇 *기본값?|봇 *전체)(?:에서|의)?(?: +|(?=설정))(.+)$", text)
     if match:
@@ -149,6 +152,31 @@ class _Menu(discord.ui.View):
         self.assistant = assistant
         self.ctx = ctx
         self.deadline = time.monotonic() + _LIFETIME
+        self.reply = None
+
+    def text_action(self, ctx, text, scope, target, question):
+        if (
+            self.reply is None
+            or self.ctx.guild is not None
+            or ctx.channel.id != self.ctx.channel.id
+            or self.is_finished()
+            or time.monotonic() >= self.deadline
+        ):
+            return None
+        action = self.reply(ctx, text, scope, target, question)
+        if action is None:
+            return None
+
+        async def respond():
+            if (
+                self.assistant.menus.get(ctx.author.id) is not self
+                or self.is_finished()
+                or time.monotonic() >= self.deadline
+            ):
+                raise SettingsError(_EXPIRED)
+            await action()
+
+        return respond
 
     async def on_timeout(self):
         if self.assistant.menus.get(self.ctx.author.id) is self:
@@ -208,6 +236,7 @@ class OwnerAssistant:
             "needs_value",
             "choose_effort",
             "output_scope",
+            *dm_dialogue.PARTS,
         }:
             raise ValueError("설정 도구 이름이 중복됩니다.")
         self.menus = {}
@@ -439,7 +468,8 @@ class OwnerAssistant:
                 self.forget(ctx.author.id)
             await self.run(ctx, partial(self._auto_setting, ctx, mode.lastgroup))
             return True
-        scope, target, question = _scope(text)
+        utterance = re.sub(r"^(?:그럼|그러면) +", "", text) if dm else text
+        scope, target, question = _scope(utterance)
         # 인증정보 차단의 예외는 허용된 용도와 숫자로 문장 전체를 해석한 오너 DM뿐이다.
         local = re.sub(r"^봇 *설정 +", "", text)
         output = output_limit_intent(local)
@@ -470,8 +500,13 @@ class OwnerAssistant:
 
             await self.run(ctx, handle_limit)
             return True
-        if dm and scope in (None, "global") and not _sensitive(text):
-            if action := self._effort_action(request, local, scope, recent):
+        if dm and not _sensitive(text):
+            action = self._setting_action(
+                request, utterance, scope, target, question, recent, connected=utterance != text
+            )
+            if not action and scope in (None, "global"):
+                action = self._effort_action(request, local, scope, recent)
+            if action:
                 await self.run(ctx, action)
                 return True
         intent = parse_intent(question)
@@ -540,6 +575,79 @@ class OwnerAssistant:
                 await menu.on_timeout()
                 raise
         return True
+
+    def _setting_action(self, ctx, text, scope, target, question, recent, *, connected):
+        menu = self.menus.get(ctx.author.id)
+        if text in ("취소", "취소해줘", "그만") and (menu or recent):
+
+            async def cancel():
+                self.forget(ctx.author.id)
+                await self._send(ctx, "취소했어요.")
+
+            return cancel
+        if menu and (action := menu.text_action(ctx, text, scope, target, question)):
+            return action
+
+        # '그럼 서버 123은?'처럼 범위만 되물으면 같은 항목을 조회한다.
+        if recent and re.fullmatch(
+            r"(?:서버 *(?:ID *)?[0-9]{1,20}|.{1,102} *서버|전역|봇 *기본값)(?:은|는)[?？]", text, re.I
+        ):
+            new_scope, new_target, _ = _scope(text[:-2] + " 현재 값은?")
+            if new_scope in ("id", "global") or (
+                new_scope == "name" and self._guilds(ctx, new_scope, new_target)
+            ):
+                scope, target, question = new_scope, new_target, "현재 값은?"
+
+        # '한도'처럼 여러 설정에 걸치는 말은 명시한 용도가 없을 때만 직전 항목에 연결한다.
+        direct = parse_intent(question)
+        explicit = (
+            direct if direct and direct.key != "unclear" else missing_setting_value(question)
+        )
+        reference = (
+            dm_dialogue.reference(question, recent.key)
+            if recent and (scope != "global" or question == "현재 값은?")
+            else None
+        )
+        if reference is None and (limit := dm_dialogue.ambiguous_limit(question, scope)):
+            explicit = limit
+        intent = reference or explicit or (recent and setting_followup(question, recent.key))
+        if intent is None:
+            return None
+        key = dm_dialogue.subject(intent)
+        tool = self.tools.get(key)
+        if not tool or (
+            not reference and key in ("chat_model", "chat_effort", "available_models")
+        ):
+            return None
+        if not reference and explicit and key == "effort" and is_unqualified_effort(question):
+            return None
+
+        linked = bool(reference) or not explicit
+        if recent and tool.guild_command:
+            same_server = (
+                scope == "name" and target in ("그", "같은") and not self._guilds(ctx, scope, target)
+            )
+            reuse = scope is None and (
+                linked or connected or (recent.read and recent.key in (key, "status"))
+            )
+            if same_server or reuse:
+                if recent.guild_id is not None:
+                    scope, target, linked = "id", str(recent.guild_id), True
+                elif (
+                    reuse and tool.global_command and recent.key == key and recent.read is not None
+                ):
+                    scope, target, linked = "global", None, True
+        if not linked and explicit == direct:
+            return None
+
+        async def proceed():
+            if linked and recent is not self._recent(ctx):
+                raise SettingsError("앞서 확인한 설정이 만료됐어요. 설정 이름과 범위를 다시 알려 주세요.")
+            if self._tool(key) is not tool:
+                raise SettingsError(_EXPIRED)
+            await self._route(ctx, scope, target, intent, question)
+
+        return proceed
 
     def _effort_action(self, ctx, question, scope, recent):
         intent = chat_effort_intent(question, recent=True)
@@ -637,6 +745,19 @@ class OwnerAssistant:
                 self._progress(ctx, "settings_result")
                 if intent == Intent("explain") and recent is not self._recent(ctx):
                     return await self._send(ctx, _CLARIFY)
+                if (
+                    scope is None
+                    and recent
+                    and recent.read
+                    and recent.key == key
+                    and recent is self._recent(ctx)
+                    and key in tools
+                    and tools[key].guild_command
+                ):
+                    if recent.guild_id is not None:
+                        return await self._route(ctx, "id", str(recent.guild_id), intent, question)
+                    if tools[key].global_command:
+                        return await self._route(ctx, "global", None, intent, question)
                 await self._route(ctx, scope, target, intent, question)
 
         if auto:
@@ -672,14 +793,62 @@ class OwnerAssistant:
                 menu.button("기본값" if level == "default" else level, partial(choose, level))
         return await self._reply_about(ctx, None, key, partial(self._send, ctx, prompt, menu))
 
-    async def _ask_value(self, ctx, scope, target, key):
+    async def _ask_dm_value(self, ctx, scope, target, tool, part):
+        if not tool.guild_command:
+            if scope not in (None, "global"):
+                raise SettingsError("서버별로 지정할 수 없는 설정이에요. 서버 이름을 빼고 다시 요청해 주세요.")
+            await self._check(None, Intent(tool.key), tool)
+        elif (await self._offers(ctx, scope, target)).get(tool.key) is not tool:
+            raise SettingsError("이 범위에서 변경할 수 없는 설정이에요.")
+        if tool.key == "chat_effort":
+            return await self._ask_effort(ctx)
+        if not tool.apply and tool.key not in ("character", "usage"):
+            raise SettingsError("조회만 할 수 있는 설정이에요.")
+        prompt, choices = dm_dialogue.value_prompt(tool, part)
+        if scope in ("name", "id"):
+            matches = self._guilds(ctx, scope, target)
+            if len(matches) == 1:
+                scope, target = "id", str(matches[0].id)
+                prompt = f"{guild_name(matches[0])}\n{prompt}"
+
+        async def choose(request, intent, new_scope=scope, new_target=target):
+            if self._tool(tool.key) is not tool:
+                raise SettingsError(_EXPIRED)
+            await self._route(request, new_scope, new_target, intent, tool.label)
+
+        def reply(request, text, new_scope, new_target, question):
+            intent = dm_dialogue.value_reply(tool, part, choices, question)
+            if intent is None:
+                direct = parse_intent(question)
+                if direct and direct.key == tool.key and direct.value is not None:
+                    intent = direct
+            if intent is not None:
+                if new_scope is None:
+                    return partial(choose, request, intent)
+                return partial(choose, request, intent, new_scope, new_target)
+            if (
+                new_scope is None
+                and not direct
+                and not looks_like_setting(question)
+                and re.fullmatch(r"[\w.-]{1,32}", question)
+            ):
+                return partial(self._send, request, prompt)
+
+        menu = _Menu(self, ctx)
+        menu.reply = reply
+        for label, intent in choices.items():
+            menu.button(label, partial(choose, ctx, intent))
+        self._clear_recent(ctx.author.id)
+        return await self._send(ctx, prompt, menu)
+
+    async def _ask_value(self, ctx, scope, target, key, part=None):
         tool = self._tool(key)
         if scope == "global" and not tool.global_command:
             raise SettingsError("서버별 설정이에요. 서버를 지정해 주세요.")
+        if ctx.guild is None:
+            return await self._ask_dm_value(ctx, scope, target, tool, part)
         if tool.apply is None or (await self._offers(ctx, scope, target)).get(key) is not tool:
             raise SettingsError("이 범위에서 변경할 수 없는 설정이에요.")
-        if key == "chat_effort" and ctx.guild is None:
-            return await self._ask_effort(ctx)
         if not tool.choices:
             return await self._send(ctx, f"‘{tool.label}’에 어떤 값을 쓸까요? 설정 이름과 새 값을 함께 보내 주세요.")
 
@@ -695,15 +864,30 @@ class OwnerAssistant:
         return await self._send(ctx, f"‘{tool.label}’에 어떤 값을 쓸까요?\n{tool.note}", menu)
 
     async def _route(self, ctx, scope, target, intent, question=""):
+        if intent.key in dm_dialogue.PARTS:
+            return await self._ask_value(ctx, scope, target, dm_dialogue.subject(intent), intent)
         if intent.key == "output_scope":
             value = output_limits.parse_limit(intent.value)
             label = "기본값" if value is None else f"{value:,}토큰"
+
+            def reply(request, text, new_scope, new_target, question):
+                if new_scope is not None:
+                    return None
+                # 용도 이름만 답했을 때만 직전 숫자를 쓴다. 질문과 새 요청은 가로채지 않는다.
+                name = re.sub(r"(?:이?요|으?로(?: *해 *줘)?)$", "", text)
+                choice = output_limit_intent(f"{name} 출력 한도")
+                if choice and choice.key in output_limits.LABELS and choice.value is None:
+                    return partial(self._preview, request, None, Intent(choice.key, intent.value))
+
             menu = _Menu(self, ctx)
+            menu.reply = reply
             for key, purpose in output_limits.LABELS.items():
                 menu.button(purpose, partial(self._preview, ctx, None, Intent(key, intent.value)))
             self._clear_recent(ctx.author.id)
             return await self._send(
-                ctx, f"어느 용도의 출력 한도를 {label}으로 바꿀까요? 선택한 뒤 ‘적용’을 눌러야 저장돼요.", menu
+                ctx,
+                f"어느 용도의 출력 한도를 {label}으로 바꿀까요? " "버튼을 누르거나 ‘채팅’처럼 용도만 보내 주세요. ‘적용’을 눌러야 저장돼요.",
+                menu,
             )
         if intent.key == "needs_value":
             return await self._ask_value(ctx, scope, target, intent.value)
@@ -764,32 +948,66 @@ class OwnerAssistant:
             raise SettingsError("대상 서버가 없어요. ‘서버 목록 보여줘’로 이름이나 ID를 확인해 주세요.")
         if len(options) == 1:
             return await self._preview(ctx, next(iter(options.values())), intent)
-        if len(options) > 25:
+        if len(options) > 25 and ctx.guild is not None:
             raise SettingsError("문장 앞에 ‘전역’, ‘별빛 서버에서’ 또는 ‘서버 123456789’처럼 범위를 지정해 주세요.")
         menu = _Menu(self, ctx)
-        select = discord.ui.Select(
-            placeholder="적용 범위 선택",
-            options=[
-                discord.SelectOption(
-                    label=repr(g.name)[:96] if g else "봇 기본값",
-                    description=f"서버 ID {g.id}" if g else "서버별 설정이 없을 때 적용",
-                    value=ref,
-                )
-                for ref, g in options.items()
-            ],
-        )
 
-        async def choose():
+        async def choose(reply_ctx, ref):
             if tool and self._tool(key) is not tool:
                 raise SettingsError("설정 도구가 바뀌었어요. 다시 요청해 주세요.")
-            await self._preview(ctx, options[select.values[0]], intent)
+            if ref not in options:
+                return await self._send(reply_ctx, "선택할 수 있는 범위가 아니에요. 서버 이름이나 ID를 확인해 주세요.")
+            await self._preview(reply_ctx, options[ref], intent)
 
-        menu.add(select, choose)
+        if len(options) <= 25:
+            select = discord.ui.Select(
+                placeholder="적용 범위 선택",
+                options=[
+                    discord.SelectOption(
+                        label=repr(g.name)[:96] if g else "봇 기본값",
+                        description=f"서버 ID {g.id}" if g else "서버별 설정이 없을 때 적용",
+                        value=ref,
+                    )
+                    for ref, g in options.items()
+                ],
+            )
+            menu.add(select, lambda: choose(ctx, select.values[0]))
+
+        def reply(reply_ctx, text, scope, target, question):
+            if re.fullmatch(r"(?:전역|봇 *기본값)(?:으?로(?: *해 *줘)?)?", text):
+                return partial(choose, reply_ctx, "global")
+            if match := re.fullmatch(
+                r"(?:서버 *)?(?:ID *)?([0-9]{1,20})(?:으?로(?: *해 *줘)?)?", text, re.I
+            ):
+                return partial(choose, reply_ctx, match[1])
+            # 설정 이름을 다시 명시했다면 대기 중인 메뉴가 새 요청을 가로채지 않는다.
+            if (
+                scope in ("global", "name", "id")
+                or parse_intent(question)
+                or looks_like_setting(question)
+            ):
+                return None
+            names = {text, text.removesuffix("서버").rstrip()}
+            if scope == "guild":
+                names.add(question)
+            matches = [ref for ref, g in options.items() if g and g.name in names]
+            if len(matches) == 1:
+                return partial(choose, reply_ctx, matches[0])
+            if matches:
+                return partial(self._send, reply_ctx, "같은 이름의 서버가 여러 개예요. 서버 ID를 보내 주세요.")
+            return None
+
         self._clear_recent(ctx.author.id)
         prompt = "어느 범위의 설정을 볼까요?"
         if key == "provider" and intent.value is not None:
             label = next(label for label, value in tool.choices if value == intent.value)
             prompt = f"어느 서버에서 {label} 검색을 쓸까요?"
+        if ctx.guild is None:
+            menu.reply = reply
+            prompt += "\n" + ("목록에서 고르거나 " if len(options) <= 25 else "")
+            prompt += "2분 안에 서버 이름이나 ID를 보내 주세요."
+            if "global" in options:
+                prompt += " 봇 기본값을 선택하려면 ‘전역’이라고 해 주세요."
         await self._send(ctx, prompt + " 선택만으로는 바뀌지 않아요.", menu)
 
     def _enabled(self, name, guild):
@@ -887,21 +1105,28 @@ class OwnerAssistant:
 
     async def _preview(self, ctx, guild, intent):
         return await self._reply_about(
-            ctx, guild, intent.key, partial(self._preview_setting, ctx, guild, intent)
+            ctx,
+            guild,
+            intent.key,
+            partial(self._preview_setting, ctx, guild, intent),
+            read=intent.value is None,
         )
 
-    async def _reply_about(self, ctx, guild, key, answer):
+    async def _reply_about(self, ctx, guild, key, answer, *, read=None):
         uid = ctx.author.id
+        menu = self.menus.get(uid)
         self._clear_recent(uid)
         if ctx.guild is not None:
             return await answer()
 
         # 응답 중 삭제 요청이 들어와도 문맥을 복원하지 않는다. 원문과 설정값은 보관하지 않는다.
         timer = asyncio.get_running_loop().call_later(_READ_TTL, self._clear_recent, uid)
-        self._recent_settings[uid] = _RecentSetting(key, guild.id if guild else None, timer)
+        self._recent_settings[uid] = _RecentSetting(key, guild.id if guild else None, timer, read)
         sent = False
         try:
             sent = await answer()
+            if menu and menu.reply is not None and self.menus.get(uid) is menu:
+                self._close_menu(uid)
         finally:
             if not sent:
                 self._clear_recent(uid)
