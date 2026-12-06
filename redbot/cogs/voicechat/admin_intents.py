@@ -25,6 +25,10 @@ _TOPICS = {
     "character": r"(?:캐릭터 *(?:성격|말투)|성격|말투|캐릭터)",
     "audience": r"(?:음성 *(?:대화 *)?)?참여 *(?:범위|대상)",
     "history": r"(?:텍스트 *(?:대화 *)?|대화 *)기록(?: *(?:한도|설정))?",
+    "chat_model": (
+        r"(?:(?:너는?|너의|네) +)?(?:(?:현재|지금) +)?"
+        r"(?:(?:일반 *)?(?:채팅 *(?:대화 *)?|대화 *)|(?:무슨|어떤) *)(?:모델|모형)"
+    ),
     "allowed": r"(?:대화|보이스챗|VoiceChat)(?: *허용 *여부)?",
     "daily": rf"(?:{_DAY} *(?:{_LOOKUP} *)?|{_LOOKUP} *{_DAY} *)(?:횟수 *)?(?:한도|제한|상한)",
     "model": rf"(?:{_LOOKUP} *)?요약 *(?:모델|모형)",
@@ -207,6 +211,10 @@ def parse_intent(text: str) -> Intent | None:
     if key in ("web", "official") and not _lookup_setting(topic[0], rest):
         return None
     tail = re.sub(r"^(?:을|를|이|가|은|는|에)? *(?:좀 +)?", "", rest)
+    if key == "chat_model" and re.fullmatch(
+        r"(?:야|예요|(?:알고 *싶어|(?:뭐 *)?(?:써|사용해|(?:쓰고|사용하고) *있어))요?)", tail
+    ):
+        return Intent(key)
     if re.fullmatch(_QUERY, tail):
         return Intent(key)
     if key in ("prefix", "nickname") and not re.match(r"^(?:을|를|은|는)? +", rest):

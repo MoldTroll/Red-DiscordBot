@@ -1,8 +1,10 @@
+import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import discord
 import pytest
 
 from redbot.cogs.voicechat import services
@@ -141,4 +143,155 @@ async def test_nonowner_does_not_trigger_registered_tool(dm_cog, greeting):
     ctx = await ask(dm_cog, "환영 문구 알려줘", user=8)
     ctx.send.assert_not_awaited()
     greeting.tool.trigger.assert_not_called()
+    greeting.request.assert_not_awaited()
+
+
+@pytest.fixture
+async def auto_setting(dm_cog, monkeypatch):
+    monkeypatch.setattr(dm_cog.bot._connection, "user", discord.Object(12))
+    setting = dm_cog.config.user_from_id(7).owner_dm_ai
+    yield setting
+    await setting.clear()
+
+
+_UNKNOWN = "어떤 엔진으로 얘기 중이니?"
+
+
+async def test_auto_interpretation_needs_opt_in_and_only_sends_current_dm(
+    dm_cog, greeting, auto_setting
+):
+    greeting.propose("chat_model", None)
+    await ask(dm_cog, _UNKNOWN)
+    ctx = await ask(dm_cog, "DM 자동 해석 켜줘")
+    assert "OpenAI" in ctx.send.await_args.args[0]
+    assert not await auto_setting()
+    await click(ctx, "취소")
+    assert not await auto_setting()
+    await ask(dm_cog, _UNKNOWN)
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    assert await auto_setting() == 12
+    await ask(dm_cog, "채팅 모델 알려줘")
+    greeting.request.assert_not_awaited()
+
+    ctx = await ask(dm_cog, _UNKNOWN)
+    greeting.request.assert_awaited_once()
+    payload = greeting.request.await_args.kwargs["json"]
+    assert json.loads(payload["input"]) == {"question": _UNKNOWN}
+    assert payload["store"] is False
+    assert "chat_model" in advertised_keys(greeting)
+    model = json.loads((dm_cog.directory / "voicechat.json").read_text(encoding="utf-8"))["model"]
+    assert model in ctx.send.await_args.args[0]
+    assert "view" not in ctx.send.await_args.kwargs
+    assert dm_cog._budget.report()["totals"]["requests"] == 1
+
+    await ask(dm_cog, "DM 자동 해석 꺼줘")
+    assert not await auto_setting()
+    await ask(dm_cog, _UNKNOWN)
+    greeting.request.assert_awaited_once()
+
+
+async def test_auto_interpretation_still_requires_confirmation_to_write(
+    dm_cog, greeting, auto_setting
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    greeting.propose("greeting", "반가워")
+    ctx = await ask(dm_cog, "환영 문구를 반가워로 바꿔줘")
+    greeting.request.assert_awaited_once()
+    greeting.tool.apply.assert_not_awaited()
+    assert greeting.state.current in ctx.send.await_args.args[0]
+    await click(ctx)
+    greeting.tool.apply.assert_awaited_once()
+    assert greeting.state.current == "반가워"
+
+
+async def test_auto_interpretation_consent_belongs_to_owner_and_bot(
+    dm_cog, greeting, auto_setting, monkeypatch
+):
+    dm_cog.bot.owner_ids.add(8)
+    ctx = await ask(dm_cog, "DM 자동 해석 켜줘")
+    await click(ctx, user=discord.Object(8))
+    assert not await auto_setting()
+    await click(ctx)
+    assert await auto_setting() == 12
+    await ask(dm_cog, _UNKNOWN, user=8)
+    with monkeypatch.context() as patch:
+        patch.setattr(dm_cog.bot._connection, "user", discord.Object(13))
+        await ask(dm_cog, _UNKNOWN)
+    dm_cog.bot.owner_ids.discard(7)
+    await ask(dm_cog, _UNKNOWN)
+    greeting.request.assert_not_awaited()
+
+
+async def test_personal_data_deletion_clears_auto_consent_and_pending_menu(
+    dm_cog, greeting, auto_setting
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    greeting.propose("greeting", "반가워")
+    pending = await ask(dm_cog, "환영 문구를 반가워로 바꿔줘")
+    await dm_cog.red_delete_data_for_user(requester="user_strict", user_id=7)
+    assert not await auto_setting()
+    await click(pending)
+    greeting.tool.apply.assert_not_awaited()
+    await ask(dm_cog, _UNKNOWN)
+    greeting.request.assert_awaited_once()
+
+
+async def test_auto_interpretation_skips_secrets_commands_and_over_limit_requests(
+    dm_cog, greeting, auto_setting
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    for text in ("API 키 알려줘", "ＡＰＩ 키 알려줘", "비밀번호", "가" * (services.MAX_TRANSCRIPT_CHARS + 1)):
+        await ask(dm_cog, text)
+    await ask(dm_cog, _UNKNOWN, prefix="!")
+    await ask(dm_cog, _UNKNOWN, attachments=[object()])
+    dm_cog._budget.set_limit(0)
+    await ask(dm_cog, _UNKNOWN)
+    greeting.request.assert_not_awaited()
+    assert dm_cog._budget.report()["totals"]["requests"] == 0
+
+
+async def test_auto_consent_revocation_blocks_an_interpretation_before_dispatch(
+    dm_cog, greeting, auto_setting, monkeypatch
+):
+    await click(await ask(dm_cog, "DM 자동 해석 켜줘"))
+    assistant = dm_cog._assistant
+    offers = assistant._offers
+    ready, resume = asyncio.Event(), asyncio.Event()
+
+    async def paused(*args):
+        result = await offers(*args)
+        ready.set()
+        await resume.wait()
+        return result
+
+    monkeypatch.setattr(assistant, "_offers", paused)
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(ask(dm_cog, _UNKNOWN))
+        await ready.wait()
+        tasks.create_task(ask(dm_cog, "DM 자동 해석 꺼줘"))
+        while 7 not in assistant._auto_blocked:
+            await asyncio.sleep(0)
+        resume.set()
+    assert not await auto_setting()
+    greeting.request.assert_not_awaited()
+    assert dm_cog._budget.report()["totals"]["requests"] == 0
+
+
+@pytest.mark.parametrize("revoke", ["off", "erase"])
+async def test_late_discord_acknowledgment_cannot_restore_consent(
+    dm_cog, greeting, auto_setting, revoke
+):
+    pending = await ask(dm_cog, "DM 자동 해석 켜줘")
+
+    async def acknowledge(**kwargs):
+        if revoke == "off":
+            await ask(dm_cog, "DM 자동 해석 꺼줘")
+        else:
+            await dm_cog.red_delete_data_for_user(requester="user_strict", user_id=7)
+
+    response = SimpleNamespace(edit_message=AsyncMock(side_effect=acknowledge))
+    await click(pending, response=response)
+    response.edit_message.assert_awaited_once()
+    assert not await auto_setting()
+    await ask(dm_cog, _UNKNOWN)
     greeting.request.assert_not_awaited()

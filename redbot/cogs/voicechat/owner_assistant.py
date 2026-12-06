@@ -4,6 +4,7 @@ import asyncio
 import logging
 import re
 import time
+import unicodedata
 from contextlib import suppress
 from functools import partial
 
@@ -22,7 +23,8 @@ from .text import _dedicated_role, _question
 log = logging.getLogger("red.cogs.voicechat")
 _HELP = (
     "설정을 한 번에 하나씩 물어보거나 바꿔 달라고 해 주세요.\n"
-    "• 설정 알려줘 / 서버 목록 보여줘 / 성격 보여줘\n"
+    "• 설정 알려줘 / 서버 목록 보여줘 / 성격 보여줘 / 지금 채팅 모델 알려줘\n"
+    "• DM 자동 해석 켜줘 / DM 자동 해석 꺼줘 (이 봇에 DM으로만 요청)\n"
     "• 앞으로 존댓말로 말해줘 / 성격을 “짧고 친절하게 답해.”로 교체해줘\n"
     "• 전역 접두사를 !로 바꿔줘 / 임베드 꺼줘 / 언어를 한국어로 바꿔줘\n"
     "• 별빛 서버에서 봇 별명을 루비로 바꿔줘 / 대화 허용해줘\n"
@@ -34,12 +36,36 @@ _HELP = (
 )
 _EXPIRED = "이 메뉴를 사용할 수 없어요. 봇 소유자가 새로 요청해 주세요."
 _LIFETIME = 120
+_AUTO = re.compile(
+    r"(?:dm|디엠)?\s*(?:ai\s*)?자동\s*해석(?:을|은)?\s*"
+    r"(?:(?P<on>켜|켜기|활성화해|on)|(?P<off>꺼|끄기|끄고\s*싶어|해제해|중지해|off)|상태|조회)?"
+    r"(?:\s*(?:줘요?|주세요|알려줘))?[.!?~]*",
+    re.I,
+)
+_AUTO_NOTICE = (
+    "이 봇에 보내는 내 DM 중 바로 이해하지 못한 문장(최대 400자)을 OpenAI에 자동 전송해 "
+    "허용된 설정 도구를 고릅니다. 설정과 무관한 DM도 전송될 수 있고, 공유 GPT 요청 한도와 "
+    "비용이 적용돼요. 비밀정보는 보내지 마세요.\n"
+    "‘적용’을 누르면 다음 DM부터 켜져요. 설정 변경은 매번 확인을 받고, "
+    "‘DM 자동 해석 꺼줘’로 언제든 동의를 철회할 수 있어요."
+)
 _SECRET = re.compile(
     r"(?:api|에이피아이|비밀|개인|봇|bot|discord|디스코드|인증|access)[ _-]*(?:key|키|토큰|token)"
     r"|비밀번호|비번|password|인증정보|credentials?|bearer +[\w.-]+"
     r"|sk-[a-z0-9_-]{8,}|mfa\.[\w-]{20,}|[\w-]{20,}\.[\w-]{6}\.[\w-]{25,}|PRIVATE KEY",
     re.I,
 )
+
+
+def _sensitive(text):
+    normal = "".join(
+        c for c in unicodedata.normalize("NFKC", text) if unicodedata.category(c) != "Cf"
+    )
+    return bool(
+        _SECRET.search(normal)
+        or _SECRET.search("".join(normal.split()))
+        or re.search(r"토큰|token|authorization|[\w.-]{32,}", normal, re.I | re.ASCII)
+    )
 
 
 def _scope(text):
@@ -108,12 +134,26 @@ class _Menu(discord.ui.View):
                 or self.assistant.menus.get(self.ctx.author.id) is not self
             ):
                 return await interaction.response.send_message(_EXPIRED, ephemeral=True)
-            # 응답을 기다리기 전에 소비해 중복 클릭을 막는다.
-            self.assistant.forget(self.ctx.author.id)
-            await interaction.response.edit_message(view=None)
-            if isinstance(self.ctx, _ChannelRequest):
-                self.ctx.interaction = interaction
-            await self.assistant.run(self.ctx, action)
+            # 중복 클릭은 막되, Discord 응답을 기다리는 동안 철회된 메뉴도 식별한다.
+            user_id = self.ctx.author.id
+            self.stop()
+
+            async def run_current():
+                if (
+                    self.assistant.menus.get(user_id) is not self
+                    or time.monotonic() >= self.deadline
+                ):
+                    raise SettingsError(_EXPIRED)
+                await action()
+
+            try:
+                await interaction.response.edit_message(view=None)
+                if isinstance(self.ctx, _ChannelRequest):
+                    self.ctx.interaction = interaction
+                await self.assistant.run(self.ctx, run_current)
+            finally:
+                if self.assistant.menus.get(user_id) is self:
+                    self.assistant.forget(user_id)
 
         item.callback = clicked
         self.add_item(item)
@@ -136,6 +176,7 @@ class OwnerAssistant:
             raise ValueError("설정 도구 이름이 중복됩니다.")
         self.menus = {}
         self._lock = asyncio.Lock()
+        self._auto_blocked = set()
 
     def forget(self, user_id=None):
         for uid in list(self.menus) if user_id is None else (user_id,):
@@ -158,6 +199,55 @@ class OwnerAssistant:
             and self.bot.get_cog("VoiceChat") is self.cog
             and self.cog.voicechat.is_enabled(ctx.guild)
         )
+
+    async def _auto_enabled(self, ctx):
+        if ctx.guild is not None or ctx.author.id in self._auto_blocked:
+            return False
+        bot_id = getattr(self.bot.user, "id", None)
+        saved = await self.cog.config.user_from_id(ctx.author.id).owner_dm_ai()
+        return (
+            type(saved) is int
+            and 0 < saved < 2**64
+            and saved == bot_id
+            and ctx.author.id not in self._auto_blocked
+        )
+
+    async def _auto_setting(self, ctx, mode):
+        from .voicechat import _finish_before_cancellation
+
+        user_id = ctx.author.id
+        group = self.cog.config.user_from_id(user_id)
+        if mode == "off":
+            self.forget(user_id)
+            async with group.get_lock():
+                await _finish_before_cancellation(group.owner_dm_ai.clear())
+            return await self._send(ctx, "이 봇에 보내는 내 DM의 자동 해석을 껐어요.")
+        if await self._auto_enabled(ctx):
+            return await self._send(ctx, "DM 자동 해석이 켜져 있어요. ‘DM 자동 해석 꺼줘’로 끌 수 있어요.")
+        if mode != "on":
+            return await self._send(ctx, "DM 자동 해석이 꺼져 있어요. ‘DM 자동 해석 켜줘’로 켤 수 있어요.")
+        bot_id = getattr(self.bot.user, "id", None)
+
+        async def enable():
+            async with group.get_lock():
+                if (
+                    not await self._owner(ctx)
+                    or not bot_id
+                    or self.bot.user.id != bot_id
+                    or self.menus.get(user_id) is not menu
+                ):
+                    raise SettingsError(_EXPIRED)
+                self._auto_blocked.add(user_id)
+                await _finish_before_cancellation(group.owner_dm_ai.set(bot_id))
+                if self.menus.get(user_id) is not menu:
+                    await _finish_before_cancellation(group.owner_dm_ai.clear())
+                    raise SettingsError(_EXPIRED)
+                self._auto_blocked.discard(user_id)
+            await self._send(ctx, "이 봇에 보내는 내 DM의 자동 해석을 켰어요.")
+
+        menu = _Menu(self, ctx)
+        menu.button("적용", enable, discord.ButtonStyle.success)
+        await self._send(ctx, _AUTO_NOTICE, menu)
 
     async def _send(self, ctx, text, menu=None):
         pages = list(pagify(_safe(text), page_length=1900))
@@ -232,18 +322,31 @@ class OwnerAssistant:
             request = _ChannelRequest(message, role)
         if not text or len(text) > 2000:
             return False
+        dm = message.guild is None
+        if dm and (mode := _AUTO.fullmatch(text)):
+            if mode.lastgroup == "off":
+                # 대기 중인 해석이 있다면 실제 송신 직전의 동의 검사에서 즉시 막는다.
+                self._auto_blocked.add(ctx.author.id)
+                self.forget(ctx.author.id)
+            await self.run(ctx, partial(self._auto_setting, ctx, mode.lastgroup))
+            return True
         scope, target, question = _scope(text)
         intent = parse_intent(question)
+        unclear = intent is None or intent.key == "unclear"
         secret = _SECRET.search(text)
-        if intent is None and not secret and not looks_like_setting(question):
-            if not any(t.trigger and t.trigger(question) for t in self.tools.values()):
+        auto = dm and unclear and await self._auto_enabled(request)
+        if intent is None and not secret and not auto and not looks_like_setting(question):
+            dm_question = dm and re.search(r"(?:[?？]|줘요?|고 *싶어(?:요)?|궁금해(?:요)?)[.!~]*$", question)
+            if not dm_question and not any(
+                t.trigger and t.trigger(question) for t in self.tools.values()
+            ):
                 return False
         if message.attachments or not await self._owner(request):
             return True
-        if secret or re.search(r"토큰|token", question, re.I):
+        if secret or re.search(r"토큰|token", question, re.I) or (unclear and _sensitive(text)):
             action = partial(self._send, request, "인증 정보는 설정 도우미에서 다룰 수 없어요.")
-        elif intent is None or intent.key == "unclear":
-            action = partial(self._offer_ai, request, scope, target, question)
+        elif unclear:
+            action = partial(self._offer_ai, request, scope, target, question, auto=auto)
         else:
             action = partial(self._route, request, scope, target, intent)
         if message.guild is None:
@@ -294,26 +397,33 @@ class OwnerAssistant:
                 offers[tool.key] = tool
         return offers
 
-    async def _offer_ai(self, ctx, scope, target, question):
+    async def _offer_ai(self, ctx, scope, target, question, *, auto=False):
         if len(question) > MAX_TRANSCRIPT_CHARS:
-            return await self._send(ctx, _HELP)
+            return await self._send(ctx, "AI로 해석할 문장은 400자 이내로 보내 주세요.")
+
+        async def permitted():
+            return await self._owner(ctx) and (not auto or await self._auto_enabled(ctx))
 
         async def interpret():
+            if not await permitted():
+                return
             settings = await asyncio.to_thread(read_settings, self.cog.directory, text_only=True)
             engine = await asyncio.to_thread(
                 build_engine, settings, self.cog._http, budget=self.cog._budget
             )
             tools = await self._offers(ctx, scope, target)
-            intent = await engine.interpret_setting(
-                question, tools=tools, can_send=partial(self._owner, ctx)
-            )
+            intent = await engine.interpret_setting(question, tools=tools, can_send=permitted)
             if intent.key in tools and self._tool(intent.key) is not tools[intent.key]:
                 raise SettingsError("설정 도구가 바뀌었어요. 다시 요청해 주세요.")
-            if await self._owner(ctx):
+            if await permitted():
                 await self._route(ctx, scope, target, intent)
 
+        if auto:
+            return await interpret()
         menu = _Menu(self, ctx)
         menu.button("AI로 해석", interpret)
+        if ctx.guild is None:
+            menu.button("자동 해석 설정", partial(self._auto_setting, ctx, "on"))
         await self._send(
             ctx,
             "어떤 설정을 요청했는지 확실하지 않아요. ‘설정 도움말’을 보거나 아래 문장을 "

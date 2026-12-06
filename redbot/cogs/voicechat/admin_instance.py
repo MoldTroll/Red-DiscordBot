@@ -1,11 +1,11 @@
-"""봇 소유자의 요청에 따라 캐릭터 파일과 공유 예산을 조회하고 변경한다."""
+"""봇 소유자에게 채팅 모델을 알리고 캐릭터 파일과 공유 예산을 관리한다."""
 
 import asyncio
 import re
 
 from .budget import BudgetError, dollar_limit_micros, validate_request_limit
 from .budget_admin import budget_report, format_budget
-from .settings import SettingsError, parse_character
+from .settings import SettingsError, parse_character, read_chat_model
 
 
 def _character_change(intent, original):
@@ -38,6 +38,9 @@ def _budget_label(key, value):
 
 async def inspect_instance(cog, intent) -> tuple[str, str | None, object]:
     key = intent.key
+    if key == "chat_model" and intent.value is None:
+        model = await asyncio.to_thread(read_chat_model, cog.directory)
+        return model, None, None
     if key in ("character", "character_add", "character_replace"):
         from .configure import read_character
 

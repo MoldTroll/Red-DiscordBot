@@ -91,6 +91,7 @@ async def click(ctx, label="적용", *, menu=None, **changes):
 async def test_dm_requires_bot_owner_and_ignores_commands_and_unrelated_messages(dm_cog):
     for text, kwargs in [
         ("설정 알려줘", {"user": 8}),
+        ("채팅 모델 알려줘", {"user": 8}),
         ("전역 임베드 꺼줘", {"user": 8}),
         ("설정 알려줘", {"prefix": "!"}),
         ("설정 알려줘", {"attachments": [object()]}),
@@ -101,6 +102,27 @@ async def test_dm_requires_bot_owner_and_ignores_commands_and_unrelated_messages
     ctx = await ask(dm_cog, "전역 접두사 알려줘")
     assert "!" in ctx.send.await_args.args[0]
     assert "view" not in ctx.send.await_args.kwargs
+    assert dm_cog._budget.report()["totals"]["requests"] == 0
+
+
+async def test_dm_chat_model_reads_instance_setting_without_key_or_changes(dm_cog):
+    path = dm_cog.directory / "voicechat.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config.update(model="gpt-6-luna", openai_key_file="missing.key")
+    path.write_text(json.dumps(config), encoding="utf-8")
+    original = path.read_bytes()
+    ctx = await ask(dm_cog, "너 지금 채팅 대화 모델 알고싶어")
+    assert "gpt-6-luna" in ctx.send.await_args.args[0]
+    assert "missing.key" not in ctx.send.await_args.args[0]
+    assert "view" not in ctx.send.await_args.kwargs
+    ctx = await ask(dm_cog, "서버 123 검색 요약 모델은 뭐야?")
+    assert "gpt-6.2-sol" in ctx.send.await_args.args[0]
+    assert path.read_bytes() == original
+    config["model"] = "invalid @everyone"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    ctx = await ask(dm_cog, "채팅 모델 알려줘")
+    assert "모델 이름" in ctx.send.await_args.args[0]
+    assert "invalid" not in ctx.send.await_args.args[0]
     assert dm_cog._budget.report()["totals"]["requests"] == 0
 
 
