@@ -18,7 +18,7 @@ from .budget import BudgetError, BudgetLedger, budget_directory
 from .budget_admin import budget_report, format_budget
 from .character_directory import CharacterDirectory
 from .services import ServiceError, request_trace_config
-from .session import MAX_SESSIONS, SessionError, SessionManager
+from .session import MAX_SESSIONS, SessionError, SessionManager, spoken_names
 from .settings import (
     MAX_FILE_BYTES,
     SettingsError,
@@ -472,7 +472,7 @@ class VoiceChat(commands.Cog):
                 return
             await self._sessions.start(
                 channel,
-                settings.names,
+                spoken_names(getattr(self.bot.user, "name", None), settings.names),
                 settings.character,
                 services,
                 previous_voice_state=previous_voice_state,

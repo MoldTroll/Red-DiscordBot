@@ -456,3 +456,7 @@ async def test_pcm_released_during_a_long_response(voice_bot, monkeypatch):
     release.set()
     await asyncio.wait_for(h.manager.sessions[1].queue.join(), timeout=3)
     assert h.services.stt.transcribe.await_count == 1
+
+
+def test_normalized_duplicate_invocation_names_share_one_pattern():
+    assert voice._call_pattern(["Ａ B", "a   b"]).pattern == voice._call_pattern(["a b"]).pattern
