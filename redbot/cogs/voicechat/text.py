@@ -57,10 +57,28 @@ def _dedicated_role(bot, guild, role):
         return False
     if role.managed:
         return role.tags is not None and role.tags.bot_id == me.id
-    # 멤버 일부만 보이면 공용 역할을 전용 역할로 오인할 수 있다.
-    if role.tags is not None or not bot.intents.members or not guild.chunked:
+    # 게이트웨이는 일반 역할에도 빈 tags 객체를 보낼 수 있다.
+    tags = role.tags
+    if tags is not None and (
+        tags.is_bot_managed()
+        or tags.is_integration()
+        or tags.is_premium_subscriber()
+        or tags.subscription_listing_id is not None
+        or tags.is_available_for_purchase()
+        or tags.is_guild_connection()
+    ):
+        log.debug("역할 멘션 무시: 일반 역할이 아님")
         return False
-    return all(member.id == me.id or member.get_role(role.id) is None for member in guild.members)
+    # 멤버 일부만 보이면 공용 역할을 전용 역할로 오인할 수 있다.
+    if not bot.intents.members or not guild.chunked:
+        log.debug("역할 멘션 무시: 전체 멤버 확인 불가")
+        return False
+    if any(
+        member.id != me.id and member.get_role(role.id) is not None for member in guild.members
+    ):
+        log.debug("역할 멘션 무시: 다른 멤버와 공유 중")
+        return False
+    return True
 
 
 def _load_character(directory, http, budget):
@@ -335,6 +353,8 @@ class TextMentions:
                 if not keep:
                     await _delete_invalid_reply(posted)
             if keep:
+                if role is not None:
+                    log.info("전용 역할 멘션 답변 전송 완료")
                 answer = Turn("캐릭터", datetime.now(timezone.utc).isoformat(), reply.text)
                 room.history.append((expires, (current, answer)))
                 room.participants.add(room.requester)
