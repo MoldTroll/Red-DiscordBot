@@ -239,7 +239,7 @@ class Red(
         self._config = _get_core_config()
         self.rpc_port = cli_flags.rpc_port
         self._last_exception = None
-        self._voice_state_observers = set()
+        self._voice_policy_observers = set()
 
         # TODO: add cache for embed settings
         self._prefix_cache = PrefixManager(self._config, cli_flags)
@@ -858,11 +858,23 @@ class Red(
         return True
 
     def dispatch(self, event: str, /, *args: Any, **kwargs: Any) -> None:
-        # discord.py가 다음 이벤트에서 after 객체를 덮어쓰기 전에 퇴장과 이동을 알린다.
-        if event == "voice_state_update":
-            for observer in tuple(self._voice_state_observers):
+        # discord.py가 다음 이벤트에서 after 객체를 덮어쓰기 전에 퇴장과 권한 변경을 알린다.
+        if event in {
+            "voice_state_update",
+            "member_update",
+            "member_remove",
+            "guild_channel_update",
+            "guild_channel_delete",
+            "guild_role_update",
+            "guild_role_delete",
+            "guild_update",
+            "guild_unavailable",
+            "guild_remove",
+            "disconnect",
+        }:
+            for observer in tuple(self._voice_policy_observers):
                 try:
-                    observer(*args)
+                    observer(event, *args)
                 except Exception as exc:
                     log.warning("음성 상태 변경 처리 실패 (%s)", type(exc).__name__)
         super().dispatch(event, *args, **kwargs)

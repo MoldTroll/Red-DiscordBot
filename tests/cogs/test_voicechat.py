@@ -34,6 +34,7 @@ async def cog(red, monkeypatch, tmp_path):
 
 @pytest.fixture
 def vc_ctx(cog, monkeypatch):
+    monkeypatch.setattr(cog.bot._connection._intents, "members", True)
     guild = SimpleNamespace(id=123, voice_client=None, me=SimpleNamespace(id=11, voice=None))
     channel = MagicMock(spec=discord.VoiceChannel)
     channel.id = 456
@@ -965,7 +966,7 @@ async def test_scope_change_requires_owner_and_fresh_session(cog, vc_ctx, monkey
     assert await new.change_consent(8, new.version(8), "join")
     old = new.consent_for(8)
     version = new.version(8)
-    cog._observe_voice_state(guest, guest.voice, SimpleNamespace(channel=None))
+    cog._observe_policy("voice_state_update", guest, guest.voice, SimpleNamespace(channel=None))
     assert new.consent_for(8) is None
     assert not await new.change_consent(8, version, "join")
     assert await new.change_consent(8, new.version(8), "join")
@@ -1082,3 +1083,70 @@ async def test_without_transition_observer_voice_start_fails_closed(cog, vc_ctx,
     await cog.start.callback(cog, vc_ctx)
     prepare.assert_not_awaited()
     assert "Red 본체" in vc_ctx.send.await_args.args[0]
+
+
+@pytest.mark.parametrize("change", ["role", "channel", "member", "cog", "default_cog"])
+async def test_restoring_permissions_without_yield_never_restores_consent(
+    cog, vc_ctx, monkeypatch, change
+):
+    guild, channel = vc_ctx.guild, vc_ctx.author.voice.channel
+    guild.me.voice = SimpleNamespace(channel=channel)
+    clients = SimpleNamespace(stt=AsyncMock(), engine=AsyncMock(), tts=AsyncMock())
+    monkeypatch.setattr(cog, "_services", AsyncMock(return_value=clients))
+    handle = SimpleNamespace(channel=channel, close=AsyncMock())
+    monkeypatch.setattr(cog._sessions, "connect_voice", AsyncMock(return_value=handle))
+    await cog.allow.callback(cog, vc_ctx, guild.id)
+    await cog.start.callback(cog, vc_ctx)
+    session = cog._sessions.sessions[guild.id]
+    token = await join(cog, vc_ctx)
+    version = session.version(7)
+    monkeypatch.setattr(cog.bot, "_schedule_event", MagicMock())
+    if change == "role":
+        state = cog.bot._connection
+        data = {"id": "99", "name": "예시", "permissions": str(discord.Permissions.all().value)}
+        role = discord.Role(guild=guild, state=state, data=data)
+        monkeypatch.setattr(state, "_get_guild", lambda _: guild)
+        guild.get_role = lambda _: role
+        channel.permissions_for.side_effect = lambda _: role.permissions
+        for speak in (False, True):
+            permissions = discord.Permissions.all()
+            permissions.speak = speak
+            data["permissions"] = str(permissions.value)
+            state.parse_guild_role_update({"guild_id": str(guild.id), "role": data})
+        assert role.permissions.speak
+    elif change in ("channel", "member"):
+        if change == "channel":
+            event = "guild_channel_update"
+            original = SimpleNamespace(id=channel.id, guild=guild, category_id=None, overwrites={})
+            changed = SimpleNamespace(**{**vars(original), "overwrites": {7: False}})
+        else:
+            event = "member_update"
+            original = SimpleNamespace(id=7, guild=guild, roles=[1], timed_out_until=None)
+            changed = SimpleNamespace(**{**vars(original), "roles": []})
+        cog.bot.dispatch(event, original, changed)
+        cog.bot.dispatch(event, changed, original)
+    else:
+        cache = cog.bot._disabled_cog_cache
+        name = cog.qualified_name
+        if change == "cog":
+            await cache.disable_cog_in_guild(name, guild.id)
+            await cache.enable_cog_in_guild(name, guild.id)
+        else:
+            await cache.default_disable(name)
+            await cache.default_enable(name)
+        assert not await cache.cog_disabled_in_guild(name, guild.id)
+    assert session.consent_for(7) is None
+    assert not await session.permitted((token,))
+    assert not await session.change_consent(7, version, "join")
+    await session.receive(7, bytes(3200), token)
+    assert session.queue.empty()
+    clients.stt.transcribe.assert_not_awaited()
+
+
+@pytest.mark.parametrize("intent", ["guilds", "members", "voice_states"])
+async def test_start_requires_permission_and_departure_events(cog, vc_ctx, monkeypatch, intent):
+    await cog.allow.callback(cog, vc_ctx, vc_ctx.guild.id)
+    monkeypatch.setattr(cog.bot._connection._intents, intent, False)
+    await cog.start.callback(cog, vc_ctx)
+    assert "인텐트" in vc_ctx.send.await_args.args[0]
+    assert not cog._sessions.sessions

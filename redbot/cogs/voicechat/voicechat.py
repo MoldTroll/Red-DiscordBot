@@ -111,7 +111,7 @@ class VoiceChat(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self._observers = getattr(bot, "_voice_state_observers", None)
+        self._observers = getattr(bot, "_voice_policy_observers", None)
         self.config = Config.get_conf(self, identifier=5986147602, force_registration=True)
         self.config.register_global(
             allowed_guilds=[], budget={"month": "", "used": 0, "limit": 300}, budget_identity={}
@@ -152,7 +152,7 @@ class VoiceChat(commands.Cog):
                 trace_configs=[request_trace_config()],
             )
             if self._observers is not None:
-                self._observers.add(self._observe_voice_state)
+                self._observers.add(self._observe_policy)
         except BaseException:
             if self._character_directory is not None:
                 self._character_directory.close()
@@ -203,7 +203,7 @@ class VoiceChat(commands.Cog):
     async def cog_unload(self):
         self._closing = True
         if self._observers is not None:
-            self._observers.discard(self._observe_voice_state)
+            self._observers.discard(self._observe_policy)
         text_tasks = self._text.forget()
         for cancelled in self._pending.values():
             cancelled.set()
@@ -254,6 +254,7 @@ class VoiceChat(commands.Cog):
             and me
             and me.voice
             and me.voice.channel == channel
+            and not any(getattr(me.voice, flag, False) for flag in ("mute", "suppress", "deaf"))
             and self.bot.user
             and me.id == self.bot.user.id
             and member
@@ -271,8 +272,8 @@ class VoiceChat(commands.Cog):
         ):
             return None
         # 소켓과 재생 스레드는 Discord 이벤트의 처리나 비동기 확인을 기다릴 수 없다.
-        disabled = self.bot._disabled_cog_cache._disable_map.get(self.qualified_name, {})
-        if disabled.get(guild.id, True) or member.is_timed_out():
+        revision = self.bot._disabled_cog_cache.enabled_revision(self.qualified_name, guild.id)
+        if revision is None or member.is_timed_out():
             return None
         for participant in (me, member):
             permissions = channel.permissions_for(participant)
@@ -284,6 +285,7 @@ class VoiceChat(commands.Cog):
             me.voice,
             member.voice,
             tuple(member._roles),
+            revision,
             self.bot._ignored_cache.revision,
             self.bot._whiteblacklist_cache.revision,
         )
@@ -577,7 +579,12 @@ class VoiceChat(commands.Cog):
         guild_id = ctx.guild.id
         if not self._is_allowed(guild_id):
             return await ctx.send("봇 오너가 이 서버의 수신을 허용해야 합니다.")
-        if self._observers is None or self._observe_voice_state not in self._observers:
+        intents = self.bot.intents
+        if not (intents.guilds and intents.members and intents.voice_states):
+            return await ctx.send(
+                "퇴장과 권한 회수를 확인하려면 Guilds, Server Members, Voice States 인텐트가 필요합니다."
+            )
+        if self._observers is None or self._observe_policy not in self._observers:
             return await ctx.send("채널 이동 시 동의를 만료하려면 Red 본체도 갱신하고 다시 시작하세요.")
         channel = getattr(ctx.author.voice, "channel", None)
         if not isinstance(channel, discord.VoiceChannel):
@@ -681,26 +688,76 @@ class VoiceChat(commands.Cog):
         # 작성자가 스레드 멤버 캐시에 없을 때도 Discord의 퇴장 이벤트를 처리한다.
         self._text.thread_members_removed(payload)
 
-    def _observe_voice_state(self, member, before, after):
-        guild_id = member.guild.id
+    def _observe_policy(self, event, *args):
+        if event == "disconnect":
+            for guild_id in self._occupied_guilds():
+                self._interrupt(guild_id)
+            return
+        item = args[0]
+        if event in {"guild_unavailable", "guild_remove"}:
+            self._interrupt(item.id)
+            return
+        if event == "guild_update":
+            if item.owner_id != args[1].owner_id:
+                self._interrupt(item.id)
+            return
+        guild_id = item.guild.id
         session = self._sessions.sessions.get(guild_id)
         if session is None:
             return
         try:
-            if member == member.guild.me:
-                if (
-                    before.channel == session.channel
-                    and before.channel != after.channel
-                    and not (after.channel is None and after is session.previous_voice_state)
+            if event == "voice_state_update":
+                member, before, after = args
+                if member == member.guild.me:
+                    if after.channel is None and after is session.previous_voice_state:
+                        return
+                    if before.channel == session.channel and (
+                        before.channel != after.channel
+                        or after.mute
+                        or after.suppress
+                        or after.deaf
+                    ):
+                        self._interrupt(guild_id)
+                elif member.id in session.versions and (
+                    before.channel != after.channel or after.mute or after.suppress
                 ):
-                    self._sessions._begin_stop(guild_id, session)
-            elif member.id in session.versions and (
-                before.channel != after.channel or after.mute or after.suppress
+                    session.invalidate(member.id)
+            elif event in {"member_update", "member_remove"}:
+                if event == "member_update":
+                    before, after = args
+                    if (
+                        before.roles == after.roles
+                        and before.timed_out_until == after.timed_out_until
+                    ):
+                        return
+                if item.id == self.bot.user.id:
+                    self._interrupt(guild_id)
+                elif item.id in session.versions:
+                    session.invalidate(item.id)
+            elif event in {"guild_channel_update", "guild_channel_delete"}:
+                if item.id not in (session.channel.id, session.channel.category_id):
+                    return
+                if event == "guild_channel_update":
+                    before, after = args
+                    if (
+                        before.overwrites == after.overwrites
+                        and before.category_id == after.category_id
+                    ):
+                        return
+                self._interrupt(guild_id)
+            elif event == "guild_role_delete" or (
+                event == "guild_role_update" and item.permissions != args[1].permissions
             ):
-                session.invalidate(member.id)
+                self._interrupt(guild_id)
         except Exception:
-            self._sessions._begin_stop(guild_id, session)
+            self._interrupt(guild_id)
             raise
+
+    def _interrupt(self, guild_id):
+        self._cancel_start(guild_id)
+        if session := self._sessions.sessions.get(guild_id):
+            # 동의와 메모리는 지금 폐기하고 느린 연결 해제만 별도 작업에서 기다린다.
+            self._sessions._begin_stop(guild_id, session)
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member, before, after):
@@ -710,36 +767,6 @@ class VoiceChat(commands.Cog):
             return
         if self._sessions.should_stop_for_voice_state(member.guild.id, after):
             await self._stop(member.guild.id)
-
-    @commands.Cog.listener()
-    async def on_member_remove(self, member):
-        if session := self._sessions.sessions.get(member.guild.id):
-            session.invalidate(member.id)
-
-    @commands.Cog.listener()
-    async def on_member_update(self, before, after):
-        if before.roles != after.roles or before.timed_out_until != after.timed_out_until:
-            if session := self._sessions.sessions.get(after.guild.id):
-                if after == after.guild.me:
-                    await self._stop(after.guild.id)
-                else:
-                    session.invalidate(after.id)
-
-    @commands.Cog.listener()
-    async def on_guild_channel_update(self, before, after):
-        session = self._sessions.sessions.get(after.guild.id)
-        if session and after.id in (session.channel.id, session.channel.category_id):
-            if before.overwrites != after.overwrites or before.category_id != after.category_id:
-                await self._stop(after.guild.id)
-
-    @commands.Cog.listener()
-    async def on_guild_role_update(self, before, after):
-        if before.permissions != after.permissions:
-            await self._stop(after.guild.id)
-
-    @commands.Cog.listener()
-    async def on_guild_role_delete(self, role):
-        await self._stop(role.guild.id)
 
     @commands.Cog.listener()
     async def on_guild_unavailable(self, guild):
