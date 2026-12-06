@@ -149,7 +149,8 @@ class AccountConsent:
                         await group.voice_opt_ins.set(saved)
                     raise
                 if not saved:
-                    if (await group.all()).keys() - {"voice_opt_ins"}:
+                    data = await group.all()
+                    if data.get("owner_dm_ai") or data.keys() - {"voice_opt_ins", "owner_dm_ai"}:
                         await group.voice_opt_ins.clear()
                     else:
                         await group.clear()

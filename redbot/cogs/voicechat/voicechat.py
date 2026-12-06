@@ -124,7 +124,7 @@ class VoiceChat(commands.Cog):
         )
         self.config.register_guild(audience="owner", text_history={"minutes": 2, "pairs": 9})
         self.config.register_guild(lookup=DEFAULT_LOOKUP.copy(), lookup_usage=["", 0])
-        self.config.register_user(voice_opt_ins={})
+        self.config.register_user(voice_opt_ins={}, owner_dm_ai=0)
         self._accounts = AccountConsent(self, _finish_before_cancellation)
         self._audio_config = None
         self._allowed = set()

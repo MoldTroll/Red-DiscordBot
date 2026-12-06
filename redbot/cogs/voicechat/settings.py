@@ -6,7 +6,7 @@ from pathlib import Path
 
 import aiohttp
 
-from .budget import BudgetError, validate_group
+from .budget import BudgetError, valid_model, validate_group
 from .names import MAX_NAMES, valid_name, valid_phonetic_name
 from .services import MAX_CHARACTER_CHARS, MAX_VOICE_POLICY_CHARS, CharacterEngine, WorkerClient
 
@@ -192,6 +192,14 @@ def _budget_group(raw: dict) -> str:
 def read_budget_group(directory: Path) -> str:
     """Cog 로드와 예산 CLI에서는 워커 인증 파일 없이도 그룹을 확인한다."""
     return _budget_group(_read_values(directory))
+
+
+def read_chat_model(directory: Path) -> str:
+    """인증 파일을 열지 않고 일반 캐릭터 대화에 요청하는 모델 이름을 읽는다."""
+    model = _read_values(directory).get("model")
+    if not valid_model(model):
+        raise SettingsError("voicechat.json의 모델 이름을 확인하세요.")
+    return model
 
 
 def credential_paths(directory: Path, values: dict | None = None) -> dict[str, Path]:
