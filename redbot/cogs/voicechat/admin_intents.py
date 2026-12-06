@@ -3,6 +3,8 @@
 import re
 from dataclasses import dataclass
 
+from .budget import valid_model
+
 
 @dataclass(frozen=True)
 class Intent:
@@ -240,7 +242,7 @@ def output_limit_intent(text: str) -> Intent | None:
 def output_limit_followup(text: str, recent_key: str | None) -> Intent | None:
     """같은 오너가 방금 출력 한도를 확인했다면 짧은 답변도 해석한다."""
     if recent_key == "output_limits" or recent_key in _OUTPUT_PURPOSES:
-        return _output_intent(text, recent_key)
+        return linked_limit(text, recent_key) or _output_intent(text, recent_key)
     return None
 
 
@@ -466,6 +468,157 @@ def _change(key: str, request: str) -> Intent | None:
     match = re.fullmatch(rf"(.+?) *으?로 *{_CHANGE}", request)
     if match and (value := _target(key, match[1])) is not None:
         return Intent(key, value)
+    return None
+
+
+_NUMERIC_SETTINGS = {"history", "daily", "limit", "usd", "usage", "effort"}
+_LITERAL_SETTINGS = {"prefix", "nickname", "model"}
+_CHARACTER_ACTIONS = {"character_add", "character_replace"}
+_FOLLOWUP_SETTINGS = (
+    _NUMERIC_SETTINGS
+    | _LITERAL_SETTINGS
+    | _CHARACTER_ACTIONS
+    | _TOGGLES
+    | {"character", "provider", "locale", "audience"}
+)
+_SET_VALUE = rf"(?:바꿔|(?:변경|설정|셋팅|세팅)해|바꾸자(?:고)?){_PLEASE}"
+_ADJUST_VALUE = rf"(?:올려|높여|늘려|내려|낮춰|줄여|(?:올리|높이|늘리|내리|낮추|줄이)자){_PLEASE}"
+
+
+def missing_setting_value(text: str) -> Intent | None:
+    """기본 해석기에 없는 변경 동사나 불완전한 값도 명시한 설정 안에서만 읽는다."""
+    text = _INTRO.sub("", re.sub(r"^(?:그럼|그러면) +", "", text.strip()))
+    topic = _TOPIC.match(text)
+    if not topic:
+        return None
+    key = topic.lastgroup
+    if (key == "effort" and is_unqualified_effort(text)) or (
+        key == "model" and re.search(_EFFORT, topic[0])
+    ):
+        return None
+    if key == "limit" and not re.search(r"요청|호출|횟수", topic[0]):
+        return None
+    rest = text[topic.end() :]
+    if key in _LITERAL_SETTINGS and not re.match(r"^(?:을|를|은|는|도)? +", rest):
+        return None
+    request = re.sub(r"^(?:을|를|은|는|에|도)? *", "", rest)
+    return setting_followup(request, key)
+
+
+def linked_limit(text: str, key: str) -> Intent | None:
+    """주기·용도 없이 '한도'라고만 한 경우 직전에 확인한 항목을 따른다."""
+    output = key == "output_limits" or key in _OUTPUT_PURPOSES
+    if not output and key not in ("daily", "limit", "usd", "usage"):
+        return None
+    match = re.fullmatch(
+        rf"{_FOLLOWUP}(?:그 *)?{_OUTPUT_LIMIT}(?:을|를|은|는|이|가|도)? *(.*)", text.strip()
+    )
+    if not match:
+        return None
+    request = match[1]
+    if re.fullmatch(
+        rf"{_QUERY}|{_OUTPUT_AMOUNT}|얼마나 *돼요?|몇 *달러(?:야|지|예요)?",
+        request.rstrip(" .!?。！？~"),
+    ):
+        return Intent(key)
+    intent = _output_intent(request, key) if output else setting_followup(request, key)
+    if intent is None and setting_followup(request, "usage"):
+        # 단위가 맞지 않으면 다른 한도를 변경 대상으로 추측하지 않는다.
+        return Intent(key)
+    return intent
+
+
+def setting_followup(text: str, key: str, *, waiting: bool = False) -> Intent | None:
+    """오너 DM의 직전 설정 하나에 맞는 값만 읽는다. 자유 문장을 새 값으로 추측하지 않는다."""
+    if key not in _FOLLOWUP_SETTINGS or not text.strip().isprintable():
+        return None
+    sentence = text.strip()
+    body = sentence.rstrip(" .!?。！？~")
+    if re.search(r"[?？]", sentence[len(body) :]) and not body.endswith(
+        ("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요")
+    ):
+        return None
+    request = re.sub(
+        r"^(?:(?:그럼|그러면) +)?(?:(?:그걸|그거(?:를|는)?|그 *설정(?:을|은)?) +)?(?:좀 +)?",
+        "",
+        body,
+    )
+    action = _SET_VALUE
+    if key in _NUMERIC_SETTINGS:
+        action = rf"(?:{action}|{_ADJUST_VALUE})"
+    if re.fullmatch(action, request):
+        return Intent("needs_value", key)
+    if key == "character" or key in _CHARACTER_ACTIONS:
+        if re.fullmatch(rf"(?:지침(?:을)? *)?추가(?:해{_PLEASE})?", request):
+            return Intent("needs_value", "character_add")
+        if re.fullmatch(rf"(?:(?:완전히|전체) *)?교체(?:해{_PLEASE})?", request):
+            return Intent("needs_value", "character_replace")
+        change = re.fullmatch(rf"(.+?) *으?로 *{_SET_VALUE}", request)
+        if value := _quoted(change[1] if change else request):
+            if waiting and key in _CHARACTER_ACTIONS:
+                return Intent(key, value)
+            return Intent("character_action", value)
+        if request[:1] in _QUOTES:
+            return _change("character", request)
+        return None
+
+    if key in _TOGGLES or key == "usd":
+        if change := _change(key, request):
+            return change
+    if key == "limit" and _UNLIMITED_REQUESTS.fullmatch("요청 한도 " + request):
+        return Intent("limit", "off")
+    change = re.fullmatch(rf"(.+?) *으?로 *(?:{action}|해{_PLEASE})", request)
+    value = change[1] if change else request
+    if key in _LITERAL_SETTINGS:
+        quoted = _quoted(value)
+        if key == "model":
+            model = quoted or value
+            if (
+                not valid_model(model)
+                or model.lower() in _DM_LEVELS.values()
+                or model.lower() in _PROVIDERS
+            ):
+                return None
+        if not quoted:
+            # 다른 설정을 지목하는 단어나 의문·부정 표현은 별명이나 접두사로 쓰지 않는다.
+            if (
+                _TOPIC.search(value)
+                or _CONDITIONAL.search(value)
+                or re.search(r"그거|그걸|이거|저거|아니|말고|않|하지마|[?？].+|[가-힣][,;/]", value)
+            ):
+                return None
+            if not change and not (
+                waiting and key == "model" and re.fullmatch(r"(?:gpt-|o[0-9])[a-z0-9.-]*", value)
+            ):
+                return None
+    else:
+        if not change:
+            value = re.sub(r" *으?로$", "", value)
+        value = _quoted(value) or value
+
+    if key == "history":
+        part = re.fullmatch(r"(?:최근 *|최대 *)?([0-9]+) *(분|쌍)(?:만)?", value)
+        if part:
+            return Intent("history_minutes" if part[2] == "분" else "history_pairs", part[1])
+    if key == "usage":
+        # 사용량은 읽기 전용이다. 단위가 없으면 횟수와 달러 중 하나를 직접 고르게 한다.
+        if re.search(r"(?:회|건|번)$", value):
+            key = "limit"
+        elif re.search(r"^\$|(?:달러|USD|불)$", value, re.I):
+            key = "usd"
+        elif number := _target("limit", value) or _target("usd", value):
+            return Intent("usage_unit", number)
+        else:
+            return None
+    if key == "limit" and value == "무제한":
+        return Intent(key, "off")
+    if key in _TOGGLES:
+        if value.lower() in ("on", "켜기") or (key == "allowed" and value == "허용"):
+            return Intent(key, "on")
+        if value.lower() in ("off", "끄기") or (key == "allowed" and value == "차단"):
+            return Intent(key, "off")
+    if target := _target(key, value):
+        return Intent(key, target)
     return None
 
 

@@ -82,8 +82,11 @@ async def test_effort_change_needs_recent_chat_scope(dm_cog, greeting, monkeypat
         await ask(dm_cog, "서버 456 요약 모델 알려줘")
     ctx = await ask(dm_cog, "high로 올리자", user=user)
     ctx.send.assert_awaited_once()
-    assert "채팅" in ctx.send.await_args.args[0] and "요약" in ctx.send.await_args.args[0]
-    assert "view" not in ctx.send.await_args.kwargs
+    if cause == "summary":
+        assert "456" in ctx.send.await_args.args[0] and "요약" in ctx.send.await_args.args[0]
+    else:
+        assert "채팅" in ctx.send.await_args.args[0] and "요약" in ctx.send.await_args.args[0]
+        assert "view" not in ctx.send.await_args.kwargs
     assert await dm_cog.config.chat_effort_override() is None
     greeting.request.assert_not_awaited()
 

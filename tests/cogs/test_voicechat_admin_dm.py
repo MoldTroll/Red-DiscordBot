@@ -155,10 +155,11 @@ async def test_dm_effort_follows_summary_reads_only_for_the_same_owner(dm_cog):
     ctx = await ask(dm_cog, "추론 수준은 어느정도야", user=8)
     assert "채팅" in ctx.send.await_args.args[0] and "456" not in ctx.send.await_args.args[0]
     ctx = await ask(dm_cog, "추론 수준을 낮게 설정해줘")
-    assert "대상" in ctx.send.await_args.args[0] and "view" not in ctx.send.await_args.kwargs
-    ctx = await ask(dm_cog, "요약 추론 수준을 낮게 설정해줘")
-    select = next(i for i in view(ctx).children if isinstance(i, discord.ui.Select))
-    assert {opt.value for opt in select.options} == {"123", "456"}
+    assert "456" in ctx.send.await_args.args[0] and "요약" in ctx.send.await_args.args[0]
+    assert (await dm_cog.config.guild_from_id(456).lookup())["effort"] == "high"
+    await click(ctx)
+    assert (await dm_cog.config.guild_from_id(456).lookup())["effort"] == "low"
+    assert await dm_cog.config.chat_effort_override() is None
 
 
 async def test_dm_explicit_scope_overrides_effort_context(dm_cog):

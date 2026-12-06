@@ -5,12 +5,175 @@ from redbot.cogs.voicechat.admin_intents import (
     chat_effort_intent,
     explanation_intent,
     is_hypothetical,
+    linked_limit,
     looks_like_output_limit,
     looks_like_setting,
+    missing_setting_value,
     output_limit_followup,
     output_limit_intent,
     parse_intent,
+    setting_followup,
 )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("웹 검색 설정 바꿔줘", Intent("needs_value", "web")),
+        ("웹 검색도 켜줘", Intent("web", "on")),
+        ("별명도 “별빛”으로 바꿔줘", Intent("nickname", "별빛")),
+        ("공지 요약 추론 수준도 high로 올려줘", Intent("effort", "high")),
+        ("웹 검색도 켜지 마", None),
+        ("그럼 봇 별명을 바꾸자", Intent("needs_value", "nickname")),
+        ("월 요청 한도 늘려줘", Intent("needs_value", "limit")),
+        ("요약 추론 수준 올리자", Intent("needs_value", "effort")),
+        ("요약 추론 수준을 high로 올려줘", Intent("effort", "high")),
+        ("하루 조회 한도를 30회로 올려줘", Intent("daily", "30")),
+        ("월 요청 한도를 500회로 줄여줘", Intent("limit", "500")),
+        ("성격 바꿔줘", Intent("needs_value", "character")),
+        ("성격을 “친절하게 답해.”로 바꿔줘", Intent("character_action", "친절하게 답해.")),
+        ("성격에 지침 추가해줘", Intent("needs_value", "character_add")),
+        ("성격을 완전히 교체해줘", Intent("needs_value", "character_replace")),
+        ("대화 기록 10분으로 늘려 줘", Intent("history_minutes", "10")),
+        ("대화 기록을 6쌍으로 변경해줘", Intent("history_pairs", "6")),
+        ("웹 검색해줘", None),
+        ("일일 조회 한도 알려줘", None),
+        ("대화 기록 10분으로 바꾸면?", None),
+        ("대화 기록 10분으로 늘리고 웹 검색 꺼줘", None),
+        ("성격 교체하지 마", None),
+        ("요약 모델과 추론 수준 바꿔줘", None),
+        ("채팅 모델 변경해줘", None),
+        ("추론 수준 올려줘", None),
+        ("출력 한도 변경해줘", None),
+        ("요청 꺼줘", None),
+        ("한도 꺼줘", None),
+        ("월 한도 해제해줘", None),
+        ("한도 500으로 올려줘", None),
+    ],
+)
+def test_missing_setting_value_requires_one_named_setting(text, expected):
+    assert missing_setting_value(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "text", "expected"),
+    [
+        ("daily", "한도 20회로 바꿔줘", Intent("daily", "20")),
+        ("daily", "그럼 한도는 몇 회야?", Intent("daily")),
+        ("limit", "그 한도도 20회로 올려줘", Intent("limit", "20")),
+        ("limit", "한도 풀어줘", Intent("limit", "off")),
+        ("usd", "상한을 7.50달러로 바꿔줘", Intent("usd", "7.50")),
+        ("usd", "한도 20회로 바꿔줘", Intent("usd")),
+        ("usage", "한도 알려줘", Intent("usage")),
+        ("usage", "한도 5로 바꿔줘", Intent("usage_unit", "5")),
+        ("usage", "한도 5달러로 바꿔줘", Intent("usd", "5")),
+        ("output_chat", "한도를 8192로 바꿔줘", Intent("output_chat", "8192")),
+        ("output_limits", "한도 1,024토큰", Intent("output_scope", "1024")),
+        ("output_voice", "한도 20회로 바꿔줘", Intent("output_voice")),
+        ("output_settings", "한도는?", Intent("output_settings")),
+        ("daily", "월 요청 한도 500회로 바꿔줘", None),
+        ("limit", "일일 조회 한도를 20회로 바꿔줘", None),
+        ("limit", "요청 꺼줘", None),
+        ("limit", "한도 끄지 마", None),
+        ("daily", "한도를 20회로 바꾸고 월 한도도 올려줘", None),
+        ("daily", "한도 20회로 바꿔?", None),
+        ("provider", "한도 20으로 올려줘", None),
+    ],
+)
+def test_short_limit_uses_only_the_recent_period_and_purpose(key, text, expected):
+    assert linked_limit(text, key) == expected
+    if key.startswith("output_"):
+        assert output_limit_followup(text, key) == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "text", "expected"),
+    [
+        ("provider", "그럼 GPT로 바꿔줘", Intent("provider", "openai")),
+        ("provider", "자체 검색", Intent("provider", "searxng")),
+        ("web", "켜줘", Intent("web", "on")),
+        ("official", "끄기", Intent("official", "off")),
+        ("embeds", "off", Intent("embeds", "off")),
+        ("allowed", "허용", Intent("allowed", "on")),
+        ("allowed", "그럼 차단해줘", Intent("allowed", "off")),
+        ("audience", "봇 소유자만", Intent("audience", "owner")),
+        ("audience", "음성 채널 참여자", Intent("audience", "participants")),
+        ("locale", "영어로", Intent("locale", "en-US")),
+        ("nickname", "그걸 바꾸자", Intent("needs_value", "nickname")),
+        ("nickname", "“별빛 봇”", Intent("nickname", "별빛 봇")),
+        ("nickname", "루비로 바꿔줄래?", Intent("nickname", "루비")),
+        ("prefix", "?로 바꿔줘", Intent("prefix", "?")),
+        ("prefix", "“!”", Intent("prefix", "!")),
+        ("model", "gpt-6.2-sol로 바꿔줘", Intent("model", "gpt-6.2-sol")),
+        ("effort", "high로 올리자", Intent("effort", "high")),
+        ("effort", "매우 높음", Intent("effort", "xhigh")),
+        ("daily", "15회", Intent("daily", "15")),
+        ("limit", "500회로 올려", Intent("limit", "500")),
+        ("limit", "무제한", Intent("limit", "off")),
+        ("limit", "제한 없이 설정해줘", Intent("limit", "off")),
+        ("usd", "꺼줘", Intent("usd", "off")),
+        ("usage", "그럼 1,000회로 늘려줘", Intent("limit", "1000")),
+        ("usage", "5.50달러로 낮춰줘", Intent("usd", "5.50")),
+        ("usage", "123으로 바꿔줘", Intent("usage_unit", "123")),
+        ("history", "10분 6쌍", Intent("history", "10,6")),
+        ("history", "15분", Intent("history_minutes", "15")),
+        ("history", "그럼 4쌍으로 줄여줘", Intent("history_pairs", "4")),
+        ("character", "추가", Intent("needs_value", "character_add")),
+        ("character", "교체", Intent("needs_value", "character_replace")),
+        ("character", "“친절하게 답해.”", Intent("character_action", "친절하게 답해.")),
+        ("character", "“친절하게 답해.”를 추가해줘", Intent("character_add", "친절하게 답해.")),
+        ("character", "“짧게 답해.”로 교체해줘", Intent("character_replace", "짧게 답해.")),
+    ],
+)
+def test_setting_followup_reads_only_values_of_the_previous_setting(key, text, expected):
+    assert setting_followup(text, key) == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "text", "value"),
+    [
+        ("model", "gpt-6.2-sol", "gpt-6.2-sol"),
+        ("character_add", "“친절하게 답해.”", "친절하게 답해."),
+        ("character_replace", "“짧게 답해.”", "짧게 답해."),
+    ],
+)
+def test_waiting_for_a_value_preserves_an_explicitly_selected_action(key, text, value):
+    assert setting_followup(text, key) == (
+        None if key == "model" else Intent("character_action", value)
+    )
+    assert setting_followup(text, key, waiting=True) == Intent(key, value)
+
+
+@pytest.mark.parametrize(
+    ("key", "text"),
+    [
+        ("chat_effort", "high"),
+        ("output_settings", "2048"),
+        ("model", "high로 올리자"),
+        ("model", "high로 변경해줘"),
+        ("model", "그럼 GPT로 바꿔줘"),
+        ("model", "gpt-" + "x" * 125),
+        ("nickname", "안녕"),
+        ("nickname", "언어로 바꿔줘"),
+        ("nickname", "그걸로 바꿔줘"),
+        ("prefix", "오늘 뭐 해?"),
+        ("prefix", "“!”를 쓰지 마"),
+        ("character_add", "그냥 보내는 메시지야"),
+        ("character_replace", "교체 안 할 거야"),
+        ("daily", "무제한"),
+        ("limit", "무제한으로 하면?"),
+        ("usd", "10회로 바꿔줘"),
+        ("usage", "꺼줘"),
+        ("history", "5분, 2달러"),
+        ("provider", "GPT로 바꿔?"),
+        ("web", "켜지 마"),
+        ("official", "켜면 비용이 들어?"),
+        ("web", "켜줘\n공식 공지도 꺼줘"),
+        ("limit", "500회로 올리고 예산 5달러로 바꿔줘"),
+    ],
+)
+def test_followup_does_not_guess_from_unrelated_or_ambiguous_text(key, text):
+    assert setting_followup(text, key, waiting=True) is None
 
 
 @pytest.mark.parametrize(

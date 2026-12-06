@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from redbot.core.core_commands import MAX_PREFIX_LENGTH
+
 from . import output_limits
 from .admin_instance import inspect_instance, write_instance
 from .admin_intents import Intent
@@ -21,7 +23,7 @@ from .admin_settings import (
     write_setting,
 )
 from .settings import SettingsError
-from .text import valid_history_limits
+from .text import MAX_TEXT_MINUTES, MAX_TEXT_PAIRS, valid_history_limits
 
 if TYPE_CHECKING:
     from .voicechat import VoiceChat
@@ -33,6 +35,7 @@ class SettingTool:
 
     명령이 없는 범위는 지원하지 않는다. apply가 없으면 조회만 가능하며,
     ai가 비어 있으면 모델에 공개하지 않는다. trigger는 해석을 제안할 문장을 고른다.
+    새 값이 빠졌을 때 choices는 버튼 이름과 제안할 값을, ask는 입력 안내를 제공한다.
     """
 
     key: str
@@ -52,6 +55,7 @@ class SettingTool:
     overview: bool = False
     trigger: Callable[[str], bool] | None = None
     choices: tuple[tuple[str, str], ...] = ()
+    ask: str = ""
 
 
 def guild_name(guild):
@@ -153,13 +157,19 @@ def _core(key, label, ai, **options):
     )
 
 
+_TOGGLE_CHOICES = (("켜기", "on"), ("끄기", "off"))
+_ALLOWED_CHOICES = (("허용", "on"), ("차단", "off"))
+_AUDIENCE_CHOICES = (("봇 소유자만", "owner"), ("음성 채널 참여자", "participants"))
+
+
 async def _inspect_policy(cog, guild, intent):
     if intent.key == "allowed":
         state = "on" if cog._is_allowed(guild.id) else "off"
-        choices = {"on": "허용", "off": "차단"}
+        options = _ALLOWED_CHOICES
     else:
         state = await cog.config.guild(guild).audience()
-        choices = {"owner": "봇 소유자만", "participants": "음성 채널 참여자"}
+        options = _AUDIENCE_CHOICES
+    choices = {value: label for label, value in options}
     if intent.value is not None and intent.value not in choices:
         raise SettingsError("사용할 수 없는 설정값이에요.")
     return choices[state], choices.get(intent.value), state
@@ -277,11 +287,23 @@ TOOLS = (
         "명령 접두사",
         "명령 접두사(원문)",
         literal=True,
+        ask=f"어떤 접두사를 쓸까요? /로 시작하지 않는 1~{MAX_PREFIX_LENGTH}자를 “!”처럼 따옴표로 감싸 보내 주세요.",
         note="선택한 범위의 접두사 목록을 이 값 하나로 교체해요.",
     ),
-    _core("nickname", "봇 별명", "서버 별명(원문)", literal=True),
-    _core("embeds", "임베드 응답", "임베드(on/off)"),
-    _core("locale", "명령 응답 언어", "명령 응답 언어(ko-KR/en-US)"),
+    _core(
+        "nickname",
+        "봇 별명",
+        "서버 별명(원문)",
+        literal=True,
+        ask="어떤 별명을 쓸까요? 앞뒤 공백 없이 1~32자를 “별빛 봇”처럼 따옴표로 감싸 보내 주세요.",
+    ),
+    _core("embeds", "임베드 응답", "임베드(on/off)", choices=_TOGGLE_CHOICES),
+    _core(
+        "locale",
+        "명령 응답 언어",
+        "명령 응답 언어(ko-KR/en-US)",
+        choices=(("한국어", "ko-KR"), ("영어", "en-US")),
+    ),
     SettingTool(
         "allowed",
         "텍스트 멘션과 음성 대화",
@@ -291,6 +313,7 @@ TOOLS = (
         off_command="voicechat revoke",
         overview=True,
         ai="서버 텍스트·음성 대화 허용(on/off)",
+        choices=_ALLOWED_CHOICES,
         note="서버 전체에 적용돼요. 차단하면 진행 중인 텍스트·음성 대화도 종료해요.",
     ),
     SettingTool(
@@ -301,6 +324,7 @@ TOOLS = (
         guild_command="voicechat audience",
         overview=True,
         ai="음성 참여 범위(owner/participants)",
+        choices=_AUDIENCE_CHOICES,
         note="범위가 바뀌면 연결이 종료돼요. 다음 연결에서도 각자 동의해야 해요.",
     ),
     SettingTool(
@@ -311,15 +335,20 @@ TOOLS = (
         guild_command="voicechat history",
         overview=True,
         ai="텍스트 대화 기록(분,쌍)",
+        ask=(
+            f"몇 분 동안 몇 쌍을 기억할까요? 1~{MAX_TEXT_MINUTES}분, 0~{MAX_TEXT_PAIRS}쌍 안에서 "
+            "‘10분 6쌍’처럼 보내 주세요. 0쌍이면 기록을 꺼요."
+        ),
         note="한도를 바꾸면 이 서버의 임시 대화 기록을 비우고 진행 중인 답변을 중단해요.",
     ),
     _lookup(
         "web",
         "웹 검색",
         "on/off",
+        choices=_TOGGLE_CHOICES,
         note="켜면 검색어가 외부 검색 서비스로 전송되고 비용이 발생할 수 있어요.",
     ),
-    _lookup("official", "공식 공지 조회", "on/off"),
+    _lookup("official", "공식 공지 조회", "on/off", choices=_TOGGLE_CHOICES),
     SettingTool(
         "available_models",
         "채팅 모델 목록과 추론 수준",
@@ -364,9 +393,26 @@ TOOLS = (
         )
         for key, label in output_limits.LABELS.items()
     ),
-    _lookup("model", "요약 모델", "서버별 공지·검색 요약, 추론 수준도 함께 조회, 원문", literal=True),
-    _lookup("effort", "요약 추론 수준", "서버별 공지·검색 요약, low/medium/high/xhigh", overview=False),
-    _lookup("daily", "하루 정보 조회 한도 (한국 시간)", "정수"),
+    _lookup(
+        "model",
+        "요약 모델",
+        "서버별 공지·검색 요약, 추론 수준도 함께 조회, 원문",
+        literal=True,
+        ask="어떤 모델로 요약할까요? ‘gpt-6.2-sol’처럼 모델 ID를 보내 주세요.",
+    ),
+    _lookup(
+        "effort",
+        "요약 추론 수준",
+        "서버별 공지·검색 요약, low/medium/high/xhigh",
+        overview=False,
+        choices=tuple((level, level) for level in ("low", "medium", "high", "xhigh")),
+    ),
+    _lookup(
+        "daily",
+        "하루 정보 조회 한도 (한국 시간)",
+        "정수",
+        ask="하루에 몇 회까지 조회할까요? 0~100회 중 ‘15회’처럼 보내 주세요. 0회면 조회를 막아요.",
+    ),
     _lookup(
         "provider",
         "웹 검색 엔진",
@@ -384,6 +430,7 @@ TOOLS = (
         "월 GPT 요청 횟수(0~20000 정수, 0은 새 요청 차단). "
         "횟수 제한 해제나 무제한을 명시적으로 요청한 경우에만 off. 부정·모호한 요청은 unclear.",
         overview=True,
+        ask="한 달에 몇 회까지 허용할까요? 0~20,000회 중 ‘500회’처럼 보내 주세요. 횟수 제한을 없애려면 ‘무제한’이라고 해 주세요.",
         note="0회는 새 요청을 차단해요. 무제한으로 바꿔도 사용량 집계와 달러 상한은 유지돼요. API 비용이 늘 수 있어요.",
     ),
     _instance(
@@ -392,6 +439,7 @@ TOOLS = (
         "usd",
         "월 달러 한도(숫자/off)",
         overview=True,
+        ask="월 예산을 얼마로 정할까요? 0~10억 달러 안에서 ‘5.50달러’처럼 소수점 아래 여섯 자리까지 쓸 수 있어요. 상한을 없애려면 ‘꺼줘’라고 해 주세요.",
         note="달러 한도가 켜져 있으면 단가나 사용 금액을 모를 때 새 요청이 차단될 수 있어요.",
     ),
     _instance("usage", "공유 사용량", "usage", "월 사용량 조회", writable=False),
@@ -401,12 +449,14 @@ TOOLS = (
         "성격에 지침 추가",
         "character upload",
         "말투 지침 추가(짧은 한국어 지침)",
+        ask="어떤 지침을 추가할까요? “친절하게 답해.”처럼 추가할 내용을 따옴표로 감싸 보내 주세요.",
         note="추가한 지침은 다음 캐릭터 대화 때 OpenAI에 전송돼요.",
     ),
     _instance(
         "character_replace",
         "성격 전체 교체",
         "character upload",
+        ask="어떤 성격으로 교체할까요? “짧고 친절하게 답해.”처럼 새 지침 전체를 따옴표로 감싸 보내 주세요.",
         note="기존 성격 전체를 덮어써요. 새 성격은 캐릭터 대화 때 OpenAI에 전송돼요.",
     ),
 )
