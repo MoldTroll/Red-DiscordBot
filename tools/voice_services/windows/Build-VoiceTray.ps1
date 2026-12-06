@@ -66,6 +66,9 @@ foreach ($name in $roles) {
     $files = @($installer, (Join-Path $repoRoot 'LICENSE'), (Join-Path $serviceRoot 'WINDOWS.md'))
     if ($includeWorker) {
         $files += @($worker, $requirements)
+        if ($WinUI -and $name -eq 'STT') {
+            $files += Join-Path $workerRoot 'stt_diagnostics.py'
+        }
         $runbook = Join-Path $workerRoot "README-${slug}.md"
         if (Test-Path -LiteralPath $runbook -PathType Leaf) { $files += $runbook }
         $local = Join-Path $workerRoot 'requirements-tts-local.txt'

@@ -17,6 +17,9 @@ namespace RedVoiceTray
     internal sealed class Worker : IDisposable
     {
         internal readonly NativeJob Job;
+#if WINUI && STT
+        internal string TracePipe { get; private set; }
+#endif
         private readonly IPEndPoint endpoint;
         private readonly byte[] healthRequest;
 
@@ -82,11 +85,24 @@ namespace RedVoiceTray
             string request = "GET /health HTTP/1.1\r\nHost: " + endpoint +
                 "\r\nAuthorization: Bearer " + token + "\r\nConnection: close\r\n\r\n";
             byte[] requestBytes = Encoding.ASCII.GetBytes(request);
+#if WINUI && STT
+            // 다시 시작한 워커는 이전 워커의 기록 명령을 수신할 수 없다.
+            string tracePipe = "RedVoice.Trace." + Guid.NewGuid().ToString("N");
+            environment["REDVOICE_STT_TRACE_PIPE"] = tracePipe;
+            environment["REDVOICE_STT_TRACE_PID"] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+#else
+            environment.Remove("REDVOICE_STT_TRACE_PIPE");
+            environment.Remove("REDVOICE_STT_TRACE_PID");
+#endif
             var block = new StringBuilder();
             foreach (var pair in environment)
                 block.Append(pair.Key).Append('=').Append(pair.Value).Append('\0');
             block.Append('\0');
-            return new Worker(NativeJob.Launch(python, script, dir, block.ToString()), endpoint, requestBytes);
+            var worker = new Worker(NativeJob.Launch(python, script, dir, block.ToString()), endpoint, requestBytes);
+#if WINUI && STT
+            worker.TracePipe = tracePipe;
+#endif
+            return worker;
         }
 
         private static bool AcceptsConnections(IPEndPoint endpoint)

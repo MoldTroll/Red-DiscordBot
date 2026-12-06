@@ -24,6 +24,12 @@ internal sealed class SettingsWindow : Window
     private readonly TextBlock feedback = Text("", 13);
     private readonly Button toggle = new();
     private readonly Button restart = new();
+#if STT
+    private const string DebugDirectory = @"%LOCALAPPDATA%\RedVoice\STT-Diagnostics";
+    private readonly TextBlock debugState = Text("전사 기록 확인 중", 14, true);
+    private readonly Button debugToggle = new() { IsEnabled = false };
+    private bool CanStopDebug => current?.DebugSeconds > 0 || current?.DebugError == Result.TraceUnavailable;
+#endif
     private readonly Button reload = new() { Content = "다시 읽기" };
     private readonly Button save = new() { Content = "저장" };
     private readonly Button apply = new() { Content = "저장 후 재시작" };
@@ -147,6 +153,12 @@ internal sealed class SettingsWindow : Window
         ToolTipService.SetToolTip(restart, "재시작");
         AutomationProperties.SetName(restart, "서비스 재시작");
         restart.Click += (_, _) => Act("restart");
+#if STT
+        debugState.Margin = new Thickness(0, 8, 0, 0);
+        controls.Children.Add(debugState);
+        controls.Children.Add(debugToggle);
+        debugToggle.Click += (_, _) => Act(CanStopDebug ? "debug-stop" : "debug-start");
+#endif
 
         var pane = new Grid { Background = Resource("LayerFillColorDefaultBrush") };
         Grid.SetColumn(pane, 1);
@@ -191,7 +203,7 @@ internal sealed class SettingsWindow : Window
 
     private void Update(Result value)
     {
-        icon.SetState(value.State, value.Message);
+        icon.SetState(value);
         if (current == value) return;
         current = value;
         (state.Text, string brush) = value.State switch
@@ -209,6 +221,15 @@ internal sealed class SettingsWindow : Window
                 : "실행 중인 설정과 이 창의 설정이 다릅니다."
             : value.Message;
         toggle.Content = Row(Glyph(Running ? "\uE71A" : "\uE768"), Text(Running ? "중지" : "시작"));
+#if STT
+        debugState.Text = TrayIcon.DebugLabel(value);
+        debugState.Foreground = Resource(value.DebugSeconds > 0 || value.DebugError.Length > 0
+            ? "SystemFillColorCriticalBrush" : "TextFillColorSecondaryBrush");
+        debugToggle.Content = CanStopDebug ? "전사 기록 중지" : "10분 기록 시작…";
+        ToolTipService.SetToolTip(debugState, value.DebugError.Length > 0 ? value.DebugError :
+            Path.Combine(DebugDirectory, value.DebugFile));
+        Buttons();
+#endif
     }
 
     private void Notice(string text, bool error = false)
@@ -221,6 +242,9 @@ internal sealed class SettingsWindow : Window
     {
         toggle.IsEnabled = restart.IsEnabled = reload.IsEnabled = !busy;
         save.IsEnabled = apply.IsEnabled = saved != null && !busy;
+#if STT
+        debugToggle.IsEnabled = !busy && (current?.State == "ready" || CanStopDebug);
+#endif
     }
 
     private async void Act(string command)
@@ -242,9 +266,35 @@ internal sealed class SettingsWindow : Window
         Buttons();
         try
         {
+#if STT
+            if (command == "debug-start")
+            {
+                Open();
+                var prompt = new ContentDialog
+                {
+                    XamlRoot = layout.XamlRoot,
+                    Title = "공용 전사 원문을 기록할까요?",
+                    Content = Text("다른 채널의 요청도 포함됩니다. 응답 시각, 오디오 길이, 전사 원문을 현재 계정 전용 파일에 저장합니다.\n\n" +
+                        "10분 뒤 또는 워커를 다시 시작하면 기록이 꺼집니다. 언제든 기록을 중지할 수 있습니다. " +
+                        "저장한 파일은 직접 삭제할 때까지 남습니다.\n\n" + DebugDirectory),
+                    PrimaryButtonText = "10분 기록 시작",
+                    CloseButtonText = "취소",
+                    DefaultButton = ContentDialogButton.Close
+                };
+                if (await prompt.ShowAsync() != ContentDialogResult.Primary || closing) return;
+            }
+#endif
             var result = await Tray.Command(command);
             if (closing) return;
             Update(result);
+#if STT
+            if (!result.Success && command is ("debug-start" or "debug-stop"))
+            {
+                Open();
+                Notice(result.DebugError.Length > 0 ? result.DebugError : result.Message, true);
+                return;
+            }
+#endif
             if (!result.Success) Notice(result.Message, true);
             else if (!Dirty) Notice("");
         }

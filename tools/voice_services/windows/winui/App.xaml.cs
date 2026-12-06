@@ -35,6 +35,18 @@ internal static class Tray
                     return Mcp.RunAsync(args.Length == 2).GetAwaiter().GetResult();
                 case ["--background"]:
                     return Controller.HostAsync(CancellationToken.None).GetAwaiter().GetResult();
+#if STT
+                case ["--debug-start"] or ["--debug-stop"] or ["--debug-status"]:
+                    var debug = Controller.SendAsync(args[0][2..]).GetAwaiter().GetResult();
+                    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        active = debug.Success ? debug.DebugSeconds > 0 : (bool?)null,
+                        remaining_seconds = debug.Success ? debug.DebugSeconds : (int?)null,
+                        file = debug.DebugFile,
+                        error = !debug.Success && debug.DebugError.Length == 0 ? debug.Message : debug.DebugError
+                    }));
+                    return debug.Success ? 0 : 1;
+#endif
                 case ["--revision"]:
                     Console.WriteLine(Settings.Read().Revision);
                     return 0;

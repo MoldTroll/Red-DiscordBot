@@ -236,7 +236,9 @@ def extract_pcm(wav: bytes, max_bytes: int) -> bytes:
     return pcm
 
 
-def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Application:
+def create_app(
+    config: Config, transcribe: Callable[[bytes], str], *, recording=None
+) -> web.Application:
     max_bytes = config.max_seconds * BYTES_PER_SECOND
     body_limit = max_bytes + 65536  # RIFF 헤더와 메타데이터 공간을 포함한다.
     slots = asyncio.BoundedSemaphore(config.max_concurrency)
@@ -270,6 +272,14 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
             return None
 
     async def transcribe_request(request):
+        ticket = recording.ticket() if recording else None
+
+        def respond(text, length):
+            response = web.json_response({"text": text})
+            if ticket is not None:
+                recording.record(ticket, length * 1000 / BYTES_PER_SECOND, text)
+            return response
+
         encoding = request.headers.get("Content-Encoding", "identity").lower()
         if request.content_type != "audio/wav" or encoding != "identity":
             raise web.HTTPUnsupportedMediaType(text="Expected uncompressed audio/wav")
@@ -294,7 +304,7 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
                 raise web.HTTPRequestTimeout(text="WAV upload timed out") from None
             pcm = extract_pcm(wav, max_bytes)
             if pcm.count(0) == len(pcm):
-                return web.json_response({"text": ""})
+                return respond("", len(pcm))
             if model_turn is not None:
                 # 연결이 끊기면 이 대기는 취소된다. 실행 중인 작업만 끝까지 보호한다.
                 await model_turn.acquire()
@@ -304,7 +314,7 @@ def create_app(config: Config, transcribe: Callable[[bytes], str]) -> web.Applic
             result = await asyncio.shield(future)
             if result is None:
                 raise web.HTTPInternalServerError(text="STT inference failed")
-            return web.json_response({"text": result})
+            return respond(result, len(pcm))
         finally:
             if future is None:
                 release_resources()
@@ -345,7 +355,20 @@ def main() -> None:
     except (ImportError, OSError, RuntimeError) as exc:
         raise SystemExit(f"STT startup failed ({type(exc).__name__}): {exc}") from None
     try:
-        web.run_app(create_app(config, transcribe), host=config.host, port=config.port)
+        recording = None
+        if os.name == "nt" and os.environ.get("REDVOICE_STT_TRACE_PIPE"):
+            try:
+                if __package__:
+                    from .stt_diagnostics import attach
+                else:
+                    from stt_diagnostics import attach
+                recording = attach()
+            except Exception:
+                # 진단 채널을 열 수 없어도 전사는 계속 제공한다. 제어기는 시작 실패를 표시한다.
+                pass
+        web.run_app(
+            create_app(config, transcribe, recording=recording), host=config.host, port=config.port
+        )
     finally:
         close = getattr(transcribe, "close", None)
         if close is not None:

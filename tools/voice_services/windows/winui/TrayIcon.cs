@@ -25,7 +25,7 @@ internal sealed class TrayIcon : IDisposable
     private readonly uint taskbarCreated = RegisterWindowMessageW("TaskbarCreated");
     private readonly string iconPath = Path.Combine(AppContext.BaseDirectory, Tray.Role + ".ico");
     private IconData data;
-    private string state = "offline";
+    private Result current = new(false, "", "", "offline");
     private int iconSize;
     private bool registered;
     private bool disposed;
@@ -55,11 +55,26 @@ internal sealed class TrayIcon : IDisposable
         }
     }
 
-    internal void SetState(string state, string message)
+#if STT
+    internal static string DebugLabel(Result value)
+    {
+        if (value.DebugError.Length > 0 || (value.State is "offline" or "error" && value.Revision.Length == 0))
+            return "전사 기록 확인 필요";
+        if (value.DebugSeconds > 0)
+            return $"전사 기록 중 · {value.DebugSeconds / 60:00}:{value.DebugSeconds % 60:00}";
+        return "전사 기록 꺼짐";
+    }
+#endif
+
+    internal void SetState(Result value)
     {
         if (disposed) return;
-        this.state = state;
-        string tip = $"Red {Tray.Role} · {message}";
+        current = value;
+#if STT
+        string tip = $"Red {Tray.Role} · {DebugLabel(value)} · {value.Message}";
+#else
+        string tip = $"Red {Tray.Role} · {value.Message}";
+#endif
         if (tip.Length > 127) tip = tip[..127];
         bool changed = tip != data.Tip;
         data.Tip = tip;
@@ -123,12 +138,19 @@ internal sealed class TrayIcon : IDisposable
         uint command;
         try
         {
+            string state = current.State;
             AppendMenuW(menu, MenuDisabled, 0, data.Tip.Replace("&", "&&"));
             AppendMenuW(menu, MenuSeparator, 0, null);
             AppendMenuW(menu, 0, 1, "설정 열기");
             AppendMenuW(menu, state is "ready" or "starting" ? MenuDisabled : 0, 2, "시작");
             AppendMenuW(menu, state is "stopped" or "offline" ? MenuDisabled : 0, 3, "중지");
             AppendMenuW(menu, 0, 4, "다시 시작");
+#if STT
+            bool recording = current.DebugSeconds > 0;
+            AppendMenuW(menu, MenuSeparator, 0, null);
+            AppendMenuW(menu, state == "ready" && !recording ? 0 : MenuDisabled, 6, "공용 전사 10분 기록 시작…");
+            AppendMenuW(menu, recording || current.DebugError.Length > 0 ? 0 : MenuDisabled, 7, "전사 기록 중지");
+#endif
             AppendMenuW(menu, MenuSeparator, 0, null);
             AppendMenuW(menu, 0, 5, Tray.Scheduled ? "트레이만 종료" : "워커와 트레이 종료");
 
@@ -151,6 +173,10 @@ internal sealed class TrayIcon : IDisposable
             case 3: action("stop"); break;
             case 4: action("restart"); break;
             case 5: action("exit"); break;
+#if STT
+            case 6: action("debug-start"); break;
+            case 7: action("debug-stop"); break;
+#endif
             default: Shell_NotifyIconW(NimSetFocus, ref data); break;
         }
     }

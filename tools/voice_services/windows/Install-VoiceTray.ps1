@@ -68,6 +68,7 @@ if ($nativeStt) {
     $manifest = 'requirements-tts-local.txt'
 }
 $files += $manifest
+if ($winUI -and $role -eq 'STT') { $files += 'stt_diagnostics.py' }
 if (-not $WorkerSource) { $WorkerSource = $PSScriptRoot }
 $source = (Get-Item -LiteralPath $WorkerSource).FullName
 foreach ($file in $files) {
@@ -147,6 +148,7 @@ try {
     if ($Wheelhouse -or $UseExistingVenv) { $pipArgs += '--no-index' }
     if ($Wheelhouse) { $pipArgs += @('--find-links', $Wheelhouse) }
     $pipArgs += @('-r', (Join-Path $source $manifest))
+    if ($winUI -and $role -eq 'STT') { $pipArgs += 'pywin32==312' }
     & $venvPython @pipArgs
     if ($LASTEXITCODE -ne 0) {
         throw 'Worker dependencies could not be satisfied by compatible wheels or installed packages. Retry with a complete wheelhouse or a prepared venv.'
