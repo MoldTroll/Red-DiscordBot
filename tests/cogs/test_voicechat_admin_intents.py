@@ -2,6 +2,7 @@ import pytest
 
 from redbot.cogs.voicechat.admin_intents import (
     Intent,
+    chat_effort_intent,
     explanation_intent,
     is_hypothetical,
     looks_like_output_limit,
@@ -116,6 +117,67 @@ def test_short_output_replies_need_recent_output_context(text, recent, expected)
 
 
 @pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("일반 채팅 모델 : high로 추론 수준 올려", Intent("chat_effort", "high")),
+        ("채팅모델의 추론 깊이를 매우 높음으로 바꿔줄래?", Intent("chat_effort", "xhigh")),
+        ("채팅 모델 추론 수준 올리자고", Intent("choose_effort", "up")),
+        ("채팅모델 추론 수준 셋팅해줘", Intent("choose_effort")),
+        ("채팅 모델 추론 수준 올려", Intent("choose_effort", "up")),
+        ("채팅 모델 추론 수준 좀 더 높게 해줘", Intent("choose_effort", "up")),
+        ("채팅 모델 추론 수준 높게 해줘", Intent("chat_effort", "high")),
+        ("채팅 모델 추론 수준 낮게 설정해줘", Intent("chat_effort", "low")),
+        ("채팅 추론 수준 high나 xhigh로 올려", Intent("choose_effort", "up")),
+        ("일반 채팅 생각 깊이를 한 단계 내려줘", Intent("choose_effort", "down")),
+    ],
+)
+def test_dm_chat_effort_with_explicit_subject_needs_no_context(text, expected):
+    assert chat_effort_intent(text, recent=False) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("high로 올리자", Intent("chat_effort", "high")),
+        ("HIGH", Intent("chat_effort", "high")),
+        ("그럼 높음으로", Intent("chat_effort", "high")),
+        ("기본값으로 되돌려줘", Intent("chat_effort", "default")),
+        ("한 단계 올려줘", Intent("choose_effort", "up")),
+        ("한 단계 더 올리자", Intent("choose_effort", "up")),
+        ("모델 추론 수준 올려", Intent("choose_effort", "up")),
+        ("추론 수준 좀 더 낮춰줘", Intent("choose_effort", "down")),
+    ],
+)
+def test_dm_chat_effort_without_subject_needs_recent_chat_read(text, expected):
+    assert chat_effort_intent(text, recent=False) is None
+    assert chat_effort_intent(text, recent=True) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "채팅 모델 추론 수준",
+        "채팅 모델 추론 수준은?",
+        "high?",
+        "high로 올려?",
+        "high로 바꾸면 다른 채널에도 모두 적용돼?",
+        "채팅 추론 수준을 높이면 얼마야?",
+        "채팅 모델 추론 수준 올리지 마",
+        "일반 채팅 모델을 gpt-6.2-sol로 바꿔줘",
+        "채팅 모델을 high로 바꿔줘",
+        "채팅 모델과 추론 수준을 high로 변경해줘",
+        "요약 모델 추론 수준을 high로 올려줘",
+        "채팅 high로 추론 수준 low로 설정해줘",
+        "채팅 추론 수준 올려줘\n요약 추론 수준도 높여줘",
+        "채팅 추론 수준 올리고 토큰 알려줘",
+        "해줘",
+    ],
+)
+def test_dm_chat_effort_never_reinterprets_other_targets_or_questions(text):
+    assert chat_effort_intent(text, recent=True) is None
+
+
+@pytest.mark.parametrize(
     ("text", "key"),
     [
         ("high로 바꾸면 다른 채널에도 모두 적용돼?", None),
@@ -180,6 +242,9 @@ def test_hypothetical_without_an_explicit_effect_is_still_read_only(text):
         ("지금 무슨 모델 써?", "chat_model"),
         ("너 무슨 모델이야?", "chat_model"),
         ("채팅 모델 알려줘", "chat_model"),
+        ("현재 사용중인 모델은?", "chat_model"),
+        ("지금 쓰고 있는 모델 알려줘", "chat_model"),
+        ("일반 채팅에서 사용 중인 모델은 뭐야?", "chat_model"),
         ("채팅 모델과 추론 수준 둘 다 보여줘", "chat_model"),
         ("일반 채팅의 생각 깊이는 어느 정도야?", "chat_model"),
         ("쓸 수 있는 모델과 추론깊이 알려줘", "available_models"),
@@ -282,6 +347,7 @@ def test_proposal(text, key, value):
         "모델별 추론 수준을 높게 설정해줘",
         "요약 모델과 추론 수준을 high로 변경해줘",
         "채팅 모델을 gpt-6.2-sol로 바꿔줘",
+        "현재 사용중인 모델을 gpt-6.2-sol로 바꿔줘",
         "채팅 모델과 추론 수준을 high로 변경해줘",
         "채팅 추론 수준을 높게 설정하지 마",
         "요약 추론 강도를 none으로 설정해줘",

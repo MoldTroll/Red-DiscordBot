@@ -18,8 +18,10 @@ from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
 from . import output_limits
+from .admin_instance import effort_options
 from .admin_intents import (
     Intent,
+    chat_effort_intent,
     explanation_intent,
     is_chat_effort_request,
     is_chat_model_request,
@@ -57,6 +59,7 @@ _EXPIRED = "이 메뉴를 사용할 수 없어요. 봇 소유자가 새로 요�
 _LIFETIME = 120
 _READ_TTL = 120
 _CLARIFY = "어떤 설정을 말씀하시는지 알려 주세요. 설정 이름과 원하시는 동작을 함께 적어 주세요."
+_EFFORT_SCOPE = "일반 채팅과 공지·검색 요약 중 어느 쪽인가요? ‘채팅 추론 수준’ 또는 ‘요약 추론 수준’처럼 대상과 원하는 단계를 함께 적어 주세요."
 _AUTO = re.compile(
     r"(?:dm|디엠)?\s*(?:ai\s*)?자동\s*해석(?:을|은)?\s*"
     r"(?:(?P<on>켜|켜기|활성화해|on)|(?P<off>꺼|끄기|끄고\s*싶어|해제해|중지해|off)|상태|조회)?"
@@ -202,6 +205,7 @@ class OwnerAssistant:
             "status",
             "explain",
             "needs_value",
+            "choose_effort",
             "output_scope",
         }:
             raise ValueError("설정 도구 이름이 중복됩니다.")
@@ -461,6 +465,10 @@ class OwnerAssistant:
 
             await self.run(ctx, handle_limit)
             return True
+        if dm and scope in (None, "global") and not _sensitive(text):
+            if action := self._effort_action(request, local, scope, recent):
+                await self.run(ctx, action)
+                return True
         intent = parse_intent(question)
         if dm and intent in (None, Intent("unclear")):
             # '다른 서버에 적용돼?' 속 서버는 조회 대상 서버 이름이 아니다.
@@ -527,6 +535,34 @@ class OwnerAssistant:
                 await menu.on_timeout()
                 raise
         return True
+
+    def _effort_action(self, ctx, question, scope, recent):
+        intent = chat_effort_intent(question, recent=True)
+        if intent is None:
+            return None
+        explicit = chat_effort_intent(question, recent=False) or (
+            scope == "global" and is_unqualified_effort(question)
+        )
+        if not explicit and not (recent and recent.key in ("chat_model", "chat_effort")):
+            if is_unqualified_effort(question) or intent.value in (
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+                "max",
+            ):
+                return partial(self._send, ctx, _EFFORT_SCOPE)
+            return None
+
+        async def handle_effort():
+            # 잠금을 기다리는 사이 만료되거나 다른 설정으로 바뀐 문맥은 쓰지 않는다.
+            if not explicit and recent is not self._recent(ctx):
+                return await self._send(ctx, _EFFORT_SCOPE)
+            if intent.key == "choose_effort":
+                return await self._ask_effort(ctx, intent.value)
+            return await self._preview(ctx, None, intent)
+
+        return handle_effort
 
     def _guilds(self, ctx, scope, target):
         if scope == "global":
@@ -612,12 +648,33 @@ class OwnerAssistant:
             menu,
         )
 
+    async def _ask_effort(self, ctx, direction=None):
+        key = "chat_effort"
+        tool = self._tool(key)
+        _, _, snapshot = await self._inspect(None, Intent(key), tool)
+        prompt, levels = effort_options(*snapshot, direction)
+
+        async def choose(level):
+            _, _, current = await self._inspect(None, Intent(key), tool)
+            if current != snapshot:
+                raise SettingsError("채팅 모델이나 추론 수준이 바뀌었어요. 다시 요청해 주세요.")
+            await self._preview(ctx, None, Intent(key, level))
+
+        menu = None
+        if levels:
+            menu = _Menu(self, ctx)
+            for level in levels:
+                menu.button("기본값" if level == "default" else level, partial(choose, level))
+        return await self._reply_about(ctx, None, key, partial(self._send, ctx, prompt, menu))
+
     async def _ask_value(self, ctx, scope, target, key):
         tool = self._tool(key)
         if scope == "global" and not tool.global_command:
             raise SettingsError("서버별 설정이에요. 서버를 지정해 주세요.")
         if tool.apply is None or (await self._offers(ctx, scope, target)).get(key) is not tool:
             raise SettingsError("이 범위에서 변경할 수 없는 설정이에요.")
+        if key == "chat_effort" and ctx.guild is None:
+            return await self._ask_effort(ctx)
         if not tool.choices:
             return await self._send(ctx, f"‘{tool.label}’에 어떤 값을 쓸까요? 설정 이름과 새 값을 함께 보내 주세요.")
 
@@ -654,9 +711,7 @@ class OwnerAssistant:
             and intent.value is not None
             and not re.search(r"요약|검색|공지", question)
         ):
-            return await self._send(
-                ctx, "변경할 대상을 적어 주세요.\n• 채팅 추론 수준을 높음으로 바꿔줘\n• 요약 추론 수준을 높음으로 바꿔줘"
-            )
+            return await self._send(ctx, _EFFORT_SCOPE)
         # 범위를 생략한 후속 조회에만 직전 요약 서버를 사용한다. 변경 대상은 추측하지 않는다.
         if (
             intent.value is None
