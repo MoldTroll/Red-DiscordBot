@@ -16,6 +16,7 @@ import wave
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.request import parse_http_list
 
 from aiohttp import ClientSession, ClientTimeout, web
 
@@ -475,7 +476,11 @@ def create_app(config, backend=None):
         stream = None
         if (
             config.backend == "qwen"
-            and request.headers.get("Accept", "").lower() == PCM_MEDIA_TYPE
+            and any(
+                media.lower() == PCM_MEDIA_TYPE
+                for line in request.headers.getall("Accept", ())
+                for media in parse_http_list(line)
+            )
             and callable(getattr(backend, "stream", None))
         ):
             stream = _PCMStream()

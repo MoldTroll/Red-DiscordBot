@@ -73,14 +73,17 @@ async def test_stream_request_accepts_legacy_wav_without_retry():
     requests = []
 
     async def handler(request):
-        requests.append((request.headers["Accept"], request.headers["Authorization"]))
+        accept = request.headers.getall("Accept")
+        requests.append((accept, request.headers["Authorization"]))
+        if "audio/wav;q=0.9" not in accept:
+            raise web.HTTPNotAcceptable()
         return web.Response(body=wav, content_type="audio/wav")
 
     async with local_service(handler) as (url, session):
         tts = WorkerClient(session, str(url), "mock")
         async with tts.synthesize_stream(Reply("반갑습니다.", "happy")) as result:
             assert result == wav
-    assert requests == [(services.PCM_TYPE, "Bearer mock")]
+    assert requests == [([services.PCM_TYPE, "audio/wav;q=0.9"], "Bearer mock")]
 
 
 @pytest.mark.parametrize(

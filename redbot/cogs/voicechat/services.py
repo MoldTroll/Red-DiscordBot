@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 import aiohttp
+from multidict import CIMultiDict
 from yarl import URL
 
 from . import budget as budget_store
@@ -129,13 +130,13 @@ async def _response(
     token: str,
     *,
     media_type: str | None = None,
-    accept: str | None = None,
+    accept: tuple[str, ...] = (),
     timeout: int = 30,
     **kwargs: Any,
 ) -> AsyncIterator[aiohttp.ClientResponse]:
-    headers = {"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"}
-    if accept is not None:
-        headers["Accept"] = accept
+    headers = CIMultiDict({"Authorization": f"Bearer {token}", "Accept-Encoding": "identity"})
+    for value in accept:
+        headers.add("Accept", value)
     if "data" in kwargs:
         headers["Content-Type"] = "audio/wav"
     try:
@@ -295,7 +296,8 @@ class WorkerClient:
             "POST",
             self.base_url / "synthesize",
             self._token,
-            accept=PCM_TYPE,
+            # 초기 가속 워커는 첫 Accept 값만 비교하므로 PCM과 WAV를 별도 줄로 보낸다.
+            accept=(PCM_TYPE, "audio/wav;q=0.9"),
             timeout=75,
             json=asdict(reply),
         ) as response:

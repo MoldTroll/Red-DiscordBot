@@ -345,6 +345,19 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result.content_type, "audio/wav")
                 self.assertEqual(await result.read(), audio())
 
+    async def test_stream_accepts_separate_and_combined_media_types(self):
+        backend = Mock()
+        backend.stream.return_value = [b"ab"]
+        local = await self.start_worker(replace(self.config, backend="qwen"), backend)
+        pcm = STREAM_AUTH["Accept"]
+        wav = "audio/wav;q=0.9"
+        for accept in ((pcm, wav), (wav, pcm), (f"{pcm}, {wav}",)):
+            headers = [*AUTH.items(), *(("Accept", media) for media in accept)]
+            async with local.post("/synthesize", json=UTTERANCE, headers=headers) as result:
+                self.assertEqual(result.content_type, pcm)
+                self.assertEqual(await result.read(), struct.pack(">I", 2) + b"ab" + bytes(4))
+        backend.synthesize.assert_not_called()
+
     async def test_stream_delivers_early_splits_large_blocks_and_shares_auth_and_quota(self):
         release = threading.Event()
         first = b"\x01\x80"
@@ -534,7 +547,10 @@ class LocalModelLoadingTests(unittest.TestCase):
         hub, qwen, torch = Mock(), Mock(), Mock()
         hub.snapshot_download.return_value = str(folder)
         packages = {"huggingface_hub": hub, "qwen_tts": qwen, "torch": torch}
-        with patch.dict(sys.modules, packages):
+        with (
+            patch.object(tts, "__file__", str(folder / "service_tts.py")),
+            patch.dict(sys.modules, packages),
+        ):
             for offline in (False, True):
                 with self.subTest(offline=offline):
                     hub.constants.HF_HUB_OFFLINE = offline
