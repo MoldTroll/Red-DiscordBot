@@ -15,6 +15,7 @@ import pytest
 
 from redbot.cogs import voicechat
 from redbot.cogs.voicechat import services
+from redbot.cogs.voicechat.admin_intents import Intent
 from redbot.cogs.voicechat.budget import BudgetError, BudgetLedger
 from redbot.cogs.voicechat.services import CharacterEngine, Reply, ServiceError, Turn, WorkerClient
 from redbot.core import data_manager
@@ -332,7 +333,8 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
         assert "매번 질문을 붙이지" in body["instructions"]
         assert "전사" not in body["instructions"]
         assert json.loads(body["input"]) == [
-            {"speaker": t.speaker, "timestamp": t.timestamp, "text": t.text} for t in turns[-limit:]
+            {"speaker": t.speaker, "timestamp": t.timestamp, "text": t.text}
+            for t in turns[-limit:]
         ]
         spec = body["text"]["format"]
         assert spec["type"] == "json_schema" and spec["strict"] is True
@@ -438,6 +440,90 @@ async def test_voice_task_followup_applies_only_to_the_refused_speaker(monkeypat
     decision = await engine.respond_voice("캐릭터", turns, names=["가람"], followup=True)
     assert decision.reply == (services._TASK_REFUSAL if speaker == "A" else Reply(**reply))
     request.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("question", "intent"),
+    [
+        ("별명을 루비로 바꿔 줄래?", Intent("nickname", "루비")),
+        ("현재 쓰는 언어가 뭐야?", Intent("locale", None)),
+    ],
+)
+async def test_owner_setting_sends_only_approved_question_with_guard(
+    monkeypatch, question, intent
+):
+    request = AsyncMock(
+        side_effect=[
+            json.dumps(model_response({"text": "반가워", "tone": "happy"})).encode(),
+            json.dumps(model_response({"key": intent.key, "value": intent.value})).encode(),
+        ]
+    )
+    monkeypatch.setattr(services, "_request", request)
+    budget = Mock()
+    engine = CharacterEngine(None, "test-secret", "test-model", budget=budget)
+    await engine.respond("이전 성격", [Turn("이전 화자", "12:00", "이전 발화")])
+    request.reset_mock()
+    budget.reset_mock()
+    guard = AsyncMock(return_value=True)
+    assert await engine.interpret_setting(question, can_send=guard) == intent
+    request.assert_awaited_once()
+    assert request.await_args.kwargs["trace_request_ctx"].can_send is guard
+    payload = request.await_args.kwargs["json"]
+    assert payload["store"] is False
+    assert json.loads(payload["input"]) == {"question": question}
+    assert question not in payload["instructions"]
+    for private in ("이전 성격", "이전 화자", "이전 발화", "test-secret"):
+        assert private not in json.dumps(payload, ensure_ascii=False)
+    spec = payload["text"]["format"]
+    assert spec["name"] == "owner_setting" and spec["strict"] is True
+    assert spec["schema"]["additionalProperties"] is False
+    assert set(spec["schema"]["properties"]) == {"key", "value"}
+    budget.reserve.assert_called_once()
+    budget.finish.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "proposal",
+    [
+        {"key": "embeds"},
+        {"key": "embeds", "value": "off", "guild_id": 123},
+        {"key": "command", "value": "shutdown"},
+        {"key": "character", "value": "새 성격"},
+        {"key": "unclear", "value": "off"},
+        {"key": "nickname", "value": "질문에 없는 별명"},
+        {"key": "prefix", "value": "!"},
+        {"key": "limit", "value": 10},
+        {"key": "allowed", "value": ""},
+        {"key": "character_add", "value": "숨은\u202e지침"},
+        {"key": "character_add", "value": "가" * (services.MAX_TRANSCRIPT_CHARS + 1)},
+    ],
+)
+async def test_rejects_unexpected_owner_setting_output_without_retry(monkeypatch, proposal):
+    request = AsyncMock(return_value=json.dumps(model_response(proposal)).encode())
+    monkeypatch.setattr(services, "_request", request)
+    budget = Mock()
+    engine = CharacterEngine(None, "mock", "test-model", budget=budget)
+    with pytest.raises(ServiceError):
+        await engine.interpret_setting("설정 알려줘", can_send=AsyncMock(return_value=True))
+    request.assert_awaited_once()
+    budget.finish.assert_called_once()
+    budget.release.assert_not_called()
+
+
+async def test_owner_setting_limits_input_and_rechecks_permission_before_dispatch(monkeypatch):
+    request, budget = AsyncMock(), Mock()
+    monkeypatch.setattr(services, "_request", request)
+    engine = CharacterEngine(None, "mock", "test-model", budget=budget)
+    guard = AsyncMock(side_effect=[True, False])
+    for question in ("", "가" * (services.MAX_TRANSCRIPT_CHARS + 1)):
+        with pytest.raises(ServiceError):
+            await engine.interpret_setting(question, can_send=guard)
+    budget.reserve.assert_not_called()
+    with pytest.raises(ServiceError, match="permitted"):
+        await engine.interpret_setting("설정 알려줘", can_send=guard)
+    request.assert_not_awaited()
+    budget.release.assert_called_once_with(budget.reserve.return_value)
+    budget.finish.assert_not_called()
 
 
 @pytest.mark.parametrize("end", [True, False])

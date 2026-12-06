@@ -36,14 +36,18 @@ def valid_history_limits(minutes, pairs):
     )
 
 
-def _question(message):
+def _question(message, *, settings=False):
     me = message.guild.me
     if (
         me is None
         or message.author.bot
         or message.webhook_id is not None
         or message.type not in (discord.MessageType.default, discord.MessageType.reply)
-        or not isinstance(message.channel, (discord.TextChannel, discord.Thread))
+        or not (
+            isinstance(message.channel, (discord.TextChannel, discord.Thread))
+            or settings
+            and isinstance(message.channel, (discord.VoiceChannel, discord.StageChannel))
+        )
     ):
         return None
     match = _ADDRESS.match(message.content)
@@ -58,7 +62,8 @@ def _question(message):
     elif match[2] != str(me.id) or not any(user.id == me.id for user in message.mentions):
         return None
     question = message.content[match.end() :].strip()
-    if 0 < len(question) <= MAX_TRANSCRIPT_CHARS and not _EXTRA_MENTION.search(question):
+    limit = 2000 if settings else MAX_TRANSCRIPT_CHARS
+    if 0 < len(question) <= limit and not _EXTRA_MENTION.search(question):
         return question, role
     return None
 

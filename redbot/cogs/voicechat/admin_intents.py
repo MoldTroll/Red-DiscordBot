@@ -1,0 +1,216 @@
+"""봇 소유자의 요청 한 문장에서 조회 대상이나 확인할 변경 제안을 추출한다."""
+
+import re
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Intent:
+    key: str
+    value: str | None = None
+
+
+_MONTH = r"(?:(?:이번 *달|월간?) *)?(?:GPT *)?"
+_LOOKUP = r"(?:(?:웹 *)?검색|(?:(?:공지|정보) *)?조회)"
+_DAY = r"(?:일일|하루)"
+_TOGGLE_INFO = r"설정|기능|상태|(?:허용|사용|활성화) *여부"
+_TOGGLES = {"allowed", "embeds", "web", "official"}
+_TOPICS = {
+    "guilds": r"(?:참여한 *|가입한 *)?서버 *목록",
+    "status": r"(?:전체 *|모든 *|서버 *)?(?:설정|상태)",
+    "prefix": r"(?:명령어? *)?(?:접두사|프리픽스)",
+    "nickname": r"(?:서버 *)?(?:별명|닉네임)",
+    "embeds": r"임베드(?: *(?:응답|출력|사용))?",
+    "locale": r"(?:응답 *)?언어",
+    "character": r"(?:캐릭터 *(?:성격|말투)|성격|말투|캐릭터)",
+    "audience": r"(?:음성 *(?:대화 *)?)?참여 *(?:범위|대상)",
+    "history": r"(?:텍스트 *(?:대화 *)?|대화 *)기록(?: *(?:한도|설정))?",
+    "allowed": r"(?:대화|보이스챗|VoiceChat)(?: *허용 *여부)?",
+    "daily": rf"(?:{_DAY} *(?:{_LOOKUP} *)?|{_LOOKUP} *{_DAY} *)(?:횟수 *)?(?:한도|제한|상한)",
+    "model": rf"(?:{_LOOKUP} *)?요약 *(?:모델|모형)",
+    "effort": rf"(?:(?:{_LOOKUP} *)?요약 *)?추론 *(?:강도|수준|노력)",
+    "provider": r"(?:웹 *)?검색 *(?:엔진|제공자)",
+    "web": rf"웹 *검색(?: *(?:{_TOGGLE_INFO}))?",
+    "official": rf"공식 *공지(?: *(?:조회|검색))?(?: *(?:{_TOGGLE_INFO}))?",
+    "usd": _MONTH + r"(?:(?:달러|비용|금액|요금) *(?:상한|한도|제한)|예산)",
+    "limit": _MONTH + r"(?:요청 *(?:횟수 *)?|횟수 *)?(?:상한|한도|제한)",
+    "usage": _MONTH + r"(?:사용량|요청 *횟수)",
+}
+_TOPIC = re.compile("|".join(f"(?P<{key}>{expr})" for key, expr in _TOPICS.items()), re.I)
+_INTRO = re.compile(r"^(?:(?:현재|지금|봇의?) +)+")
+_PLEASE = r"(?: *(?:줘요?|주세요|주실래요|줄래요?))?"
+_CHANGE = rf"(?:좀 *)?(?:바꿔|설정해|변경해|해){_PLEASE}"
+_QUERY = (
+    rf"(?:(?:현재|지금|좀) *)?(?:(?:알려|보여|확인해){_PLEASE}|"
+    r"(?:뭐|몇 *회|얼마)(?:야|예요|지)|허용(?:됐어|돼|되나요)|"
+    r"(?:(?:어떻게|뭐로) *(?:설정 *)?(?:되어|돼)|켜져|꺼져|허용돼) *있(?:어|어요|나요))?"
+)
+_QUOTES = {'"': '"', "'": "'", "`": "`", "“": "”", "‘": "’"}
+_STYLE = r"(?:(?:좀 *더|항상) *)?(?:존댓말로|반말로|짧게|길게|[가-힣]{1,6}(?:하게|스럽게))"
+_EFFORTS = {
+    "낮음": "low",
+    "보통": "medium",
+    "중간": "medium",
+    "높음": "high",
+    "매우 높음": "xhigh",
+    "최고": "xhigh",
+    "최대": "xhigh",
+}
+
+
+def _lookup_setting(topic: str, rest: str) -> bool:
+    # '공식 공지 알려줘', '웹 검색해줘'는 조회 기능을 사용하려는 요청이다.
+    return bool(
+        re.search(_TOGGLE_INFO, topic)
+        or re.match(r"^[을를이가은는]? *(?:(?:좀|지금|현재) *)?(?:켜|꺼|끄|허용|차단|비?활성화|어떻게 *설정)", rest)
+    )
+
+
+def looks_like_setting(text: str) -> bool:
+    """일반 질문에 흔한 단어는 설정을 가리키는 문맥에서만 인식한다."""
+    text = _INTRO.sub("", text.strip())
+    for match in _TOPIC.finditer(text):
+        if match.lastgroup in ("web", "official"):
+            if _lookup_setting(match[0], text[match.end() :]):
+                return True
+        elif match.lastgroup in ("prefix", "embeds", "daily", "model", "effort"):
+            return True
+        elif match.start() == 0 and match[0] not in ("대화", "상태", "캐릭터"):
+            return True
+    return bool(
+        re.search(
+            r"(?:봇|볼 수 있는|바꿀 수 있는) *설정|봇 *상태|너의 *말투|대화[를는]? *(?:허용|차단)|존댓말|반말",
+            text,
+        )
+    )
+
+
+def _quoted(value: str) -> str | None:
+    closing = _QUOTES.get(value[:1])
+    if closing and value.endswith(closing) and closing not in value[1:-1]:
+        return value[1:-1] if value[1:-1].strip() else None
+    return None
+
+
+def _target(key: str, value: str) -> str | None:
+    if key in ("nickname", "prefix"):
+        # 여러 단어, 조사와 혼동되는 값은 따옴표로 경계를 명시해야 한다.
+        quoted = _quoted(value)
+        if quoted is not None:
+            return quoted
+        if re.fullmatch(r"""[^\s"'“”‘’`]+""", value) and not re.search(
+            r"뭐|뭘|무엇|어떻|어떤|원래|기본|다른|만약|말고|않|바꾸|바꿔|설정|변경", value
+        ):
+            return value
+    if key == "locale":
+        return {
+            "한국어": "ko-KR",
+            "한글": "ko-KR",
+            "ko-KR": "ko-KR",
+            "영어": "en-US",
+            "en-US": "en-US",
+        }.get(value)
+    if key == "audience":
+        if re.fullmatch(r"(?:봇 *)?(?:오너|소유자)만?", value):
+            return "owner"
+        if re.fullmatch(r"(?:음성 *)?(?:채널 *)?참여자(?: *전체)?", value):
+            return "participants"
+    if key == "model":
+        value = _quoted(value) or value
+        if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", value):
+            return value
+    if key == "provider":
+        value = (_quoted(value) or value).lower()
+        if value in ("openai", "searxng"):
+            return value
+    if key == "effort":
+        value = value.lower()
+        return value if value in _EFFORTS.values() else _EFFORTS.get(value)
+    if key == "history":
+        match = re.fullmatch(r"(?:최근 *)?([0-9]+) *분(?:간|에|,)? *(?:최대 *)?([0-9]+) *쌍", value)
+        if match:
+            return f"{match[1]},{match[2]}"
+    if key in ("limit", "daily"):
+        match = re.fullmatch(r"([0-9]+|[0-9]{1,3}(?:,[0-9]{3})+) *(?:회|건|번)?", value)
+        if match:
+            return match[1].replace(",", "")
+    if key == "usd":
+        match = re.fullmatch(r"\$?([0-9]+(?:\.[0-9]+)?) *(?:달러|USD|불)?", value, re.I)
+        if match:
+            return match[1]
+    if key in _TOGGLES:
+        return {"켜짐": "on", "꺼짐": "off", "활성화": "on", "비활성화": "off"}.get(value)
+    return None
+
+
+def _change(key: str, request: str) -> Intent | None:
+    if key in _TOGGLES or key == "usd":
+        if re.fullmatch(rf"(?:꺼|비활성화해){_PLEASE}", request):
+            return Intent(key, "off")
+        if key != "usd" and re.fullmatch(rf"(?:켜|활성화해){_PLEASE}", request):
+            return Intent(key, "on")
+        if key in ("allowed", "web", "official"):
+            if re.fullmatch(rf"허용해{_PLEASE}", request):
+                return Intent(key, "on")
+            if re.fullmatch(rf"(?:차단해|허용을? *(?:취소|해제)해){_PLEASE}", request):
+                return Intent(key, "off")
+        if key == "usd" and re.fullmatch(rf"해제해{_PLEASE}", request):
+            return Intent(key, "off")
+    if key == "character":
+        match = re.fullmatch(rf"(.+?)(?:을|를)? *추가해{_PLEASE}", request)
+        if match and (value := _quoted(match[1])):
+            return Intent("character_add", value)
+        match = re.fullmatch(rf"(.+?) *으?로 *(?:완전히 *)?교체해{_PLEASE}", request)
+        if match and (value := _quoted(match[1])):
+            return Intent("character_replace", value)
+        match = re.fullmatch(rf"({_STYLE}) *{_CHANGE}", request)
+        if match:
+            return Intent("character_add", f"{match[1]} 말하세요.")
+        return None
+
+    if key == "effort":
+        match = re.fullmatch(rf"(낮|높|매우 높)게 *{_CHANGE}", request)
+        if match:
+            return Intent(key, _EFFORTS[match[1] + "음"])
+    match = re.fullmatch(rf"(.+?) *으?로 *{_CHANGE}", request)
+    if match and (value := _target(key, match[1])) is not None:
+        return Intent(key, value)
+    return None
+
+
+def parse_intent(text: str) -> Intent | None:
+    """설정과 무관한 메시지는 무시하고 해석이 애매한 요청은 따로 분류한다."""
+    sentence = _INTRO.sub("", text.strip())
+    text = sentence.rstrip(" .!?。！？~")
+    question = "?" in sentence[len(text) :] or "？" in sentence[len(text) :]
+    if re.fullmatch(r"(?:설정 *)?도움말|(?:어떤|무슨) *설정(?:을)? *바꿀 *수 *있(?:어|어요|나요)", text):
+        return Intent("help")
+    if re.fullmatch(r"(?:어떤|어느) *서버에 *있(?:어|어요|나요)", text):
+        return Intent("guilds")
+    if re.fullmatch(_MONTH + r"(?:얼마나|몇 *번) *(?:썼어|사용했어|남았어)", text, re.I):
+        return Intent("usage")
+    if re.fullmatch(r"(?:음성 *대화에? *)?누가 *참여할 *수 *있(?:어|어요|나요)", text):
+        return Intent("audience")
+
+    # 물음표로 끝나는 문장에서는 '바꿔줄래?'처럼 명시적인 부탁만 제안한다.
+    can_change = not question or text.endswith(("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요"))
+    if can_change:
+        match = re.fullmatch(rf"앞으로는? *({_STYLE}) *(?:말해|대답해|답해){_PLEASE}", text)
+        if match:
+            return Intent("character_add", f"{match[1]} 말하세요.")
+
+    topic = _TOPIC.match(text)
+    if topic is None:
+        return None
+    key = topic.lastgroup
+    rest = text[topic.end() :]
+    if key in ("web", "official") and not _lookup_setting(topic[0], rest):
+        return None
+    tail = re.sub(r"^(?:을|를|이|가|은|는|에)? *(?:좀 +)?", "", rest)
+    if re.fullmatch(_QUERY, tail):
+        return Intent(key)
+    if key in ("prefix", "nickname") and not re.match(r"^(?:을|를|은|는)? +", rest):
+        return Intent("unclear")
+    if can_change and (intent := _change(key, tail)):
+        return intent
+    return Intent("unclear") if looks_like_setting(text) else None

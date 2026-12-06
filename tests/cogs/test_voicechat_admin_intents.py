@@ -1,0 +1,148 @@
+import pytest
+
+from redbot.cogs.voicechat.admin_intents import Intent, looks_like_setting, parse_intent
+
+
+@pytest.mark.parametrize(
+    ("text", "key"),
+    [
+        ("어떤 설정을 바꿀 수 있어?", "help"),
+        ("현재 봇 설정 좀 보여 줘", "status"),
+        ("어떤 서버에 있어?", "guilds"),
+        ("서버 목록 알려줘", "guilds"),
+        ("명령어 접두사가 뭐야?", "prefix"),
+        ("봇 별명이 뭐지?", "nickname"),
+        ("임베드 켜져 있어요?", "embeds"),
+        ("봇의 언어는 어떻게 설정되어 있나요?", "locale"),
+        ("대화 허용됐어?", "allowed"),
+        ("음성 대화에 누가 참여할 수 있어?", "audience"),
+        ("텍스트 기록 설정 알려줘", "history"),
+        ("웹 검색이 지금 켜져 있어?", "web"),
+        ("공식 공지 조회 설정 보여줘", "official"),
+        ("검색 요약 모델은 뭐야?", "model"),
+        ("웹 검색 엔진이 뭐야?", "provider"),
+        ("요약 추론 강도 알려줘", "effort"),
+        ("하루 정보 조회 한도가 몇 회야?", "daily"),
+        ("성격 보여줘", "character"),
+        ("지금 말투 알려 주세요", "character"),
+        ("월 GPT 요청 한도가 몇 회야?", "limit"),
+        ("이번 달 비용 한도는 얼마야?", "usd"),
+        ("이번 달 얼마나 썼어?", "usage"),
+        ("이번 달 사용량 알려줘", "usage"),
+    ],
+)
+def test_read(text, key):
+    assert parse_intent(text) == Intent(key)
+
+
+@pytest.mark.parametrize(
+    ("text", "key", "value"),
+    [
+        ("접두사를 !로 바꿔줘", "prefix", "!"),
+        ("접두사를 ??로 바꿔 줄래?", "prefix", "??"),
+        ('접두사를 "ReD "로 설정해 줘', "prefix", "ReD "),
+        ("봇 별명을 루비로 바꿔줘", "nickname", "루비"),
+        ("닉네임을 ‘달빛 정원’으로 변경해 주세요.", "nickname", "달빛 정원"),
+        ("임베드는 꺼줘!", "embeds", "off"),
+        ("임베드 켜 줘", "embeds", "on"),
+        ("언어를 한국어로 바꿔줘", "locale", "ko-KR"),
+        ("봇 언어는 영어로 해 주세요", "locale", "en-US"),
+        ("대화를 허용해줘", "allowed", "on"),
+        ("대화 허용을 취소해 줘", "allowed", "off"),
+        ("음성 참여 범위를 채널 참여자로 바꿔줘", "audience", "participants"),
+        ("참여 대상을 오너만으로 바꿔줘", "audience", "owner"),
+        ("대화 기록을 10분 6쌍으로 바꿔줘", "history", "10,6"),
+        ("텍스트 대화 기록 한도를 5분, 0쌍으로 설정해줘", "history", "5,0"),
+        ("웹 검색 꺼줘", "web", "off"),
+        ("웹 검색을 허용해줘", "web", "on"),
+        ("공식 공지 조회 켜줘", "official", "on"),
+        ("요약 모델을 gpt-6.2-sol로 바꿔줘", "model", "gpt-6.2-sol"),
+        ("검색 제공자를 SearXNG로 변경해줘", "provider", "searxng"),
+        ("검색 엔진을 OpenAI로 바꿔줘", "provider", "openai"),
+        ("요약 추론 강도를 xhigh로 변경해줘", "effort", "xhigh"),
+        ("추론 수준을 낮게 설정해줘", "effort", "low"),
+        ("추론 강도를 높음으로 바꿔줘", "effort", "high"),
+        ("일일 조회 한도를 15회로 바꿔줘", "daily", "15"),
+        ("월 요청 한도를 1,000회로 설정해 줘", "limit", "1000"),
+        ("월 비용 한도를 10.50달러로 설정해줘", "usd", "10.50"),
+        ("달러 상한 꺼 줘", "usd", "off"),
+        ("앞으로 존댓말로 말해줘", "character_add", "존댓말로 말하세요."),
+        ("말투를 친근하게 바꿔줘", "character_add", "친근하게 말하세요."),
+        ('성격에 "짧게 답해." 추가해줘', "character_add", "짧게 답해."),
+        ('성격을 "넌 고양이야!"로 교체해줘', "character_replace", "넌 고양이야!"),
+    ],
+)
+def test_proposal(text, key, value):
+    assert parse_intent(text) == Intent(key, value)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "임베드 켜지 마",
+        "대화를 허용하지 말아줘",
+        "대화 허용해?",
+        "임베드 꺼?!",
+        "임베드 안 꺼 줘?",
+        "월 비용 한도 끄면 어떻게 돼?",
+        "접두사는 뭐로 바꿔?",
+        "접두사를 기본값으로 바꿔줘",
+        "별명을 루비로 어떻게 바꿔?",
+        "별명을 루비로 바꿀 수 있어?",
+        "언어는 한국어로 바꾸고 임베드는 꺼줘",
+        "별명을 루비로 바꾸고 접두사를 !로 바꿔줘",
+        "접두사와별명을루비로 바꿔줘",
+        "임베드 꺼줘\n대화 허용해줘",
+        "월 요청 한도를 1,20회로 설정해줘",
+        "웹 검색을 켜지 마",
+        "공식 공지 조회 꺼줘, 웹 검색도 꺼줘",
+        "검색 엔진을 https://example.org로 바꿔줘",
+        "요약 모델을 아무거나로 변경해줘",
+        "요약 추론 강도를 none으로 설정해줘",
+        "대화 기록을 10분으로 변경해줘",
+        "성격을 친절한 봇으로 교체해줘",
+        '성격을 "친절한 봇"으로 바꿔줘',
+        '성격에 "A" 추가하고 "B" 추가해줘',
+        '성격에 "" 추가해줘',
+    ],
+)
+def test_no_proposal_for_ambiguous_requests(text):
+    assert parse_intent(text) == Intent("unclear")
+
+
+@pytest.mark.parametrize("text", ["안녕", "오늘 뭐 해?", "!set prefix !", "예를 들어 임베드 꺼줘"])
+def test_unrelated_messages_are_ignored(text):
+    assert parse_intent(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "웹 검색해줘",
+        "웹 검색으로 그래픽 설정 추천해줘",
+        "공식 공지 알려줘",
+        "공식 공지 조회해줘",
+        "공식 공지에서 오늘 이벤트 확인해줘",
+        "오늘 게임 캐릭터의 언어 설정 변경 공지가 올라왔어?",
+        "캐릭터 레벨 제한 공지를 웹 검색해줘",
+        "이번 업데이트에서 바뀐 설정은 뭐야?",
+    ],
+)
+def test_search_and_conversation_stay_out_of_settings(text):
+    assert parse_intent(text) is None
+    assert not looks_like_setting(text)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("요새 몸 상태가 별로야", False),
+        ("같이 대화할래?", False),
+        ("너의 말투를 조금만 고치고 싶어", True),
+        ("내가 볼 수 있는 설정 알려줘", True),
+        ("여기서 대화를 차단하고 싶어", True),
+        ("혹시 봇 상태 좀 알 수 있을까?", True),
+    ],
+)
+def test_setting_related_messages(text, expected):
+    assert looks_like_setting(text) is expected

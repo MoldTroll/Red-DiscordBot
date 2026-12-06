@@ -102,6 +102,19 @@ def _usd(value):
     return format(Decimal(value).scaleb(-6), "f").rstrip("0").rstrip(".") or "0"
 
 
+def validate_request_limit(requests):
+    if not _count(requests, 20_000):
+        raise BudgetError("월 요청 한도는 0~20000회로 지정하세요.")
+    return requests
+
+
+def dollar_limit_micros(usd):
+    return None if usd is None else _money(usd, 1_000_000_000)
+
+
+_ANY_LIMIT = object()
+
+
 _PAID_WRITES = frozenset(
     "gpt-6.2-astra gpt-6.2-sol gpt-6-astra gpt-6.1-sol gpt-6.1-terra gpt-6-luna gpt-6-sol "
     "gpt-5.6-sol gpt-5.6-terra gpt-5.6-luna".split()
@@ -486,18 +499,29 @@ class BudgetLedger:
             if unregistered:
                 self._lock_path(self._run).unlink(missing_ok=True)
 
-    def set_limit(self, requests):
-        if not _count(requests, 20_000):
-            raise BudgetError("월 요청 한도는 0~20000회로 지정하세요.")
+    def _check_limit(self, db, field, expected):
+        # 다른 인스턴스나 CLI의 변경을 덮어쓰지 않도록 같은 쓰기 트랜잭션에서 비교한다.
+        row = db.execute(
+            "SELECT request_limit,dollar_limit FROM groups WHERE name=?", (self.group,)
+        ).fetchone()
+        if not row or row[field] != expected:
+            raise BudgetError("공유 예산 한도가 먼저 바뀌었습니다. 현재 한도를 확인하고 다시 요청하세요.")
+
+    def set_limit(self, requests, *, expected=_ANY_LIMIT):
+        validate_request_limit(requests)
         with self._write() as db:
+            if expected is not _ANY_LIMIT:
+                self._check_limit(db, "request_limit", expected)
             db.execute(
                 "UPDATE groups SET request_limit=?,limit_source='owner' WHERE name=?",
                 (requests, self.group),
             )
 
-    def set_dollar_limit(self, usd):
-        amount = None if usd is None else _money(usd, 1_000_000_000)
+    def set_dollar_limit(self, usd, *, expected=_ANY_LIMIT):
+        amount = dollar_limit_micros(usd)
         with self._write() as db:
+            if expected is not _ANY_LIMIT:
+                self._check_limit(db, "dollar_limit", dollar_limit_micros(expected))
             db.execute("UPDATE groups SET dollar_limit=? WHERE name=?", (amount, self.group))
 
     def set_price(self, model, input_usd, cached_usd, output_usd):

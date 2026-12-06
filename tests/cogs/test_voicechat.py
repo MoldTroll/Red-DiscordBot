@@ -179,6 +179,48 @@ async def test_invalid_allow_argument_never_selects_current_guild(cog, vc_ctx, a
     assert not cog._allowed
 
 
+@pytest.mark.parametrize("key", ["allowed", "audience", "history"])
+async def test_settings_preview_rechecked_after_native_command(cog, vc_ctx, key):
+    guild_id = vc_ctx.guild.id
+    cog.bot._connection._guilds[guild_id] = vc_ctx.guild
+    config = cog.config.guild_from_id(guild_id)
+    if key == "allowed":
+        lock = cog._permissions_lock
+        native = cog.allow.callback(cog, vc_ctx, guild_id)
+        request = cog._set_allowed(vc_ctx, guild_id, False, expected=False)
+    elif key == "audience":
+        lock = config.audience.get_lock()
+        native = cog.audience.callback(cog, vc_ctx, guild_id, "participants")
+        request = cog._set_audience(vc_ctx, guild_id, "owner", expected="owner")
+    else:
+        lock = config.text_history.get_lock()
+        native = cog.history.callback(cog, vc_ctx, 1, 0)
+        request = cog._set_history(vc_ctx, guild_id, 3, 5, expected=await config.text_history())
+    async with lock:
+        first = asyncio.create_task(native)
+        second = asyncio.create_task(request)
+        await asyncio.sleep(0)
+    await first
+    with pytest.raises(settings.SettingsError, match="바뀌었"):
+        await second
+    vc_ctx.send.assert_awaited_once()
+    await config.clear()
+
+
+async def test_server_unavailable_during_audience_disconnect(cog, vc_ctx, monkeypatch):
+    guild_id = vc_ctx.guild.id
+    cog.bot._connection._guilds[guild_id] = vc_ctx.guild
+
+    async def stop(_):
+        vc_ctx.guild.unavailable = True
+
+    monkeypatch.setattr(cog._sessions, "stop", stop)
+    with pytest.raises(settings.SettingsError, match="서버"):
+        await cog._set_audience(vc_ctx, guild_id, "participants", expected="owner")
+    assert await cog.config.guild_from_id(guild_id).audience() == "owner"
+    vc_ctx.send.assert_not_awaited()
+
+
 async def test_empty_allowlist_and_persistent_revoke(cog, vc_ctx, monkeypatch):
     prep = AsyncMock()
     monkeypatch.setattr(cog, "_services", prep)

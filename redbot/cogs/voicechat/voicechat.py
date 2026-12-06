@@ -23,6 +23,7 @@ from .budget_admin import budget_report, format_budget
 from .character_directory import CharacterDirectory
 from .consent_menu import NoticeView, open_menus
 from .names import name_report, spoken_names
+from .owner_assistant import OwnerAssistant
 from .services import MAX_TEXT_PAIRS, ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
 from .settings import (
@@ -131,6 +132,7 @@ class VoiceChat(commands.Cog):
         self._closing = False
         self._pending = {}
         self._text = TextMentions(self)
+        self._assistant = OwnerAssistant(self)
         self._sessions = SessionManager(
             self._is_allowed,
             _connect,
@@ -211,6 +213,7 @@ class VoiceChat(commands.Cog):
 
     async def cog_unload(self):
         self._closing = True
+        self._assistant.forget()
         if self._observers is not None:
             self._observers.discard(self._observe_policy)
         text_tasks = self._text.forget()
@@ -220,6 +223,7 @@ class VoiceChat(commands.Cog):
 
     async def _close_resources(self, text_tasks):
         try:
+            await self._assistant.drain()
             await asyncio.gather(*text_tasks, return_exceptions=True)
             await self._sessions.close()
         finally:
@@ -238,7 +242,8 @@ class VoiceChat(commands.Cog):
                     await asyncio.to_thread(self._budget.close)
 
     async def red_delete_data_for_user(self, *, user_id, **kwargs):
-        """요청자의 음성 동의를 회수하고 참여한 텍스트 문맥을 지운다."""
+        """요청자의 음성 동의, 텍스트 문맥과 설정 메뉴를 지운다."""
+        self._assistant.forget(user_id)
         tasks = self._text.forget(user_id=user_id)
         try:
             await _finish_before_cancellation(self._accounts.delete(user_id))
@@ -348,6 +353,24 @@ class VoiceChat(commands.Cog):
         if self._closing:
             raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
 
+    async def _check_server_change(self, ctx, guild_id, command, current, expected):
+        # 자연어 요청은 기존 명령과 같은 잠금 안에서 대상, 권한과 이전 값을 확인한다.
+        if expected is not None:
+            guild = self.bot.get_guild(guild_id)
+            if (
+                guild is None
+                or await self.bot.cog_disabled_in_guild(self, guild)
+                or self.bot.get_guild(guild_id) is not guild
+                or guild.unavailable
+                or not self.voicechat.is_enabled(guild)
+                or not command.is_enabled(guild)
+            ):
+                raise SettingsError("이 서버에서 설정을 변경할 수 없어요.")
+            if current != expected:
+                raise SettingsError("확인하는 동안 설정이 바뀌었어요. 현재 값을 보고 다시 요청해 주세요.")
+        await self._require_owner(ctx)
+        self._check_open()
+
     def _occupied_guilds(self):
         return self._pending.keys() | self._sessions.sessions.keys()
 
@@ -361,7 +384,10 @@ class VoiceChat(commands.Cog):
 
     @commands.group()
     async def voicechat(self, ctx):
-        """캐릭터 설정, 대화 허용 서버, 요청 한도와 음성 연결을 관리합니다."""
+        """캐릭터, 대화 허용 서버, 요청 한도와 음성 연결을 관리합니다.
+
+        봇 소유자는 DM에 '설정 도움말'을 보내거나 서버에서 봇을 멘션해 설정을 관리할 수 있습니다.
+        """
 
     @voicechat.command()
     async def consent(self, ctx):
@@ -378,22 +404,25 @@ class VoiceChat(commands.Cog):
         한도를 바꾸면 이 서버의 임시 텍스트 기록을 비우고 진행 중인 답변을 중단합니다.
         """
         await self._require_owner(ctx)
+        await ctx.send(await self._set_history(ctx, ctx.guild.id, minutes, pairs))
+
+    async def _set_history(self, ctx, guild_id, minutes, pairs, *, expected=None):
         update = minutes is not None or pairs is not None
         if update and not valid_history_limits(minutes, pairs):
-            return await ctx.send(
+            return (
                 f"시간(1~{MAX_TEXT_MINUTES}분)과 대화 수(0~{MAX_TEXT_PAIRS}쌍)를 함께 입력하세요. "
                 "0쌍이면 텍스트 기록을 끕니다."
             )
-        guild_id = ctx.guild.id
         setting = self.config.guild_from_id(guild_id).text_history
         async with setting.get_lock():
             current = await setting()
+            await self._check_server_change(ctx, guild_id, self.history, current, expected)
             changed = update and (minutes, pairs) != (current["minutes"], current["pairs"])
             if changed:
-                await self._require_owner(ctx)
-                self._check_open()
                 self._text.forget(guild_id)
-                await _finish_before_cancellation(setting.set({"minutes": minutes, "pairs": pairs}))
+                await _finish_before_cancellation(
+                    setting.set({"minutes": minutes, "pairs": pairs})
+                )
             else:
                 minutes, pairs = current["minutes"], current["pairs"]
         if pairs:
@@ -405,33 +434,33 @@ class VoiceChat(commands.Cog):
             status = f"이 서버의 텍스트 기록은 꺼져 있습니다({minutes}분, 0쌍). 현재 멘션에만 답합니다."
         if changed:
             status += " 이 서버의 기존 임시 텍스트 기록을 비웠습니다."
-        await ctx.send(status)
+        return status
 
     @voicechat.command(ignore_extra=False)
     @commands.is_owner()
     async def audience(self, ctx, guild_id: int, mode: str = None):
         """서버의 참여 범위를 조회하거나 owner 또는 participants로 바꿉니다."""
         await self._require_owner(ctx)
+        await ctx.send(await self._set_audience(ctx, guild_id, mode))
+
+    async def _set_audience(self, ctx, guild_id, mode, *, expected=None):
         if not 0 < guild_id < 2**64 or mode not in (None, "owner", "participants"):
-            return await ctx.send("서버 ID와 owner(오너만) 또는 participants(채널 참여자)를 입력하세요.")
+            return "서버 ID와 owner(오너만) 또는 participants(채널 참여자)를 입력하세요."
         setting = self.config.guild_from_id(guild_id).audience
         async with setting.get_lock():
-            self._check_open()
             current = await setting()
+            await self._check_server_change(ctx, guild_id, self.audience, current, expected)
             if mode is not None and mode != current:
                 self._cancel_start(guild_id)
                 try:
                     await _finish_before_cancellation(self._sessions.stop(guild_id))
                 except SessionError:
-                    return await ctx.send("수신을 차단했습니다. 연결을 해제한 뒤 설정을 다시 변경하세요.")
-                self._check_open()
-                await self._require_owner(ctx)
+                    return "수신을 차단했습니다. 연결을 해제한 뒤 설정을 다시 변경하세요."
+                await self._check_server_change(ctx, guild_id, self.audience, current, expected)
                 await _finish_before_cancellation(setting.set(mode))
                 current = mode
         scope = "채널 참여자" if current == "participants" else "봇 오너만"
-        await ctx.send(
-            f"서버 {guild_id}의 참여 범위는 {scope}입니다. 범위를 바꾸면 연결이 종료됩니다. " "다음 연결에서도 각자 직접 동의해야 합니다."
-        )
+        return f"서버 {guild_id}의 참여 범위는 {scope}입니다. 범위를 바꾸면 연결이 종료됩니다. 다음 연결에서도 각자 직접 동의해야 합니다."
 
     @voicechat.group(invoke_without_command=True, ignore_extra=False)
     @commands.is_owner()
@@ -528,29 +557,36 @@ class VoiceChat(commands.Cog):
                     f"DM에서는 서버 ID가 필요합니다. `{ctx.clean_prefix}voicechat allow <서버 ID>`로 입력하세요."
                 )
             guild_id = ctx.guild.id
-        if not 0 < guild_id < 2**64:
-            return await ctx.send("유효한 서버 ID를 입력하세요.")
-        async with self._permissions_lock:
-            self._check_open()
-
-            async def save_allowance():
-                await self.config.allowed_guilds.set(sorted(self._allowed | {guild_id}))
-                self._allowed.add(guild_id)
-
-            await _finish_before_cancellation(save_allowance())
-        await ctx.send(f"서버 {guild_id}에서 텍스트 멘션과 음성 대화를 허용했습니다.")
+        await ctx.send(await self._set_allowed(ctx, guild_id, True))
 
     @voicechat.command()
     @commands.is_owner()
     async def revoke(self, ctx, guild_id: int):
         """지정한 서버의 허용을 회수하고 텍스트 및 음성 대화를 종료합니다."""
         await self._require_owner(ctx)
+        await ctx.send(await self._set_allowed(ctx, guild_id, False))
+
+    async def _set_allowed(self, ctx, guild_id, allowed: bool, *, expected=None):
+        if not 0 < guild_id < 2**64:
+            return "유효한 서버 ID를 입력하세요."
+        if not isinstance(allowed, bool):
+            raise SettingsError("허용 여부를 선택하세요.")
         stopping = None
         saved = disconnected = False
         try:
             async with self._permissions_lock:
-                if self._closing:
-                    raise commands.CheckFailure("음성 대화 기능을 다시 불러오는 중입니다.")
+                command = self.allow if allowed else self.revoke
+                await self._check_server_change(
+                    ctx, guild_id, command, guild_id in self._allowed, expected
+                )
+                if allowed:
+
+                    async def save_allowance():
+                        await self.config.allowed_guilds.set(sorted(self._allowed | {guild_id}))
+                        self._allowed.add(guild_id)
+
+                    await _finish_before_cancellation(save_allowance())
+                    return f"서버 {guild_id}에서 텍스트 멘션과 음성 대화를 허용했습니다."
                 self._allowed.discard(guild_id)
                 self._text.forget(guild_id)
                 self._cancel_start(guild_id)
@@ -575,7 +611,7 @@ class VoiceChat(commands.Cog):
             message += " 허용 목록 저장에 실패했습니다. 재시작 전에 revoke를 다시 실행하세요."
         if not disconnected:
             message += " 음성 연결 해제에 실패했습니다. revoke로 해제를 다시 시도하세요."
-        await ctx.send(message)
+        return message
 
     def _spoken_names(self, guild, configured):
         return spoken_names(
@@ -758,7 +794,8 @@ class VoiceChat(commands.Cog):
 
     @commands.Cog.listener()
     async def on_unhandled_message(self, ctx):
-        await self._text.handle(ctx.message)
+        if not await self._assistant.handle(ctx):
+            await self._text.handle(ctx.message)
 
     @commands.Cog.listener("on_thread_join")
     @commands.Cog.listener("on_thread_remove")
@@ -878,5 +915,6 @@ class VoiceChat(commands.Cog):
 
     @commands.Cog.listener()
     async def on_disconnect(self):
+        self._assistant.forget()
         self._text.forget()
         await asyncio.gather(*(self._stop(guild_id) for guild_id in self._occupied_guilds()))
