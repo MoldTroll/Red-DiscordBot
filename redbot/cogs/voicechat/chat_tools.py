@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from . import lookup
-from .services import ServiceError, ToolCall
+from .services import MAX_TRANSCRIPT_CHARS, ServiceError, ToolCall
 
 
 @dataclass(frozen=True)
@@ -33,14 +33,18 @@ class ChatTool:
         }
 
 
-async def run_lookup(cog, guild, request, engine, character, can_send):
-    text, reference = await lookup.answer(cog, guild, request, engine, character, can_send)
+async def run_lookup(cog, guild, request, engine, character, can_send, *, progress=None):
+    text, reference = await lookup.answer(
+        cog, guild, request, engine, character, can_send, progress=progress
+    )
     # 외부 자료·링크·긴 마크다운은 일반 채팅 문맥에 다시 넣지 않는다.
     memory = "공개 자료를 요약했어." if text.startswith("**") else text.split(" [")[0]
     return ToolResult(text, memory, reference)
 
 
-async def lookup_tools(cog, guild, question, previous, engine, character, can_send):
+async def lookup_tools(
+    cog, guild, question, previous, engine, character, can_send, *, progress=None
+):
     if lookup.declined(question):
         return []
     game = lookup.game_for(question)
@@ -60,7 +64,9 @@ async def lookup_tools(cog, guild, question, previous, engine, character, can_se
                 or action not in choices
             ):
                 raise ServiceError("Invalid lookup operation.")
-            return await run_lookup(cog, guild, choices[action], engine, character, can_send)
+            return await run_lookup(
+                cog, guild, choices[action], engine, character, can_send, progress=progress
+            )
 
         offers.append(
             ChatTool(
@@ -109,7 +115,9 @@ async def lookup_tools(cog, guild, question, previous, engine, character, can_se
 _BUILDERS = (lookup_tools,)
 
 
-async def respond(cog, guild, turns, previous, engine, character, can_send, *, effort=None):
+async def respond(
+    cog, guild, turns, previous, engine, character, can_send, *, effort=None, progress=None
+):
     question = turns[-1].text
     if previous is None:
         # 다른 사람이 언급한 게임을 질문자의 게임으로 오해하지 않도록 직전 본인 발화만 쓴다.
@@ -118,7 +126,9 @@ async def respond(cog, guild, turns, previous, engine, character, can_send, *, e
             previous = game, None
     tools = {}
     for builder in _BUILDERS:
-        for tool in await builder(cog, guild, question, previous, engine, character, can_send):
+        for tool in await builder(
+            cog, guild, question, previous, engine, character, can_send, progress=progress
+        ):
             if tool.name in tools:
                 raise ServiceError("Duplicate chat tool.")
             tools[tool.name] = tool
@@ -127,9 +137,18 @@ async def respond(cog, guild, turns, previous, engine, character, can_send, *, e
         if refusal := lookup.refusal_for(question):
             return ToolResult(refusal, refusal)
         options["tools"] = [tool.specification() for tool in tools.values()]
+    if progress:
+        progress("choose" if tools else "respond")
     reply = await engine.respond(character, turns, can_send=can_send, **options)
     if not isinstance(reply, ToolCall):
-        return ToolResult(reply.text, reply.text)
-    if reply.name not in tools or not await can_send():
-        raise ServiceError("Chat tool is no longer permitted.")
+        memory = reply.text
+        if len(memory) > MAX_TRANSCRIPT_CHARS:
+            memory = memory[: MAX_TRANSCRIPT_CHARS - 1] + "…"
+        return ToolResult(reply.text, memory)
+    if reply.name not in tools:
+        raise ServiceError("Invalid chat tool.")
+    if not await can_send():
+        raise ServiceError("Chat tool is no longer permitted.", code="permission")
+    if progress:
+        progress("tool")
     return await tools[reply.name].execute(reply.arguments)

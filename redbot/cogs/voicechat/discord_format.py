@@ -56,16 +56,22 @@ def section(heading: str, points: list[str], *, link: str | None = None) -> str:
     title = f"**{_plain(heading, 60)}**"
     if link:
         title += f" · {link}"
-    return "\n".join([title, *("- " + _plain(point, 160) for point in points)])
+    return "\n".join([title, *("- " + _plain(point, 240) for point in points)])
 
 
 def compose(blocks: list[str]) -> str:
     message = ""
     for block in blocks:
-        combined = (message + "\n\n" + block).strip()
-        # 출처나 조건이 잘리지 않도록 한 묶음씩 추가한다.
-        if len(combined.encode("utf-16-le")) // 2 <= MAX_MESSAGE:
-            message = combined
+        # 제목·출처와 첫 항목은 함께 두고, 넘치는 뒷부분만 항목 단위로 덜어낸다.
+        lines = block.split("\n")
+        while lines:
+            combined = (message + "\n\n" + "\n".join(lines)).strip()
+            if len(combined.encode("utf-16-le")) // 2 <= MAX_MESSAGE:
+                message = combined
+                break
+            if len(lines) <= 2:
+                break
+            lines.pop()
     if not message:
         raise ServiceError("게시문에 표시할 수 있는 항목이 없습니다.")
     return message

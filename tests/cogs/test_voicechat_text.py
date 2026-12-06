@@ -11,7 +11,7 @@ import pytest
 
 from redbot.cogs import voicechat
 from redbot.core import data_manager
-from redbot.cogs.voicechat import lookup, services, settings
+from redbot.cogs.voicechat import chat_tools, lookup, services, settings, text
 from redbot.cogs.voicechat.official import Source
 from redbot.cogs.voicechat.services import MAX_TRANSCRIPT_CHARS, Reply
 
@@ -31,6 +31,8 @@ def sent_texts(call):
 
 @pytest.fixture
 async def chat(red, empty_guild, monkeypatch, tmp_path):
+    # 기존 시나리오는 즉답 경로를 사용한다. 진행 표시는 별도 테스트에서 기다린다.
+    monkeypatch.setattr(text, "PROGRESS_DELAY", 60)
     monkeypatch.setattr(data_manager, "config_file", tmp_path / "config.json")
     monkeypatch.setattr(data_manager, "_instance_name", "red-test")
     red.owner_ids.add(7)
@@ -155,7 +157,7 @@ async def test_explicit_chat_effort_is_model_bound_and_not_billed_as_lookup(chat
         body = chat.request.await_args.kwargs["json"]
         assert body["model"] == model
         assert body.get("reasoning") == ({"effort": effort} if effort is not None else None)
-        assert body["max_output_tokens"] == (4096 if effort == "high" else 200)
+        assert body["max_output_tokens"] == 4096
         assert len(reserve.call_args.args) == 3
         assert reserve.call_args.args[2] == body["max_output_tokens"]
 
@@ -314,7 +316,13 @@ async def test_voice_trigger_and_text_mention_compete_for_last_request(chat, mon
     )
     await asyncio.wait_for(cog._sessions.sessions[guild.id].queue.join(), 5)
     chat.request.assert_awaited_once()
-    assert handle.play_wav.await_count + chat.channel.send.await_count == 1
+    chat.channel.send.assert_awaited_once()
+    answer = chat.channel.send.await_args.args[0]
+    if handle.play_wav.await_count:
+        handle.play_wav.assert_awaited_once()
+        assert answer.startswith("-# ⚠️")
+    else:
+        assert answer == REPLY.text
     totals = cog._budget.report()["totals"]
     assert (
         totals["requests"],
@@ -542,6 +550,7 @@ async def test_only_delivered_conversation_in_same_channel_or_thread_is_recalled
         "locked",
         "archived",
         "nonmember_private_thread",
+        "private_thread_timeout",
         "uncached",
     ],
 )
@@ -563,6 +572,9 @@ async def test_red_policy_and_discord_permissions_precede_paid_request(chat, cas
         channel.is_private.return_value = True
         channel.me = None
         channel.fetch_member.side_effect = discord.NotFound(MagicMock(status=404), "미가입")
+    elif case == "private_thread_timeout":
+        channel.is_private.return_value = True
+        channel.fetch_member.side_effect = TimeoutError
     elif case == "uncached":
         guild.get_channel_or_thread.side_effect = lambda _: None
     else:
@@ -1195,6 +1207,198 @@ async def test_dynamic_command_and_third_party_listener_without_voicechat(
         await bot.remove_cog(kind)
 
 
+@pytest.fixture
+async def live_progress(chat, monkeypatch):
+    monkeypatch.setattr(text, "PROGRESS_DELAY", 0)
+    monkeypatch.setattr(text, "PROGRESS_INTERVAL", 0)
+    await chat.cog.allow.callback(chat.cog, chat.owner, chat.guild.id)
+    posted = MagicMock(spec=discord.Message)
+    posted.edit.return_value = posted
+    accepted = asyncio.Event()
+
+    async def send(*args, **kwargs):
+        accepted.set()
+        return posted
+
+    chat.channel.send.side_effect = send
+    return posted, accepted
+
+
+@pytest.mark.parametrize(
+    ("path", "question", "stages"),
+    [
+        ("respond", "마라우돈 탱커 공략 인터넷으로 찾아줘", ("tool", "search", "summarize")),
+        ("run_lookup", "최근 롤 패치노트 알려줘", ("official", "summarize")),
+    ],
+)
+async def test_mention_edits_one_silent_message_through_each_stage(
+    chat, live_progress, monkeypatch, path, question, stages
+):
+    posted, accepted = live_progress
+    updates = asyncio.Queue()
+
+    async def edit(*, content, **kwargs):
+        updates.put_nowait(content)
+        return posted
+
+    async def answer(*args, progress, **kwargs):
+        progress("respond")
+        await accepted.wait()
+        for stage in stages:
+            progress(stage)
+            line = await updates.get()
+            assert line.startswith("-# ") and "\n" not in line
+            if stage == "tool":
+                assert "🔨" in line or "🛠" in line
+            if stage in ("search", "official"):
+                assert "🔎" in line or "🔍" in line
+        return chat_tools.ToolResult(REPLY.text, "답변 기록")
+
+    posted.edit.side_effect = edit
+    monkeypatch.setattr(chat_tools, path, answer)
+    await asyncio.wait_for(chat.cog._text.handle(chat.message(f"{MENTION} {question}")), 3)
+    chat.channel.send.assert_awaited_once()
+    initial = chat.channel.send.await_args
+    assert initial.args[0].startswith("-# ") and "\n" not in initial.args[0]
+    assert initial.kwargs["silent"] is True
+    assert posted.edit.await_args.kwargs["content"] == REPLY.text
+    for call in (initial, *posted.edit.await_args_list):
+        assert (
+            call.kwargs["allowed_mentions"].to_dict() == discord.AllowedMentions.none().to_dict()
+        )
+    posted.delete.assert_not_awaited()
+    room = chat.cog._text.channels[(chat.guild.id, chat.channel.id)]
+    assert len(room.history) == 1
+    assert room.history[0][1][1].text == "답변 기록"
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_final_answer_survives_slow_or_failed_progress_edit(
+    chat, live_progress, monkeypatch, failure
+):
+    posted, accepted = live_progress
+    editing, ready, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    completed = []
+
+    async def edit(*, content, **kwargs):
+        if content.startswith("-# "):
+            editing.set()
+            await release.wait()
+            if failure:
+                raise discord.HTTPException(MagicMock(status=503), "일시적인 오류")
+        completed.append(content)
+        return posted
+
+    async def answer(*args, progress, **kwargs):
+        progress("respond")
+        await accepted.wait()
+        progress("tool")
+        await editing.wait()
+        progress("summarize")
+        ready.set()
+        return chat_tools.ToolResult(REPLY.text, REPLY.text)
+
+    posted.edit.side_effect = edit
+    monkeypatch.setattr(chat_tools, "respond", answer)
+    request = asyncio.create_task(chat.cog._text.handle(chat.message(f"{MENTION} 질문")))
+    try:
+        await asyncio.wait_for(ready.wait(), 3)
+        assert not request.done()
+    finally:
+        release.set()
+        await asyncio.wait_for(request, 3)
+    chat.channel.send.assert_awaited_once()
+    assert posted.edit.await_count == 2
+    assert completed[-1] == REPLY.text
+    posted.delete.assert_not_awaited()
+    room = chat.cog._text.channels[(chat.guild.id, chat.channel.id)]
+    assert room.history[0][1][1].text == REPLY.text
+
+
+async def test_failed_mention_replaces_progress_without_exposing_error(
+    chat, live_progress, caplog, monkeypatch
+):
+    posted, accepted = live_progress
+
+    async def fail(*args, progress, **kwargs):
+        progress("respond")
+        await accepted.wait()
+        raise services.ServiceError("원격 오류 본문", code="output_limit")
+
+    monkeypatch.setattr(chat_tools, "respond", fail)
+    await asyncio.wait_for(chat.cog._text.handle(chat.message(f"{MENTION} 테스트 질문")), 3)
+    chat.channel.send.assert_awaited_once()
+    warning = posted.edit.await_args.kwargs["content"]
+    assert warning.startswith("-# ⚠️")
+    assert "출력 한도" in warning and "output_limit" in caplog.text
+    assert "원격 오류 본문" not in warning + caplog.text
+    assert "테스트 질문" not in warning + caplog.text
+    posted.delete.assert_not_awaited()
+    assert not chat.cog._text.channels and not chat.cog._text._active
+
+
+@pytest.mark.parametrize("stage", ["before_edit", "during_edit", "edit_failure"])
+async def test_progress_deleted_on_access_loss_or_final_edit_failure(
+    chat, live_progress, monkeypatch, stage
+):
+    posted, accepted = live_progress
+    perms = chat.channel.permissions_for.return_value
+
+    async def answer(*args, progress, **kwargs):
+        progress("respond")
+        await accepted.wait()
+        if stage == "before_edit":
+            perms.view_channel = False
+        return chat_tools.ToolResult(REPLY.text, REPLY.text)
+
+    async def edit(*, content, **kwargs):
+        if content == REPLY.text:
+            if stage == "edit_failure":
+                raise discord.Forbidden(MagicMock(), "수정 실패")
+            perms.view_channel = False
+        return posted
+
+    posted.edit.side_effect = edit
+    monkeypatch.setattr(chat_tools, "respond", answer)
+    await asyncio.wait_for(chat.cog._text.handle(chat.message(f"{MENTION} 질문")), 3)
+    chat.channel.send.assert_awaited_once()
+    edits = [call.kwargs["content"] for call in posted.edit.await_args_list]
+    assert edits.count(REPLY.text) == int(stage != "before_edit")
+    posted.delete.assert_awaited_once_with()
+    assert not chat.cog._text.channels and not chat.cog._text._active
+
+
+async def test_revocation_cleans_up_late_progress_post(chat, live_progress, monkeypatch):
+    posted, accepted = live_progress
+    release = asyncio.Event()
+
+    async def send(*args, **kwargs):
+        accepted.set()
+        await release.wait()
+        return posted
+
+    async def answer(*args, progress, **kwargs):
+        progress("respond")
+        await release.wait()
+        return chat_tools.ToolResult(REPLY.text, REPLY.text)
+
+    chat.channel.send.side_effect = send
+    monkeypatch.setattr(chat_tools, "respond", answer)
+    mentions = chat.cog._text
+    request = asyncio.create_task(mentions.handle(chat.message(f"{MENTION} 전송 중")))
+    try:
+        await asyncio.wait_for(accepted.wait(), 3)
+        mentions.forget(chat.guild.id, channel_id=chat.channel.id)
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+        await asyncio.wait_for(request, 3)
+    chat.channel.send.assert_awaited_once()
+    posted.edit.assert_not_awaited()
+    posted.delete.assert_awaited_once_with()
+    assert not mentions.channels and not mentions._active
+
+
 @pytest.mark.parametrize("status", [discord.Forbidden, discord.NotFound])
 async def test_discord_send_failure_spends_reservation_and_does_not_seed_history(chat, status):
     cog = chat.cog
@@ -1593,7 +1797,10 @@ async def test_model_cannot_supply_a_url_or_call_disabled_search(chat, call):
     chat.request.assert_awaited_once()
     assert [t["name"] for t in chat.request.await_args.kwargs["json"]["tools"]] == ["game_news"]
     cog._text.news.lookup.assert_not_awaited()
-    chat.channel.send.assert_not_awaited()
+    chat.channel.send.assert_awaited_once()
+    warning = chat.channel.send.await_args.args[0]
+    assert warning.startswith("-# ⚠️") and "https://" not in warning
+    assert not cog._text.channels
     assert (await cog.config.guild_from_id(chat.guild.id).lookup_usage())[1] == 0
 
 

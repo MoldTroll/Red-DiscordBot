@@ -218,13 +218,13 @@ async def _claim(cog, guild, req, can_send):
         if used >= settings["daily"]:
             return None, "이 서버에서 오늘 조회할 수 있는 횟수를 다 썼어."
         if not await can_send():
-            raise ServiceError("Lookup is no longer permitted.")
+            raise ServiceError("Lookup is no longer permitted.", code="permission")
         # 외부 조회를 시작할 때 차감한다. 실패나 설정 변경으로 횟수 제한을 우회할 수 없다.
         await _finish_before_cancellation(config.lookup_usage.set([today, used + 1]))
         return settings, None
 
 
-async def answer(cog, guild, req, engine, character, can_send):
+async def answer(cog, guild, req, engine, character, can_send, *, progress=None):
     if not req.query:
         return "검색할 말을 같이 적어 줘.", None
     if refusal := refusal_for(req.query):
@@ -236,7 +236,9 @@ async def answer(cog, guild, req, engine, character, can_send):
                 return message, None
             options = dict(model=settings["model"], effort=settings["effort"], can_send=can_send)
             if not await can_send():
-                raise ServiceError("Lookup is no longer permitted.")
+                raise ServiceError("Lookup is no longer permitted.", code="permission")
+            if progress:
+                progress("official" if req.game else "search")
             if req.game:
                 sources = await cog._text.news.lookup(
                     req.game, req.query, previous_url=req.previous_url
@@ -247,11 +249,21 @@ async def answer(cog, guild, req, engine, character, can_send):
                 sources = openai_sources(await engine.search_web(req.query, **options))
             if not sources:
                 return "지금은 출처를 확인할 수 없어서 내용을 정리하기 어려워.", None
+            if progress:
+                progress("summarize")
             result = await summarize(
                 engine, character, cog.directory, req.query, sources, **options
             )
             return result, (req.game, sources[0].url) if req.game else None
     except (ServiceError, ValueError, TimeoutError, OSError, aiohttp.ClientError) as exc:
+        # 모델이 응답을 끝내지 못한 경우에도 일반 멘션과 같은 실패 안내를 사용한다.
+        if isinstance(exc, ServiceError) and exc.code not in {
+            "service",
+            "api_http",
+            "rate_limit",
+            "budget",
+        }:
+            raise
         # 외부 응답과 검색어는 로그에 남기지 않고 조치 가능한 오류만 구별한다.
         status = re.fullmatch(r"Service returned HTTP ([0-9]{3})\.", str(exc))
         log.warning("캐릭터 정보 조회 실패 (%s)", status[1] if status else type(exc).__name__)

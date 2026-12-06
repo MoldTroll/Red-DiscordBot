@@ -123,6 +123,25 @@ def test_no_evidence_and_length_overflow_preserve_whole_citations():
     assert output.endswith("😺" * 150)
 
 
+def test_detailed_guide_keeps_eight_points_from_one_source():
+    points = [f"단계 {i}에서 " + "가" * 170 for i in range(8)]
+    link = discord_format.citation(URL)
+    output = summary._render({"sections": [section(points=points)]}, [link])
+    assert link in output
+    assert output.splitlines()[1:] == ["- " + point for point in points]
+
+
+def test_long_first_section_keeps_as_many_whole_points_as_fit():
+    link = discord_format.citation(URL)
+    points = [f"단계 {i}에서 " + "😺" * 170 for i in range(8)]
+    output = summary._render({"sections": [section(points=points)]}, [link])
+    assert link in output
+    assert len(output.encode("utf-16-le")) // 2 <= discord_format.MAX_MESSAGE
+    kept = output.splitlines()[1:]
+    assert 3 < len(kept) < len(points)
+    assert kept == ["- " + point for point in points[: len(kept)]]
+
+
 def test_discord_sections_without_sources_need_no_model_or_lookup():
     part = discord_format.section("상태", ["첫 항목", "둘째 항목"])
     assert discord_format.compose([part]) == "**상태**\n- 첫 항목\n- 둘째 항목"

@@ -38,6 +38,22 @@ def test_chat_is_not_a_search_request():
     assert lookup.route("롤 패치 검색하지 말고 얘기만 하자") is None
 
 
+async def test_game_guide_without_search_consent_keeps_full_reply_but_bounds_history():
+    question = "와우 던전 탱커 공략 알려줘"
+    assert lookup.route(question) is None
+    turns = [services.Turn("A", "12:00", question)]
+    full = "전투를 시작하기 전에 파티가 모였는지 확인해.\n" * 25
+    engine = Mock(respond=AsyncMock(return_value=services.Reply(full, "neutral")))
+    stages = []
+    result = await chat_tools.respond(
+        Mock(), 7, turns, None, engine, "성격", AsyncMock(return_value=True), progress=stages.append
+    )
+    assert stages == ["respond"]
+    assert "tools" not in engine.respond.await_args.kwargs
+    assert result.text == full
+    assert result.memory == full[: services.MAX_TRANSCRIPT_CHARS - 1] + "…"
+
+
 async def test_new_registered_tool_still_checks_permission_after_selection(monkeypatch):
     run = AsyncMock(return_value=chat_tools.ToolResult("결과", "응답"))
     tool = chat_tools.ChatTool("example", "예시", {"type": "object"}, run)
@@ -45,10 +61,14 @@ async def test_new_registered_tool_still_checks_permission_after_selection(monke
     monkeypatch.setattr(chat_tools, "_BUILDERS", (builder,))
     engine = Mock(respond=AsyncMock(return_value=services.ToolCall("example", {})))
     args = (Mock(), 7, [services.Turn("A", "12:00", "예시 보여줘")], None, engine, "성격")
+    stages = []
     with pytest.raises(services.ServiceError):
-        await chat_tools.respond(*args, AsyncMock(return_value=False))
+        await chat_tools.respond(*args, AsyncMock(return_value=False), progress=stages.append)
+    assert stages == ["choose"]
     run.assert_not_awaited()
-    result = await chat_tools.respond(*args, AsyncMock(return_value=True))
+    stages.clear()
+    result = await chat_tools.respond(*args, AsyncMock(return_value=True), progress=stages.append)
+    assert stages == ["choose", "tool"]
     assert result.text == "결과"
     assert engine.respond.await_args.kwargs["tools"] == [tool.specification()]
     run.assert_awaited_once_with({})
@@ -108,6 +128,65 @@ def search_response():
             },
         ],
     }
+
+
+async def test_progress_follows_selected_game_tool_through_lookup(monkeypatch):
+    settings = lookup.DEFAULT_LOOKUP
+    monkeypatch.setattr(lookup, "read_lookup", AsyncMock(return_value=settings))
+    monkeypatch.setattr(lookup, "_claim", AsyncMock(return_value=(settings, None)))
+    monkeypatch.setattr(lookup, "summarize", AsyncMock(return_value="**패치**"))
+    cog = Mock()
+    source = Source("소식", "https://example.org/notice", "변경")
+    cog._text.news.lookup = AsyncMock(return_value=[source])
+    engine = Mock(
+        respond=AsyncMock(return_value=services.ToolCall("game_news", {"action": "patch"}))
+    )
+    stages = []
+    result = await chat_tools.respond(
+        cog,
+        7,
+        [services.Turn("A", "12:00", "롤 요즘 뭐 바뀐 거 있어?")],
+        None,
+        engine,
+        "성격",
+        AsyncMock(return_value=True),
+        progress=stages.append,
+    )
+    assert stages == ["choose", "tool", "official", "summarize"]
+    assert result == chat_tools.ToolResult("**패치**", "공개 자료를 요약했어.", ("lol", source.url))
+
+
+async def test_direct_search_reports_only_stages_that_started(monkeypatch):
+    settings = {**lookup.DEFAULT_LOOKUP, "web": True}
+    claim = AsyncMock(return_value=(None, "여기선 웹 검색이 꺼져 있어."))
+    monkeypatch.setattr(lookup, "_claim", claim)
+    monkeypatch.setattr(lookup, "summarize", AsyncMock(return_value="**공연**"))
+    engine = Mock(search_web=AsyncMock(return_value={}))
+    args = Mock(), 7, lookup.Request(None, "공연"), engine, "성격", AsyncMock(return_value=True)
+    stages = []
+    await chat_tools.run_lookup(*args, progress=stages.append)
+    assert not stages
+    engine.search_web.assert_not_awaited()
+    claim.return_value = settings, None
+    await chat_tools.run_lookup(*args, progress=stages.append)
+    assert stages == ["search"]
+    stages.clear()
+    engine.search_web.return_value = search_response()
+    await chat_tools.run_lookup(*args, progress=stages.append)
+    assert stages == ["search", "summarize"]
+
+
+@pytest.mark.parametrize("code", ["permission", "output_limit"])
+async def test_lookup_preserves_permission_and_output_errors_for_mention_handler(
+    monkeypatch, code
+):
+    settings = {**lookup.DEFAULT_LOOKUP, "web": True}
+    monkeypatch.setattr(lookup, "_claim", AsyncMock(return_value=(settings, None)))
+    engine = Mock(search_web=AsyncMock(side_effect=services.ServiceError(code=code)))
+    args = Mock(), 7, lookup.Request(None, "공연"), engine, "성격", AsyncMock(return_value=True)
+    with pytest.raises(services.ServiceError) as exc:
+        await chat_tools.run_lookup(*args)
+    assert exc.value.code == code
 
 
 async def test_web_only_sends_query_then_summary_uses_selected_model(monkeypatch):

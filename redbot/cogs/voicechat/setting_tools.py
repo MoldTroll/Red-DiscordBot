@@ -19,7 +19,7 @@ from .admin_settings import (
     read_setting,
     write_setting,
 )
-from .services import CHAT_REASONING_TOKENS, LOOKUP_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS
+from .services import CHAT_OUTPUT_TOKENS, LOOKUP_OUTPUT_TOKENS
 from .settings import SettingsError
 from .text import valid_history_limits
 
@@ -64,8 +64,8 @@ _CHAT_SCOPE = (
 )
 _CHAT_COST = (
     "추론 수준을 높이면 응답 시간과 비용이 늘 수 있어요. "
-    f"추론을 포함한 출력 한도는 기본값·none일 때 {MAX_OUTPUT_TOKENS:,}토큰, "
-    f"low~max를 지정하면 {CHAT_REASONING_TOKENS:,}토큰이에요."
+    f"일반 채팅 한 건의 출력 한도는 추론을 포함해 {CHAT_OUTPUT_TOKENS:,}토큰이며 "
+    "추론 수준을 바꿔도 한도는 같아요."
 )
 
 

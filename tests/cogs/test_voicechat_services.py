@@ -329,10 +329,12 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
         assert body["service_tier"] == "default"
         assert body["store"] is False
         assert "tools" not in body and "tool_choice" not in body
-        assert body["max_output_tokens"] == services.MAX_OUTPUT_TOKENS
+        assert body["max_output_tokens"] == services.CHAT_OUTPUT_TOKENS
         assert "캐릭터 설정 예시" in body["instructions"]
         assert "'캐릭터'는 당신" in body["instructions"]
         assert "맞장구" in body["instructions"]
+        assert "질문의 깊이" in body["instructions"]
+        assert "160자" not in body["instructions"]
         assert "매번 질문을 붙이지" in body["instructions"]
         assert "전사" not in body["instructions"]
         assert json.loads(body["input"]) == [
@@ -354,7 +356,7 @@ async def test_character_engine_submits_one_bounded_text_request(monkeypatch):
     assert called == [("POST", "/v1/responses")]
     budget.reserve.assert_called_once()
     model, max_input, max_output = budget.reserve.call_args.args
-    assert model == "test-model" and max_input >= 87 and max_output == services.MAX_OUTPUT_TOKENS
+    assert model == "test-model" and max_input >= 87 and max_output == services.CHAT_OUTPUT_TOKENS
     budget.finish.assert_called_once_with(
         budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32, True, None
     )
@@ -391,7 +393,8 @@ async def test_character_chooses_reply_or_function_in_one_turn(monkeypatch, uses
     body = request.await_args.kwargs["json"]
     assert body["tools"] == [NEWS_TOOL] and body["tool_choice"] == "auto"
     assert body["parallel_tool_calls"] is False
-    assert body["model"] == "test-model" and body["max_output_tokens"] == 200
+    assert body["model"] == "test-model"
+    assert body["max_output_tokens"] == services.CHAT_OUTPUT_TOKENS
     assert "reasoning" not in body
     assert body["text"]["format"]["name"] == "character_reply"
     assert "공식 공지 도구" in body["instructions"]
@@ -547,6 +550,7 @@ async def test_owner_setting_sends_only_approved_question_with_guard(
     for private in ("이전 성격", "이전 화자", "이전 발화", "test-secret"):
         assert private not in json.dumps(payload, ensure_ascii=False)
     spec = payload["text"]["format"]
+    assert payload["max_output_tokens"] == budget.reserve.call_args.args[2] == 200
     assert spec["name"] == "owner_setting" and spec["strict"] is True
     assert spec["schema"]["additionalProperties"] is False
     assert set(spec["schema"]["properties"]) == {"key", "value"}
@@ -630,6 +634,8 @@ async def test_voice_decision_uses_one_shared_budget_request(tmp_path, monkeypat
         assert payload["store"] is False
         assert payload["text"]["format"]["strict"] is True
         assert payload["text"]["format"]["name"] == "voice_decision"
+        assert payload["max_output_tokens"] == 200
+        assert "160자" in payload["instructions"]
         assert "가람" not in payload["instructions"]
         assert "매번 질문을 붙이지" not in payload["instructions"]
         context = json.loads(payload["input"])
@@ -659,6 +665,7 @@ async def test_voice_decision_uses_one_shared_budget_request(tmp_path, monkeypat
         {"reply": "", "end": False},
         {"reply": {"text": " ", "tone": "neutral"}, "end": False},
         {"reply": {"text": "안녕", "tone": "unknown"}, "end": False},
+        {"reply": {"text": "가" * 161, "tone": "neutral"}, "end": False},
         {"text": "안녕", "tone": "happy"},
     ],
 )
@@ -698,17 +705,70 @@ async def test_voice_requires_current_participant_and_dispatch_permission(monkey
 
 
 @pytest.mark.parametrize(
-    "result",
+    ("text", "expected"),
     [
-        model_response({"text": "안녕", "tone": "unknown"}),
-        model_response({"text": "안" * (services.MAX_REPLY_CHARS + 1), "tone": "happy"}),
-        model_response({"text": "Hello world", "tone": "neutral"}),
-        model_response({}, status="incomplete"),
-        model_response({}, part_type="refusal"),
-        {"status": "completed", "output": []},
+        ("가" * 161, "가" * 161),
+        ("가" * 1900, "가" * 1900),
+        ("가" * 1901, "가" * 1899 + "…"),
+        ("가" * 1800 + ". " + "나" * 120, "가" * 1800 + ".…"),
+        ("설명" + "🌙" * 950, "설명" + "🌙" * 948 + "…"),
+        ("설명" * 1000 + "\n```python\nx = 1\n```", services._TASK_REFUSAL.text),
+    ],
+    ids=["long", "boundary", "trimmed", "sentence", "emoji", "code_after_limit"],
+)
+async def test_chat_fits_one_message_without_repeating_the_request(monkeypatch, text, expected):
+    response = model_response({"text": text, "tone": "neutral"})
+    request = AsyncMock(return_value=json.dumps(response).encode())
+    monkeypatch.setattr(services, "_request", request)
+    budget = Mock()
+    engine = CharacterEngine(None, "mock", "test-model", budget=budget)
+    reply = await engine.respond("캐릭터", [Turn("나", "12:00", "게임 규칙 좀 설명해줘")])
+    assert reply.text == expected
+    assert len(reply.text.encode("utf-16-le")) <= services.MAX_CHAT_UNITS * 2
+    request.assert_awaited_once()
+    budget.reserve.assert_called_once()
+    budget.finish.assert_called_once()
+
+
+@pytest.mark.parametrize(("status", "code"), [(429, "rate_limit"), (503, "api_http")])
+async def test_chat_http_error_never_exposes_body_or_retries(monkeypatch, status, code):
+    async def handler(request):
+        return web.Response(status=status, text="민감한 내용")
+
+    async with local_service(handler) as (url, session):
+        monkeypatch.setattr(services, "_RESPONSES_URL", url / "v1" / "responses")
+        budget = Mock()
+        engine = CharacterEngine(session, "mock", "test-model", budget=budget)
+        with pytest.raises(ServiceError) as failure:
+            await engine.respond("캐릭터", [Turn("나", "12:00", "안녕")])
+    assert failure.value.code == code
+    assert "민감한 내용" not in str(failure.value)
+    budget.reserve.assert_called_once()
+    budget.finish.assert_called_once()
+
+
+def test_error_codes_cannot_include_external_text():
+    assert ServiceError("민감한 내용").code == "service"
+    assert ServiceError("민감한 내용", code="민감한 내용").code == "service"
+
+
+@pytest.mark.parametrize(
+    ("result", "code"),
+    [
+        (model_response({"text": "안녕", "tone": "unknown"}), "invalid_reply"),
+        (model_response({"text": "한글\ud800", "tone": "happy"}), "invalid_reply"),
+        (model_response({"text": "Hello world", "tone": "neutral"}), "language"),
+        (model_response({}, status="incomplete"), "incomplete"),
+        ({"status": "incomplete", "incomplete_details": {"reason": "민감한 내용"}}, "incomplete"),
+        (
+            {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}},
+            "output_limit",
+        ),
+        (model_response({}, part_type="refusal"), "refusal"),
+        ({"status": "completed", "output": []}, "invalid_response"),
     ],
 )
-async def test_invalid_model_output_fails_without_retry(monkeypatch, result):
+async def test_invalid_model_output_fails_without_retry(monkeypatch, result, code):
     called = []
 
     async def handler(request):
@@ -719,8 +779,10 @@ async def test_invalid_model_output_fails_without_retry(monkeypatch, result):
         monkeypatch.setattr(services, "_RESPONSES_URL", url / "v1" / "responses")
         budget = Mock()
         engine = CharacterEngine(session, "key", "test-model", budget=budget)
-        with pytest.raises(ServiceError):
+        with pytest.raises(ServiceError) as failure:
             await engine.respond("테스트 설정", [Turn("A", "12:00", "안녕")])
+        assert failure.value.code == code
+        assert "민감한 내용" not in str(failure.value)
     assert called == ["/v1/responses"]
     budget.finish.assert_called_once_with(
         budget.reserve.return_value, "test-model-2026-01-01", 87, 15, 32, True, None
@@ -765,11 +827,13 @@ async def test_denial_or_invalid_input_never_sends(monkeypatch):
     with pytest.raises(ServiceError):
         await CharacterEngine(None, "key", "model").respond("캐릭터", turns)
     budget.reserve.side_effect = services.BudgetError("월 한도 초과")
-    with pytest.raises(ServiceError, match="월 한도"):
+    with pytest.raises(ServiceError, match="월 한도") as failure:
         await engine.respond("캐릭터", turns)
+    assert failure.value.code == "budget"
     budget.reserve.side_effect = None
-    with pytest.raises(ServiceError):
+    with pytest.raises(ServiceError) as failure:
         await engine.respond("캐릭터", turns, can_send=AsyncMock(return_value=False))
+    assert failure.value.code == "permission"
     budget.release.assert_called_once_with(budget.reserve.return_value)
     budget.finish.assert_not_called()
     request.assert_not_awaited()
