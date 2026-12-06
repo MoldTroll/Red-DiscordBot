@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from redbot.cogs.voicechat import summary
+from redbot.cogs.voicechat import discord_format, summary
 from redbot.cogs.voicechat.services import ServiceError
 from redbot.cogs.voicechat.settings import SettingsError
 
@@ -74,11 +74,11 @@ def test_credential_and_linked_files_are_never_used_as_policy(tmp_path):
     ],
 )
 def test_unsafe_sources_are_not_cited(url):
-    assert summary._citation(url) is None
+    assert discord_format.citation(url) is None
 
 
 def test_citations_preserve_path_and_escape_model_formatting():
-    link = summary._citation("https://example.org/news(foo)?a=1&b=2")
+    link = discord_format.citation("https://example.org/news(foo)?a=1&b=2")
     assert link == "[example.org](<https://example.org/news%28foo%29?a=1&b=2>)"
     result = {"sections": [section(points=["**소식**\n@everyone <@123>"])]}
     message = summary._render(result, [link])
@@ -89,9 +89,9 @@ def test_citations_preserve_path_and_escape_model_formatting():
 
 def test_only_publisher_articles_get_the_official_label():
     url = "https://www.leagueoflegends.com/ko-kr/news/game-updates/patch-26-23-notes/"
-    assert "라이엇 공식 공지" in summary._citation(url)
-    assert "공식 공지" not in summary._citation("https://mabinogimobile.nexon.com/Board/123")
-    assert "공식 공지" not in summary._citation(URL.replace(".com/", ".com.example.org/"))
+    assert "라이엇 공식 공지" in discord_format.citation(url)
+    assert "공식 공지" not in discord_format.citation("https://mabinogimobile.nexon.com/Board/123")
+    assert "공식 공지" not in discord_format.citation(URL.replace(".com/", ".com.example.org/"))
 
 
 @pytest.mark.parametrize(
@@ -109,11 +109,11 @@ def test_only_publisher_articles_get_the_official_label():
 )
 def test_model_cannot_invent_source_or_publish_links_and_code(sections):
     with pytest.raises(ServiceError):
-        summary._render({"sections": sections}, [summary._citation(URL)])
+        summary._render({"sections": sections}, [discord_format.citation(URL)])
 
 
 def test_no_evidence_and_length_overflow_preserve_whole_citations():
-    links = [summary._citation(f"https://example.org/{n}/" + "a" * 500) for n in range(3)]
+    links = [discord_format.citation(f"https://example.org/{n}/" + "a" * 500) for n in range(3)]
     empty = summary._render({"sections": []}, links)
     assert "확인할 수 없었어" in empty and links[0] in empty
     result = {"sections": [section(n, points=["😺" * 150] * 3) for n in (1, 2, 3)]}
@@ -121,3 +121,8 @@ def test_no_evidence_and_length_overflow_preserve_whole_citations():
     assert len(output.encode("utf-16-le")) // 2 <= 1900
     assert links[0] in output and links[1] not in output
     assert output.endswith("😺" * 150)
+
+
+def test_discord_sections_without_sources_need_no_model_or_lookup():
+    part = discord_format.section("상태", ["첫 항목", "둘째 항목"])
+    assert discord_format.compose([part]) == "**상태**\n- 첫 항목\n- 둘째 항목"
