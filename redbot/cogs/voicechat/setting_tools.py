@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import discord
 
+from . import output_limits
 from .admin_instance import inspect_instance, write_instance
 from .admin_intents import Intent
 from .admin_settings import (
@@ -19,7 +20,6 @@ from .admin_settings import (
     read_setting,
     write_setting,
 )
-from .services import CHAT_OUTPUT_TOKENS, LOOKUP_OUTPUT_TOKENS
 from .settings import SettingsError
 from .text import valid_history_limits
 
@@ -63,15 +63,21 @@ _CHAT_SCOPE = (
     "채널별로 따로 설정할 수는 없어요.\n"
     "다른 봇, 음성 대화, DM 해석, 공지·검색 요약은 그대로예요."
 )
-_CHAT_COST = (
-    "추론 수준을 높이면 응답 시간과 비용이 늘 수 있어요. "
-    f"일반 채팅 한 건의 출력 한도는 추론을 포함해 {CHAT_OUTPUT_TOKENS:,}토큰이며 "
-    "추론 수준을 바꿔도 한도는 같아요."
-)
 
 
-def explain_setting(tool: SettingTool, guild: discord.Guild | None, question: str) -> str:
-    """설정값을 읽거나 쓰지 않고 등록된 도구의 적용 범위와 영향을 설명한다."""
+async def chat_cost(cog):
+    limit = await output_limits.output_limit(cog, "output_chat")
+    return (
+        "추론 수준을 높이면 응답 시간과 비용이 늘 수 있어요. "
+        f"일반 채팅 한 건의 출력 한도는 추론을 포함해 {limit:,}토큰이며 "
+        "추론 수준을 바꿔도 한도는 같아요."
+    )
+
+
+async def explain_setting(
+    cog, tool: SettingTool, guild: discord.Guild | None, question: str
+) -> str:
+    """등록된 도구의 적용 범위와 현재 한도가 비용에 미치는 영향을 설명한다."""
     server = f"{guild_name(guild)} 서버" if guild else "선택한 서버"
     cost = re.search(
         r"비용|요금|과금|돈|비싸|가격|토큰|한도|예산|속도|시간|느려|느리|오래|빠르|빨라|지연|차이|달라",
@@ -82,17 +88,17 @@ def explain_setting(tool: SettingTool, guild: discord.Guild | None, question: st
         if "모델" in question:
             text += "\n일반 채팅 모델 이름은 조회만 할 수 있어요. 추론 수준은 현재 모델에만 적용돼요."
         if cost:
-            text += "\n" + _CHAT_COST
+            text += "\n" + await chat_cost(cog)
     elif tool.key in ("model", "effort"):
         text = (
             f"요약 모델과 추론 수준은 이 봇이 {server}의 모든 채널에서 공지·검색을 요약할 때만 적용돼요.\n"
             "다른 서버와 다른 봇, 일반 채팅, 음성 대화, DM 해석은 그대로예요."
         )
         if cost:
-            text += (
-                "\n추론 수준을 높이면 응답 시간과 비용이 늘 수 있어요. "
-                f"요약 한 건의 출력 한도는 추론을 포함해 {LOOKUP_OUTPUT_TOKENS:,}토큰이에요."
-            )
+            limit = await output_limits.output_limit(cog, "output_lookup")
+            text += f"\n추론 수준을 높이면 응답 시간과 비용이 늘 수 있어요. 요약 한 건의 출력 한도는 추론을 포함해 {limit:,}토큰이에요."
+    elif tool.key in output_limits.DEFAULTS or tool.key == "output_limits":
+        text = f"{tool.label} · {tool.note}"
     else:
         if tool.key in ("limit", "usd", "usage"):
             scope = "같은 예산 그룹의 모든 봇이 월 요청 한도와 예산을 공유해요."
@@ -336,7 +342,27 @@ TOOLS = (
         _apply_instance,
         global_command="voicechat",
         ai="일반 채팅 추론 수준 변경(default/none/low/medium/high/xhigh/max)",
-        note=f"{_CHAT_SCOPE}\n현재 모델에만 적용돼요. {_CHAT_COST}",
+        note=f"{_CHAT_SCOPE}\n현재 모델에만 적용돼요.",
+    ),
+    SettingTool(
+        "output_limits",
+        "용도별 출력 토큰 한도",
+        output_limits.inspect_limit,
+        global_command="voicechat",
+        ai="답변 한 번당 최대 출력량, 용도별 출력 한도 조회 전용. 변경을 원해도 조회로 안내",
+        note=output_limits.SCOPE,
+        overview=True,
+    ),
+    *(
+        SettingTool(
+            key,
+            f"{label} 출력 한도",
+            output_limits.inspect_limit,
+            output_limits.apply_limit,
+            global_command="voicechat",
+            note=(output_limits.SCOPE + " " + output_limits.DETAILS.get(key, "")).strip(),
+        )
+        for key, label in output_limits.LABELS.items()
     ),
     _lookup("model", "요약 모델", "서버별 공지·검색 요약, 추론 수준도 함께 조회, 원문", literal=True),
     _lookup("effort", "요약 추론 수준", "서버별 공지·검색 요약, low/medium/high/xhigh", overview=False),

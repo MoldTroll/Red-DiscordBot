@@ -24,6 +24,7 @@ from .character_directory import CharacterDirectory
 from .consent_menu import NoticeView, open_menus
 from .lookup import DEFAULT_LOOKUP, configure_lookup
 from .names import name_report, spoken_names
+from .output_limits import output_limit
 from .owner_assistant import OwnerAssistant
 from .services import MAX_TEXT_PAIRS, ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
@@ -124,6 +125,10 @@ class VoiceChat(commands.Cog):
             budget={"month": "", "used": 0, "limit": 300},
             budget_identity={},
             chat_effort_override=None,
+            output_chat=None,
+            output_lookup=None,
+            output_settings=None,
+            output_voice=None,
         )
         self.config.register_guild(audience="owner", text_history={"minutes": 2, "pairs": 9})
         self.config.register_guild(lookup=DEFAULT_LOOKUP.copy(), lookup_usage=["", 0])
@@ -347,8 +352,17 @@ class VoiceChat(commands.Cog):
             and self.bot._message_policy_revision(channel.guild) == revision
         )
 
+    async def _output_limit(self, key):
+        return await output_limit(self, key)
+
     async def _services(self, settings):
-        return await asyncio.to_thread(build_clients, settings, self._http, budget=self._budget)
+        return await asyncio.to_thread(
+            build_clients,
+            settings,
+            self._http,
+            budget=self._budget,
+            output_limit=self._output_limit,
+        )
 
     async def _require_owner(self, ctx):
         if not await self.bot.is_owner(ctx.author):

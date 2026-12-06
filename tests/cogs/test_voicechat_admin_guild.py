@@ -52,6 +52,15 @@ def private_message(interaction):
     return call
 
 
+async def test_output_limit_in_server_only_directs_owner_to_dm(owner_channel, gateway):
+    env = owner_channel
+    await gateway(env.message(f"{MENTION} 채팅 출력 토큰 한도를 8192로 바꿔줘"))
+    reply = private_message(await click(env.public.await_args.kwargs["view"]))
+    assert "DM" in reply.args[0] and "view" not in reply.kwargs
+    assert await env.cog.config.output_chat() is None
+    env.request.assert_not_awaited()
+
+
 @pytest.mark.parametrize("use_prefix", [False, True])
 async def test_owner_mention_previews_and_saves_current_guild_privately(
     owner_channel, gateway, use_prefix, monkeypatch

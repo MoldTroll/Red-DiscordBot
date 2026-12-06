@@ -162,6 +162,19 @@ async def test_explicit_chat_effort_is_model_bound_and_not_billed_as_lookup(chat
         assert reserve.call_args.args[2] == body["max_output_tokens"]
 
 
+async def test_output_limit_change_after_reservation_only_affects_next_request(chat, monkeypatch):
+    cog = chat.cog
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+    await cog.config.output_chat.set(768)
+    reserve = MagicMock(wraps=cog._budget.reserve)
+    monkeypatch.setattr(cog._budget, "reserve", reserve)
+    after_reservation(monkeypatch, cog, lambda: cog.config.output_chat.set(2048))
+    for expected in (768, 2048):
+        await cog._text.handle(chat.message(f"{MENTION} 안녕"))
+        body = chat.request.await_args.kwargs["json"]
+        assert body["max_output_tokens"] == reserve.call_args.args[2] == expected
+
+
 async def test_character_profile_worker_independence_and_shared_reservation(chat):
     cog = chat.cog
     ask = cog._text.handle
@@ -1677,6 +1690,9 @@ def encoded_summary():
 
 async def test_web_lookup_opt_in_and_daily_limit(chat, monkeypatch):
     cog = chat.cog
+    await cog.config.output_lookup.set(2304)
+    reserve = MagicMock(wraps=cog._budget.reserve)
+    monkeypatch.setattr(cog._budget, "reserve", reserve)
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
     ask = cog._text.handle
     question = f"{MENTION} 게임 행사 검색해줘"
@@ -1699,6 +1715,12 @@ async def test_web_lookup_opt_in_and_daily_limit(chat, monkeypatch):
     await ask(chat.message(question))
     assert link in chat.channel.send.await_args.args[0]
     assert chat.request.await_args_list[0].kwargs["json"]["input"] == "게임 행사"
+    limits = [c.kwargs["json"]["max_output_tokens"] for c in chat.request.await_args_list]
+    assert limits == [2304, 2304]
+    assert [c.args[2:] for c in reserve.call_args_list] == [
+        (2304, True, True),
+        (2304, False, True),
+    ]
     await ask(chat.message(question, target=chat.thread))
     assert "다 썼" in chat.thread.send.await_args.args[0]
     assert chat.request.await_count == 2
@@ -1757,8 +1779,14 @@ def encoded_call(name, **arguments):
     return json.dumps({"status": "completed", "output": [call]}).encode()
 
 
-async def test_model_selects_game_tool_for_indirect_question_and_skips_small_talk(chat):
+async def test_model_selects_game_tool_for_indirect_question_and_skips_small_talk(
+    chat, monkeypatch
+):
     cog = chat.cog
+    await cog.config.output_chat.set(1536)
+    await cog.config.output_lookup.set(3072)
+    reserve = MagicMock(wraps=cog._budget.reserve)
+    monkeypatch.setattr(cog._budget, "reserve", reserve)
     await cog.allow.callback(cog, chat.owner, chat.guild.id)
     url = "https://mabinogimobile.nexon.com/News/Update/1234"
     fetch = AsyncMock(return_value=[Source("업데이트", url, "새 보상으로 헤어 추가")])
@@ -1774,10 +1802,13 @@ async def test_model_selects_game_tool_for_indirect_question_and_skips_small_tal
     selection, summary = [c.kwargs["json"] for c in chat.request.await_args_list]
     assert [t["name"] for t in selection["tools"]] == ["game_news"]
     assert selection["tool_choice"] == "auto"
+    assert selection["max_output_tokens"] == 1536 and summary["max_output_tokens"] == 3072
     assert "tools" not in summary and summary["reasoning"]["effort"] == "high"
     assert url in chat.channel.send.await_args.args[0]
     await cog._text.handle(chat.message(f"{MENTION} 마비노기 모바일에서 머리 바꿨어"))
     assert chat.channel.send.await_args.args == ("잘 어울리겠다.",)
+    assert chat.request.await_args.kwargs["json"]["max_output_tokens"] == 1536
+    assert [c.args[2] for c in reserve.call_args_list] == [1536, 3072, 1536]
     fetch.assert_awaited_once_with("mabi", "패치\n" + question, previous_url=None)
 
 

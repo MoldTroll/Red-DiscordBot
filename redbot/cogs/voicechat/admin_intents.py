@@ -113,6 +113,116 @@ _EFFECT = re.compile(
     r"달라|바뀌|차이|효과|어디까지|어떻게 *[되돼]|비용|요금|과금|돈|(?:더 *)?비싸|"
     r"(?:(?:답변|응답|반응)(?:은|는|이|도)? *)?(?:더 *)?(?:느려|느리|빨라|속도|시간|오래 *걸)"
 )
+_OUTPUT_PURPOSES = {
+    "output_chat": rf"(?:{_CHAT}|텍스트 *(?:채팅|대화))(?: *(?:답변|응답))?",
+    "output_lookup": rf"(?:검색 *(?:[·/]|및|과) *공지|공지 *(?:[·/]|및|와) *검색)(?: *요약)?|{_SUMMARY}|조회",
+    "output_settings": (
+        r"(?:(?:봇 *)?(?:오너|소유자) *)?"
+        r"(?:(?:DM|디엠)(?: *설정)?(?: *(?:자동 *)?해석)?|(?:AI *)?설정 *(?:해석|도우미))"
+    ),
+    "output_voice": r"음성(?: *대화)?(?: *(?:답변|응답))?",
+}
+_OUTPUT_PURPOSE = "|".join(f"(?P<{key}>{expr})" for key, expr in _OUTPUT_PURPOSES.items())
+_OUTPUT_ALL = r"(?:용도 *별로?|모든 *용도의?|전체)"
+_OUTPUT_LIMIT = r"(?:한도|제한|상한)"
+_OUTPUT_AMOUNT = (
+    r"(?:최대 *)?(?:몇 *(?:토큰|개)?|얼마)"
+    r"(?:야|이야|지|이지|예요|이에요|인가요|으?로 *(?:설정 *)?(?:돼|되어) *있(?:어|어요|나요))?"
+    r"|(?:어떻게|얼마나|몇 *토큰(?:까지)?) *(?:돼요?|되나요)"
+)
+_OUTPUT_REQUEST = re.compile(
+    rf"{_FOLLOWUP}(?:(?:오너 *)?(?:DM|디엠)에서 *)?"
+    rf"(?:(?:(?:{_OUTPUT_PURPOSE})(?:용|의|은|는)?|(?P<all>{_OUTPUT_ALL})) *)?"
+    r"(?:(?P<capacity>(?:최대 *)?몇 *토큰(?:까지)? *(?:답할|답변할|응답할|출력할) *수 *있(?:어|어요|나요))"
+    rf"|(?:(?:최대 *)?출력 *(?:토큰(?: *수)?(?: *{_OUTPUT_LIMIT})?|{_OUTPUT_LIMIT})"
+    rf"|(?P<short>토큰 *{_OUTPUT_LIMIT}|(?=[0-9,]+ *토큰)))"
+    r"(?:을|를|은|는|이|가|도)? *(?P<request>.*))",
+    re.I,
+)
+_OUTPUT_FOLLOWUP = re.compile(
+    rf"{_FOLLOWUP}(?:(?:{_OUTPUT_PURPOSE})(?:을|를|은|는|도)? *)?(?P<request>.*)", re.I
+)
+_OUTPUT_ACTION = rf"(?:{_CHANGE}|(?:올려|늘려|높여|내려|줄여|낮춰){_PLEASE})"
+
+
+def looks_like_output_limit(text: str) -> bool:
+    """불완전한 출력 한도 요청도 AI에 보내지 않고 로컬에서 안내한다."""
+    return bool(
+        re.search(
+            rf"(?:몇|출력|[0-9])\s*토큰|(?:출력|토큰)\s*{_OUTPUT_LIMIT}|최대\s*출력|max_output_tokens",
+            text,
+            re.I,
+        )
+    )
+
+
+def _output_intent(text: str, recent_key: str | None) -> Intent | None:
+    sentence = text.strip()
+    body = sentence.rstrip(" .!?。！？~")
+    match = (_OUTPUT_FOLLOWUP if recent_key else _OUTPUT_REQUEST).fullmatch(body)
+    if not match:
+        return None
+    purpose = next((key for key in _OUTPUT_PURPOSES if match[key]), None)
+    request = match["request"]
+    if recent_key:
+        if purpose and (not request or re.fullmatch(_OUTPUT_AMOUNT, request)):
+            return Intent(purpose)
+        if not purpose and recent_key in _OUTPUT_PURPOSES:
+            purpose = recent_key
+        if re.fullmatch(rf"(?:좀 *)?(?:바꿔|변경해|올려|내려|높여|낮춰){_PLEASE}", request):
+            return Intent(purpose or "output_limits")
+    else:
+        # '토큰 한도'만으로는 인증 정보와 구분하기 어려워 용도가 있어야 한다.
+        if match["short"] is not None and not purpose:
+            return None
+        if match["capacity"] or re.fullmatch(
+            rf"(?:(?:{_OUTPUT_ALL}|모두|전부) *)?(?:{_QUERY}|확인|조회|{_OUTPUT_AMOUNT}|{_OUTPUT_ACTION})",
+            request,
+        ):
+            return Intent(purpose or "output_limits")
+    # 조건이나 효과를 묻는 문장은 숫자가 있어도 설명만 한다.
+    if re.fullmatch(
+        r"(?:(?:[0-9,]+ *(?:토큰 *)?으?로 *)?(?:바꾸|올리|높이|낮추|줄이|늘리)면 *)?"
+        r"(?:(?:어디(?:까지|에)|(?:다른|모든) *(?:서버|채널|봇)에(?:도)?) *"
+        r"(?:모두 *)?(?:적용|반영)(?:돼요?|되나요)|"
+        r"(?:비용|요금|돈)(?:도|이|은)? *(?:더 *)?(?:늘어|들어|올라)요?|"
+        r"(?:뭐가 *달라져|어떻게 *돼)요?)",
+        request,
+    ) or re.fullmatch(r"(?:[0-9,]+ *(?:토큰 *)?으?로 *)?(?:바꾸|올리|높이|낮추)면", request):
+        return Intent("explain", purpose or "output_limits")
+
+    # 일괄 변경과 명시적인 부탁이 아닌 질문은 변경으로 해석하지 않는다.
+    question = "?" in sentence[len(body) :] or "？" in sentence[len(body) :]
+    if (not recent_key and match["all"]) or (
+        question and not request.endswith(("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요"))
+    ):
+        return None
+    if re.fullmatch(
+        rf"(?:기본값?|default) *으?로 *(?:{_CHANGE}|(?:되돌려|돌려|복구해|초기화해){_PLEASE})|초기화해{_PLEASE}",
+        request,
+        re.I,
+    ):
+        return Intent(purpose or "output_scope", "default")
+    change = re.fullmatch(
+        r"([0-9]{1,9}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2}) *(?:토큰 *)?"
+        rf"(?:으?로 *(?:{_OUTPUT_ACTION})?)?",
+        request,
+    )
+    if change:
+        return Intent(purpose or "output_scope", change[1].replace(",", ""))
+    return None
+
+
+def output_limit_intent(text: str) -> Intent | None:
+    """오너 DM에서 한 문장 전체가 맞을 때만 출력 한도로 해석한다."""
+    return _output_intent(text, None)
+
+
+def output_limit_followup(text: str, recent_key: str | None) -> Intent | None:
+    """같은 오너가 방금 출력 한도를 확인했다면 짧은 답변도 해석한다."""
+    if recent_key == "output_limits" or recent_key in _OUTPUT_PURPOSES:
+        return _output_intent(text, recent_key)
+    return None
 
 
 def explanation_intent(text: str) -> Intent | None:

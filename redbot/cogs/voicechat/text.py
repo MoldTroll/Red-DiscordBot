@@ -123,9 +123,10 @@ def _dedicated_role(bot, guild, role):
     return True
 
 
-def _load_character(directory, http, budget):
+def _load_character(directory, http, budget, output_limit=None):
     settings = read_settings(directory, text_only=True)
-    return settings.character, build_engine(settings, http, budget=budget)
+    engine = build_engine(settings, http, budget=budget, output_limit=output_limit)
+    return settings.character, engine
 
 
 async def _is_thread_member(thread, user_id):
@@ -444,7 +445,11 @@ class TextMentions:
                     return
             reply.progress("prepare")
             character, engine = await asyncio.to_thread(
-                _load_character, self.cog.directory, self.cog._http, self.cog._budget
+                _load_character,
+                self.cog.directory,
+                self.cog._http,
+                self.cog._budget,
+                self.cog._output_limit,
             )
             if not await permitted():
                 return
