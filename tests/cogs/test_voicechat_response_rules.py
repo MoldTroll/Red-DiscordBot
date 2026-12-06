@@ -43,13 +43,21 @@ def test_policy_cannot_disclose_a_credential_or_link(tmp_path, kind):
         read_rules(tmp_path, kind)
 
 
-def test_existing_voice_policy_named_voice_md_remains_a_session_snapshot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("alias", [False, True])
+def test_existing_voice_policy_named_voice_md_remains_a_session_snapshot(
+    tmp_path, monkeypatch, alias
+):
     settings.initialize(tmp_path)
     policy = tmp_path / "voice.md"
-    monkeypatch.setenv("RED_VOICECHAT_POLICY_FILE", str(policy))
+    (tmp_path / "sub").mkdir()
+    source = tmp_path / "sub" / ".." / policy.name if alias else policy
+    monkeypatch.setenv("RED_VOICECHAT_POLICY_FILE", str(source))
     policy.write_text("기존 음성 지침", encoding="utf-8")
     assert settings.read_settings(tmp_path).voice_policy == "기존 음성 지침"
     assert read_rules(tmp_path, "voice") == read_rules(None, "voice")
+    os.link(policy, tmp_path / "linked")
+    with pytest.raises(settings.SettingsError):
+        read_rules(tmp_path, "voice")
 
 
 @pytest.mark.parametrize("text_only", [True, False])

@@ -21,7 +21,13 @@ def _overrides(directory: Path, name: str):
 
 def read_rules(directory: Path | None, kind: str) -> str:
     """봇별 지침, 호스트 공통 지침, 패키지 기본 지침 순서로 하나를 선택한다."""
-    from .settings import SettingsError, _check_policy_files, credential_paths, read_bounded_file
+    from .settings import (
+        SettingsError,
+        _check_policy_files,
+        _check_single_file,
+        credential_paths,
+        read_bounded_file,
+    )
 
     if kind not in KINDS:
         raise ValueError("지원하지 않는 응답 지침입니다.")
@@ -45,7 +51,8 @@ def read_rules(directory: Path | None, kind: str) -> str:
             except FileNotFoundError:
                 continue
             # 기존 음성 지침은 수신 시작 시 별도로 읽은 사본을 사용한다.
-            if kind == "voice" and policy and path == Path(policy):
+            if kind == "voice" and policy and path.resolve(strict=True) == Path(policy).resolve():
+                _check_single_file(initial)
                 continue
             break
         else:
