@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import hmac
+import importlib.util
 import io
 import json
 import logging
@@ -15,6 +16,7 @@ import time
 import wave
 from collections import deque
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from urllib.request import parse_http_list
 
@@ -23,6 +25,18 @@ from aiohttp import ClientSession, ClientTimeout, web
 
 CLOVA_EMOTIONS = {"neutral": "0", "happy": "2", "sad": "1", "angry": "3"}
 CLOVA_SPEAKERS = {"vara", "vmikyung", "vdain", "vyuna", "vgoeun", "vdaeseong"}
+DEFAULT_QWEN_SPEAKER = "Sohee"
+QWEN_SPEAKERS = (
+    DEFAULT_QWEN_SPEAKER,
+    "Vivian",
+    "Serena",
+    "Uncle_Fu",
+    "Dylan",
+    "Eric",
+    "Ryan",
+    "Aiden",
+    "Ono_Anna",
+)
 QWEN_INSTRUCTIONS = {
     "neutral": "Speak calmly in a natural, neutral tone.",
     "happy": "Speak with a bright and joyful voice.",
@@ -36,6 +50,18 @@ MAX_TEXT_LENGTH = 200
 PCM_MEDIA_TYPE = "application/vnd.redvoice.pcm-v1"
 PCM_BLOCK_BYTES = 65536
 PCM_RATE = 24000
+
+
+@cache
+def piper_module():
+    # Python 격리 모드에서도 모델 폴더나 작업 폴더를 모듈 검색 경로에 추가하지 않는다.
+    path = Path(__file__).resolve().with_name("piper_plus.py")
+    if not path.is_file():
+        raise ValueError("설치 폴더에 piper_plus.py 파일이 필요합니다.")
+    spec = importlib.util.spec_from_file_location("piper_plus", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def positive_int(name, default):
@@ -86,20 +112,28 @@ class Config:
     @classmethod
     def from_env(cls):
         backend = os.environ.get("TTS_BACKEND", "clova").lower()
-        if backend not in {"clova", "qwen"}:
-            raise ValueError("TTS_BACKEND must be clova or qwen")
+        if backend not in {"clova", "qwen", "piper"}:
+            raise ValueError("TTS_BACKEND must be clova, qwen or piper")
         token = credential("VOICE_SERVICE_TOKEN")
         host = os.environ.get("VOICE_HOST", "127.0.0.1").strip()
         port = positive_int("VOICE_PORT", 8766)
         if not host or port > 65535:
             raise ValueError("Set a nonempty VOICE_HOST and a VOICE_PORT from 1 to 65535")
-        speaker = os.environ.get("CLOVA_SPEAKER", "vara")
         client_id = client_secret = ""
         if backend == "clova":
+            speaker = os.environ.get("CLOVA_SPEAKER", "vara")
             client_id = credential("CLOVA_CLIENT_ID")
             client_secret = credential("CLOVA_CLIENT_SECRET")
             if speaker not in CLOVA_SPEAKERS:
                 raise ValueError("CLOVA_SPEAKER must support all four Korean emotions")
+        elif backend == "qwen":
+            speaker = os.environ.get("TTS_QWEN_SPEAKER", DEFAULT_QWEN_SPEAKER)
+            if speaker not in QWEN_SPEAKERS:
+                raise ValueError("TTS_QWEN_SPEAKER에 Qwen3-TTS 기본 화자 이름을 지정하세요.")
+        else:
+            speaker = os.environ.get("TTS_PIPER_SPEAKER", "nangdok")
+            if speaker not in piper_module().PIPER_SPEAKERS:
+                raise ValueError("TTS_PIPER_SPEAKER에 Piper Plus 한국어 화자 이름을 지정하세요.")
         return cls(
             host,
             port,
@@ -222,7 +256,10 @@ class QwenBackend:
     # 선택 설치한 워커에서만 CUDA 그래프를 사용한다. 일반 설치의 HTTP 응답은 WAV다.
     stream = None
 
-    def load(self):
+    def __init__(self, speaker=DEFAULT_QWEN_SPEAKER):
+        self.speaker = speaker
+
+    def load(self, *, allow_fast=True):
         import torch
         from huggingface_hub import constants, snapshot_download
         from qwen_tts import Qwen3TTSModel
@@ -236,7 +273,7 @@ class QwenBackend:
         )
         if not all((Path(snapshot) / name).is_file() for name in QWEN_FILES):
             raise RuntimeError("Qwen 캐시가 불완전합니다. 고정 리비전의 파일을 다시 준비하세요.")
-        fast = Path(__file__).with_name("qwen-fast.enabled").is_file()
+        fast = allow_fast and Path(__file__).with_name("qwen-fast.enabled").is_file()
         self.model = Qwen3TTSModel.from_pretrained(
             snapshot,
             use_safetensors=True,
@@ -278,12 +315,11 @@ class QwenBackend:
             probe.close()
         self.stream = self._stream
 
-    @staticmethod
-    def _prompt(text, tone):
+    def _prompt(self, text, tone):
         return dict(
             text=text,
             language="Korean",
-            speaker="Sohee",
+            speaker=self.speaker,
             instruct=QWEN_INSTRUCTIONS[tone],
             max_new_tokens=1024,
         )
@@ -414,10 +450,13 @@ def create_app(config, backend=None):
             timeout=ClientTimeout(total=config.timeout), auto_decompress=False
         ) as session:
             if backend is None:
-                backend = (
-                    ClovaBackend(config, session) if config.backend == "clova" else QwenBackend()
-                )
-            if config.backend == "qwen":
+                if config.backend == "clova":
+                    backend = ClovaBackend(config, session)
+                elif config.backend == "qwen":
+                    backend = QwenBackend(config.speaker)
+                else:
+                    backend = piper_module().PiperBackend(config.speaker)
+            if config.backend != "clova":
                 await asyncio.to_thread(backend.load)
             try:
                 yield
@@ -485,12 +524,12 @@ def create_app(config, backend=None):
         ):
             stream = _PCMStream()
             work = asyncio.to_thread(stream.produce, backend.stream, text, tone)
-        elif config.backend == "qwen":
+        elif config.backend != "clova":
             work = asyncio.to_thread(backend.synthesize, text, tone)
         else:
             work = backend.synthesize(text, tone)
         active = asyncio.create_task(work)
-        # HTTP 요청이 끝나도 진행 중인 GPU 작업이 완료될 때까지 슬롯을 유지한다.
+        # HTTP 요청이 끝나도 진행 중인 합성 작업이 완료될 때까지 슬롯을 유지한다.
         active.add_done_callback(release_slot)
         try:
             async with asyncio.timeout(config.timeout):
@@ -502,7 +541,9 @@ def create_app(config, backend=None):
             failure = error(504, "Synthesis timed out")
         except BackendUnavailable:
             failure = error(503, "Speech provider temporarily unavailable")
-        except Exception:
+        except Exception as exc:
+            if config.backend == "piper" and isinstance(exc, piper_module().UnpronounceableText):
+                return error(400, "No pronounceable text")
             failure = error(502, "Synthesis failed")
         if stream is not None and stream.response.prepared:
             # 이미 보낸 오디오 뒤에 오류 내용이나 정상 종료 표식을 붙이지 않는다.
@@ -528,6 +569,8 @@ def main():
     args = parser.parse_args()
     try:
         config = Config.from_env()
+        if args.check_config and config.backend == "piper":
+            piper_module().check_assets()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     if args.check_config:

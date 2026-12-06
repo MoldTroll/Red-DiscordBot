@@ -14,6 +14,7 @@ internal sealed class TrayIcon : IDisposable
     private const uint WmContextMenu = 0x007B;
     private const uint NinSelect = 0x0400;
     private const uint NinKeySelect = 0x0401;
+    private const uint NinBalloonClick = 0x0405;
     private const uint NimAdd = 0, NimModify = 1, NimDelete = 2, NimSetFocus = 3, NimSetVersion = 4;
     private const uint NotifyFlags = 0x01 | 0x02 | 0x04 | 0x80; // 메시지, 아이콘, 설명, 기본 툴팁
     private const uint MenuDisabled = 1, MenuSeparator = 0x800;
@@ -29,6 +30,7 @@ internal sealed class TrayIcon : IDisposable
     private int iconSize;
     private bool registered;
     private bool disposed;
+    internal Version? NewVersion { get; set; }
 
     internal TrayIcon(nint hwnd, Action<string> action)
     {
@@ -81,6 +83,18 @@ internal sealed class TrayIcon : IDisposable
         Refresh(changed);
     }
 
+    internal void NotifyUpdate(string message)
+    {
+        if (disposed) return;
+        // NIF_INFO는 이번 알림에만 지정한다. 서비스 상태를 갱신할 때는 다시 띄우지 않는다.
+        var notice = data;
+        notice.Flags = 0x10;
+        notice.InfoFlags = 0x01 | 0x80; // 정보 알림, Windows 조용한 시간 존중
+        notice.InfoTitle = $"Red {Tray.Role} 업데이트";
+        notice.Info = message;
+        Shell_NotifyIconW(NimModify, ref notice);
+    }
+
     private void Refresh(bool changed)
     {
         // 설정 창이 다른 모니터에 있어도 작업 표시줄의 배율에 맞는 원본 이미지를 선택한다.
@@ -119,6 +133,9 @@ internal sealed class TrayIcon : IDisposable
                 case WmContextMenu:
                     ShowMenu();
                     break;
+                case NinBalloonClick:
+                    action("updates");
+                    break;
             }
             return 0;
         }
@@ -142,6 +159,7 @@ internal sealed class TrayIcon : IDisposable
             AppendMenuW(menu, MenuDisabled, 0, data.Tip.Replace("&", "&&"));
             AppendMenuW(menu, MenuSeparator, 0, null);
             AppendMenuW(menu, 0, 1, "설정 열기");
+            AppendMenuW(menu, 0, 8, NewVersion == null ? "업데이트 확인…" : $"새 버전 {NewVersion} 설치…");
             AppendMenuW(menu, state is "ready" or "starting" ? MenuDisabled : 0, 2, "시작");
             AppendMenuW(menu, state is "stopped" or "offline" ? MenuDisabled : 0, 3, "중지");
             AppendMenuW(menu, 0, 4, "다시 시작");
@@ -173,6 +191,7 @@ internal sealed class TrayIcon : IDisposable
             case 3: action("stop"); break;
             case 4: action("restart"); break;
             case 5: action("exit"); break;
+            case 8: action("updates"); break;
 #if STT
             case 6: action("debug-start"); break;
             case 7: action("debug-stop"); break;

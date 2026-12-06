@@ -165,10 +165,6 @@ namespace RedVoiceTray
 
         private static void ApplyProfile(string dir, IDictionary<string, string> environment)
         {
-#if !STT
-            const string variable = "TTS_BACKEND";
-            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(variable))) return;
-#endif
             string path = Path.Combine(dir, "voice-profile.txt");
             if (!File.Exists(path)) return;
             string profile = File.ReadAllText(path).Trim().ToLowerInvariant();
@@ -190,8 +186,17 @@ namespace RedVoiceTray
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("STT_DEVICE")))
                 environment["STT_DEVICE"] = profile;
 #else
+            const string variable = "TTS_BACKEND";
+            string inherited = Environment.GetEnvironmentVariable(variable);
+            if (!string.IsNullOrEmpty(inherited))
+            {
+                bool piper = string.Equals(inherited, "piper", StringComparison.OrdinalIgnoreCase);
+                if ((profile == "piper" && !piper) || (profile == "clova" && piper))
+                    throw new SetupError("TTS_BACKEND conflicts with the installed TTS profile");
+                return;
+            }
             if (profile == "local") profile = "qwen";
-            else if (profile != "clova") throw new SetupError("Invalid TTS voice-profile.txt");
+            else if (profile != "clova" && profile != "piper") throw new SetupError("Invalid TTS voice-profile.txt");
             environment[variable] = profile;
 #endif
         }

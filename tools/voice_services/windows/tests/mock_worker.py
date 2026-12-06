@@ -33,6 +33,14 @@ class Health(BaseHTTPRequestHandler):
 def main():
     if os.environ.get(os.environ["SMOKE_SETTING"]) != os.environ["SMOKE_EXPECTED"]:
         sys.exit(8)
+    if os.environ.get("SMOKE_LOCAL_TTS") == "1":
+        settings = json.loads(Path("voice-settings.json").read_bytes())
+        engine = settings["TTS_BACKEND"]
+        key = f"TTS_{engine.upper()}_SPEAKER"
+        default = {"qwen": "Sohee", "piper": "nangdok"}[engine]
+        expected = engine, settings.get(key, default)
+        if (os.environ.get("TTS_BACKEND"), os.environ.get(key)) != expected:
+            sys.exit(8)
     if "VOICE_SERVICE_TOKEN" in os.environ:
         sys.exit(9)
     if (

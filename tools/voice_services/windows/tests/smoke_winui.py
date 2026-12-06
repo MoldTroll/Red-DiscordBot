@@ -56,9 +56,12 @@ class Desktop(Tray):
             self.env.update(SMOKE_SETTING="STT_CPU_THREADS", SMOKE_EXPECTED="3")
         else:
             patch.update(TTS_BACKEND="qwen", TTS_TIMEOUT_SECONDS="40")
-            self.env.update(SMOKE_SETTING="TTS_TIMEOUT_SECONDS", SMOKE_EXPECTED="40")
+            self.env.update(
+                SMOKE_SETTING="TTS_TIMEOUT_SECONDS", SMOKE_EXPECTED="40", SMOKE_LOCAL_TTS="1"
+            )
         profile = "CPU" if role == "STT" else "Local"
         (self.directory / "voice-profile.txt").write_text(profile, encoding="ascii")
+        (self.directory / ".voice-updates-disabled").touch()
         self.output = stack.enter_context((self.directory / "output.txt").open("wb"))
         self.configure(patch)
         self.owner = self.launch("--tray" if role == "STT" else "--background", stack)
@@ -264,28 +267,97 @@ class Desktop(Tray):
     def exercise_mcp(self):
         role = self.directory.name
         field = "STT_MAX_SECONDS" if role == "STT" else "TTS_MAX_REQUESTS_PER_MINUTE"
+        path = self.directory / "voice-settings.json"
+        original = path.read_bytes()
         with self.mcp() as call:
             settings = call("voice_settings")
             expect(settings["role"], role, "MCP role")
             expect(settings["values"]["VOICE_PORT"], str(self.port), "MCP settings")
             expect("VOICE_SERVICE_TOKEN_FILE" in settings["values"], False, "MCP private paths")
             expect(call("voice_validate")["valid"], True, "MCP validation")
+            if role == "TTS":
+                expect("TTS_QWEN_SPEAKER" in json.loads(original), False, "legacy Qwen settings")
+                expect(settings["values"]["TTS_QWEN_SPEAKER"], "Sohee", "default Qwen speaker")
             before = settings["revision"]
             call("voice_apply", error=True, expected_revision=before, patch={field: "25"})
             call("voice_control", error=True, action="stop")
             expect(call("voice_status")["state"], "ready", "MCP read-only worker")
 
         with self.mcp(write=True) as call:
-            updated = call("voice_apply", expected_revision=before, patch={field: "25"})
+            patch = {field: "25"}
+            if role == "TTS":
+                call(
+                    "voice_apply",
+                    error=True,
+                    expected_revision=before,
+                    patch={"TTS_QWEN_SPEAKER": "../Sohee"},
+                )
+                expect(path.read_bytes() == original, True, "invalid speaker preserves settings")
+                patch["TTS_QWEN_SPEAKER"] = "Ono_Anna"
+            updated = call("voice_apply", expected_revision=before, patch=patch)
             expect(updated["revision"] != before, True, "MCP revision changed")
             call("voice_apply", error=True, expected_revision=before, patch={field: "20"})
-            expect(call("voice_settings")["values"][field], "25", "MCP stale patch")
+            values = call("voice_settings")["values"]
+            for key, value in patch.items():
+                expect(values[key], value, "MCP stale patch")
+            stored = json.loads(path.read_bytes())
+            expect(stored == {**json.loads(original), **patch}, True, "MCP merge")
+            expect(call("voice_status")["revision"], before, "worker unchanged before restart")
             previous = self.generation()
             call("voice_control", action="restart")
             self.generation(previous)
             until(lambda: self.command("--status") == 0, "ready after MCP restart")
             expect(call("voice_status")["revision"], updated["revision"], "MCP worker revision")
-        self.check_private((self.directory / "voice-settings.json").read_bytes())
+        self.check_private(path.read_bytes())
+
+    def exercise_piper(self):
+        config = self.directory / "voice-settings.json"
+        original = config.read_bytes()
+        profile = self.directory / "voice-profile.txt"
+        patch = {"TTS_BACKEND": "piper"}
+        with self.mcp(write=True) as call:
+            revision = call("voice_settings")["revision"]
+
+            def reject(patch):
+                call("voice_apply", error=True, expected_revision=revision, patch=patch)
+                expect(config.read_bytes() == original, True, "failed switch preserves settings")
+
+            # 모델이나 실행 환경이 없으면 현재 엔진을 바꾸지 않는다.
+            reject(patch)
+            for name in (
+                "piper_plus.py",
+                ".venv/Lib/site-packages/numpy/__init__.py",
+                ".venv/Lib/site-packages/onnxruntime/__init__.py",
+                "piper-plus/piper-plus.onnx",
+                "piper-plus/piper-plus.onnx.json",
+                "piper-plus/emotion/emotion_resonance.json",
+            ):
+                path = self.directory / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"mock")
+            profile.write_text("CLOVA", encoding="ascii")
+            reject(patch)
+            profile.write_text("Piper", encoding="ascii")
+            reject({"TTS_BACKEND": "qwen"})
+            profile.write_text("Local", encoding="ascii")
+            reject({**patch, "TTS_PIPER_SPEAKER": "Sohee"})
+
+            revision = call("voice_apply", expected_revision=revision, patch=patch)["revision"]
+            profile.write_text("Piper", encoding="ascii")
+            values = call("voice_settings")["values"]
+            expect(values["TTS_PIPER_SPEAKER"], "nangdok", "default Piper speaker")
+            expect("TTS_QWEN_SPEAKER" in values, False, "inactive speaker hidden")
+            patch["TTS_PIPER_SPEAKER"] = "지우"
+            revision = call("voice_apply", expected_revision=revision, patch=patch)["revision"]
+            expect(call("voice_settings")["values"]["TTS_PIPER_SPEAKER"], "지우", "Piper speaker")
+            stored = json.loads(config.read_bytes())
+            expect(stored == {**json.loads(original), **patch}, True, "engine switch merge")
+            previous = self.generation()
+            call("voice_control", action="restart")
+            self.generation(previous)
+            until(lambda: self.command("--status") == 0, "Piper ready after restart")
+            expect(call("voice_status")["revision"], revision, "Piper worker revision")
+        self.check_private(config.read_bytes())
 
 
 def main():
@@ -303,6 +375,7 @@ def main():
                 exercise(tray, other)
                 until(lambda: tray.command("--status") == 0, "ready after token recovery")
                 tray.exercise_mcp()
+            tts.exercise_piper()
 
             with watch_processes(stt.generation()) as exited:
                 stt.owner.kill()
