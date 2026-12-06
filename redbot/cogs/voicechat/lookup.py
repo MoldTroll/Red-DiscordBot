@@ -14,7 +14,7 @@ from .budget import valid_model
 from .services import ServiceError, _PRIVATE_REFUSAL, _TASK_REFUSAL
 from .settings import SettingsError
 from .summary import summarize
-from .websearch import local_search, openai_sources, searxng_port
+from .websearch import search_web, searxng_port
 
 
 log = logging.getLogger("red.cogs.voicechat")
@@ -243,10 +243,10 @@ async def answer(cog, guild, req, engine, character, can_send, *, progress=None)
                 sources = await cog._text.news.lookup(
                     req.game, req.query, previous_url=req.previous_url
                 )
-            elif settings["provider"] == "searxng":
-                sources = await local_search(cog._http, req.query, can_send)
             else:
-                sources = openai_sources(await engine.search_web(req.query, **options))
+                sources = await search_web(
+                    cog._http, engine, settings["provider"], req.query, **options
+                )
             if not sources:
                 return "지금은 출처를 확인할 수 없어서 내용을 정리하기 어려워.", None
             if progress:

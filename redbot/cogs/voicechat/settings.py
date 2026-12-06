@@ -67,6 +67,7 @@ class Settings:
     timing: DialogueTiming = DialogueTiming()
     phonetic_names: tuple[str, ...] = ()
     voice_policy: str = ""
+    directory: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -76,10 +77,14 @@ class Services:
     engine: CharacterEngine
 
 
+def default_character() -> str:
+    return (Path(__file__).with_name("data") / "character.md").read_text("utf-8").strip()
+
+
 def initialize(directory: Path):
     for filename, content in (
         ("voicechat.json", json.dumps(DEFAULT_SETTINGS, ensure_ascii=False, indent=2)),
-        ("character.md", "당신은 레드입니다. 다정하고 짧게 한국어로 답하세요."),
+        ("character.md", default_character()),
     ):
         try:
             with (directory / filename).open("x", encoding="utf-8") as stream:
@@ -238,13 +243,13 @@ def _check_policy_files(path: Path, metadata: os.stat_result, protected: tuple[P
     resolved = path.resolve(strict=True)
     for other in protected:
         if other.resolve() == resolved:
-            raise SettingsError("공통 음성 지침은 캐릭터·설정·인증 파일과 분리하세요.")
+            raise SettingsError("공통 지침, 캐릭터, 설정, 인증 파일은 서로 분리하세요.")
         try:
             info = other.stat()
         except (FileNotFoundError, NotADirectoryError):
             continue
         if os.path.samestat(metadata, info):
-            raise SettingsError("공통 음성 지침은 캐릭터·설정·인증 파일과 분리하세요.")
+            raise SettingsError("공통 지침, 캐릭터, 설정, 인증 파일은 서로 분리하세요.")
 
 
 def _read_voice_policy(directory: Path, credentials: dict[str, Path]) -> str:
@@ -277,14 +282,12 @@ def _read_voice_policy(directory: Path, credentials: dict[str, Path]) -> str:
     return policy
 
 
-def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
+def read_settings(
+    directory: Path, *, values=None, text_only=False, repairing_key=False
+) -> Settings:
     raw = _read_values(directory) if values is None else values
     if not isinstance(raw, dict):
         raise SettingsError("voicechat.json에는 JSON 객체가 필요합니다.")
-    try:
-        character = parse_character(read_bounded_file(directory / "character.md")[0])
-    except OSError:
-        raise SettingsError("character.md를 읽을 수 없습니다.") from None
     # 기존 JSON은 유지하고 생략된 선택 항목의 기본값만 채운다.
     raw = {
         **CREDENTIAL_FILES,
@@ -316,6 +319,22 @@ def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
     ):
         raise SettingsError("STT/TTS URL과 모델 이름을 확인하세요.")
     credentials = credential_paths(directory, raw)
+    path = directory / "character.md"
+    if repairing_key:
+        # 오프라인에서 API 키 경로만 복구할 때는 다른 인증 파일과 겹칠 수 있는 성격 원문을 열지 않는다.
+        _check_policy_files(
+            path, path.lstat(), (directory / "voicechat.json", credentials["openai_key_file"])
+        )
+        character = ""
+    else:
+        protected = (directory / "voicechat.json", *credentials.values())
+        try:
+            _check_policy_files(path, path.lstat(), protected)
+            data, metadata = read_bounded_file(path, single_file=True)
+            _check_policy_files(path, metadata, protected)
+            character = parse_character(data)
+        except (OSError, RuntimeError):
+            raise SettingsError("character.md를 읽을 수 없습니다.") from None
     return Settings(
         tuple(n.strip() for n in names),
         character,
@@ -328,6 +347,7 @@ def read_settings(directory: Path, *, values=None, text_only=False) -> Settings:
         if text_only
         else DialogueTiming(**{key: raw[key] for key in TIMING_LIMITS}),
         voice_policy="" if text_only else _read_voice_policy(directory, credentials),
+        directory=directory,
         **credentials,
     )
 
@@ -354,6 +374,7 @@ def build_engine(
     *,
     budget=None,
     output_limit=None,
+    reply_limit=None,
 ) -> CharacterEngine:
     """음성 워커의 인증 파일을 열지 않고 인스턴스의 캐릭터 엔진을 준비한다."""
     _check_loaded_group(settings, budget)
@@ -364,6 +385,8 @@ def build_engine(
         budget=budget,
         voice_policy=settings.voice_policy,
         output_limit=output_limit,
+        reply_limit=reply_limit,
+        directory=settings.directory,
     )
 
 
@@ -373,6 +396,7 @@ def build_clients(
     *,
     budget=None,
     output_limit=None,
+    reply_limit=None,
 ) -> Services:
     """Cog와 오프라인 검사에서 동일한 경로로 인증 파일과 서비스 설정을 검증합니다."""
     _check_loaded_group(settings, budget)
@@ -387,5 +411,7 @@ def build_clients(
             settings.tts_url,
             _read_worker_token(settings.tts_token_file, "tts_token_file", 4096),
         ),
-        build_engine(settings, session, budget=budget, output_limit=output_limit),
+        build_engine(
+            settings, session, budget=budget, output_limit=output_limit, reply_limit=reply_limit
+        ),
     )

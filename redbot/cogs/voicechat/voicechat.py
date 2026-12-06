@@ -26,6 +26,7 @@ from .lookup import DEFAULT_LOOKUP, configure_lookup
 from .names import name_report, spoken_names
 from .output_limits import output_limit
 from .owner_assistant import OwnerAssistant
+from .reply_lengths import reply_limit
 from .services import MAX_TEXT_PAIRS, ServiceError, request_trace_config
 from .session import MAX_SESSIONS, SessionError, SessionManager
 from .settings import (
@@ -129,6 +130,9 @@ class VoiceChat(commands.Cog):
             output_lookup=None,
             output_settings=None,
             output_voice=None,
+            reply_chat=None,
+            reply_voice=None,
+            reply_lookup=None,
         )
         self.config.register_guild(audience="owner", text_history={"minutes": 2, "pairs": 9})
         self.config.register_guild(lookup=DEFAULT_LOOKUP.copy(), lookup_usage=["", 0])
@@ -155,8 +159,15 @@ class VoiceChat(commands.Cog):
         self._budget = None
 
     def _initialize_files(self):
+        from .configure import RevisionChanged, migrate_default_character
+
         self._character_directory = CharacterDirectory(self.directory)
         initialize(self.directory)
+        try:
+            migrate_default_character(self._character_directory)
+        except (RevisionChanged, OSError, ValueError, RuntimeError):
+            # 파일을 안전하게 확인할 수 없어도 오너가 새 성격을 업로드할 수 있어야 한다.
+            log.warning("기존 캐릭터 기본 문구를 확인하거나 갱신할 수 없어 자동 변경을 건너뛰었습니다.")
 
     async def cog_load(self):
         self.directory = cog_data_path(self)
@@ -355,6 +366,9 @@ class VoiceChat(commands.Cog):
     async def _output_limit(self, key):
         return await output_limit(self, key)
 
+    async def _reply_limit(self, key):
+        return await reply_limit(self, key)
+
     async def _services(self, settings):
         return await asyncio.to_thread(
             build_clients,
@@ -362,6 +376,7 @@ class VoiceChat(commands.Cog):
             self._http,
             budget=self._budget,
             output_limit=self._output_limit,
+            reply_limit=self._reply_limit,
         )
 
     async def _require_owner(self, ctx):

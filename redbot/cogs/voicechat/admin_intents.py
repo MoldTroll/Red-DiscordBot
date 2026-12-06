@@ -166,6 +166,95 @@ _OUTPUT_FOLLOWUP = re.compile(
 _OUTPUT_ACTION = rf"(?:{_CHANGE}|(?:올려|늘려|높여|내려|줄여|낮춰){_PLEASE})"
 
 
+_REPLY_PURPOSES = {
+    "reply_voice": r"음성(?: *채팅| *대화)?",
+    "reply_chat": rf"{_CHAT}|텍스트(?: *채팅| *대화)?",
+    "reply_lookup": _OUTPUT_PURPOSES["output_lookup"],
+}
+_REPLY_PURPOSE = "|".join(f"(?P<{key}>{expr})" for key, expr in _REPLY_PURPOSES.items())
+_REPLY_REQUEST = re.compile(
+    rf"{_FOLLOWUP}(?:앞으로는? *)?(?:(?:{_REPLY_PURPOSE})(?:의|은|는|을|를|도)? *)?"
+    r"(?:(?P<answer>답변|응답|대답|답장)(?:의|은|는|을|를)? *)?"
+    r"(?:(?:최대 *)?(?P<length>글자 *수|글자 *(?:한도|제한)|분량|길이)"
+    rf"(?: *{_OUTPUT_LIMIT})?(?:을|를|은|는|이|가)? *)?(?P<request>.*)"
+)
+_REPLY_NUMBER = r"[0-9]{1,9}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2}"
+_REPLY_UNIT = r"(?:글자|자)"
+_REPLY_VALUE = re.compile(
+    rf"(?:최대 *)?(?P<number>{_REPLY_NUMBER}) *(?P<unit>{_REPLY_UNIT})? *"
+    rf"(?:(?:이내|까지|이하) *)?(?:으?로 *)?(?:{_OUTPUT_ACTION}|제한해{_PLEASE})?"
+)
+_REPLY_RESET = re.compile(
+    rf"(?:기본값?|default)(?: *으?로 *(?:{_CHANGE}|(?:되돌려|돌려|복구해){_PLEASE})?)?|초기화해{_PLEASE}",
+    re.I,
+)
+
+
+def reply_length_intent(text: str, recent_key: str | None = None) -> Intent | None:
+    """글자 수와 출력 토큰은 서로 다른 설정이다. 단위 생략은 문맥이 분명할 때만 허용한다."""
+    body = text.strip().rstrip(" .!?。！？~")
+    match = _REPLY_REQUEST.fullmatch(body)
+    if not match or not body:
+        return None
+    purpose = next((key for key in _REPLY_PURPOSES if match[key]), None)
+    recent = recent_key == "reply_lengths" or recent_key in _REPLY_PURPOSES
+    request = match["request"]
+    if recent and not match["length"] and not purpose:
+        limit = re.fullmatch(rf"(?:그 *)?{_OUTPUT_LIMIT}(?:을|를|은|는|이|가|도)? *(.*)", request)
+        if limit:
+            request = limit[1]
+            if re.search(r"회|달러|토큰", request):
+                return Intent(recent_key)
+    change = _REPLY_VALUE.fullmatch(request)
+    amount = re.fullmatch(rf"(?:최대 *)?몇 *{_REPLY_UNIT}(?:까지)?(?:야|지|예요|인가요| *가능해요?)?", request)
+    direction = re.fullmatch(
+        rf"(?:항상 *)?(?:좀 *)?(?:더 *)?(?:길게|짧게) *(?:{_CHANGE}|(?:말해|답해|답변해|대답해){_PLEASE})?",
+        request,
+    )
+    explicit = match["length"] and (purpose or match["answer"] or "글자" in match["length"])
+    with_unit = (purpose or match["answer"]) and (amount or (change and change["unit"]))
+    if not (recent or explicit or direction or with_unit):
+        return None
+    if not purpose and not explicit and recent_key in _REPLY_PURPOSES:
+        purpose = recent_key
+    key = purpose or "reply_lengths"
+    if amount or direction or re.fullmatch(rf"{_QUERY}|조회|확인|{_OUTPUT_ACTION}", request):
+        return Intent(key)
+    if is_hypothetical(request):
+        return Intent("explain", key) if explicit else None
+    if text.strip().endswith(("?", "？")) and not request.endswith(
+        ("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요")
+    ):
+        return None
+    if change:
+        return Intent(key, change["number"].replace(",", ""))
+    if _REPLY_RESET.fullmatch(request):
+        return Intent(key, "default")
+    return None
+
+
+def checked_reply_proposal(question: str, intent: Intent) -> Intent:
+    """AI가 문장에 없는 길이를 만들어내면 현재 값을 보여 주고 글자 수를 다시 묻는다."""
+    if intent.key == "needs_value" and intent.value in _REPLY_PURPOSES:
+        return Intent(intent.value)
+    if intent.key not in _REPLY_PURPOSES or intent.value is None:
+        return intent
+    request = re.sub(r"넘(?:기)?지 *않(?:게|도록)", "", question)
+    if re.search(r"지 *마|지 *말|지 *않|(?:^| )안 *|말고", request):
+        return Intent("unclear")
+    if re.search(r"확인해|조회해|알려|아니야|이었지", request) or (
+        request.endswith(("?", "？"))
+        and not request.rstrip("?？").endswith(("줘", "줘요", "주세요", "줄래", "줄래요", "주실래요"))
+    ):
+        return Intent(intent.key)
+    numbers = re.findall(rf"(?<![-+\d.,])({_REPLY_NUMBER}) *{_REPLY_UNIT}", question)
+    if not numbers and intent.value == "default" and re.search(r"기본|초기화|원래", question):
+        return intent
+    if len(numbers) == 1 and intent.value == numbers[0].replace(",", ""):
+        return intent
+    return Intent(intent.key)
+
+
 def looks_like_output_limit(text: str) -> bool:
     """불완전한 출력 한도 요청도 AI에 보내지 않고 로컬에서 안내한다."""
     return bool(

@@ -123,9 +123,11 @@ def _dedicated_role(bot, guild, role):
     return True
 
 
-def _load_character(directory, http, budget, output_limit=None):
+def _load_character(directory, http, budget, output_limit=None, reply_limit=None):
     settings = read_settings(directory, text_only=True)
-    engine = build_engine(settings, http, budget=budget, output_limit=output_limit)
+    engine = build_engine(
+        settings, http, budget=budget, output_limit=output_limit, reply_limit=reply_limit
+    )
     return settings.character, engine
 
 
@@ -450,6 +452,7 @@ class TextMentions:
                 self.cog._http,
                 self.cog._budget,
                 self.cog._output_limit,
+                self.cog._reply_limit,
             )
             if not await permitted():
                 return

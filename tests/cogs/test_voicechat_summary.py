@@ -37,7 +37,28 @@ async def test_rule_override_persona_and_untrusted_excerpts_are_separate(tmp_pat
     assert engine.summarize.await_args.kwargs == options
     (tmp_path / "summary.md").write_text("새 요약 규칙", encoding="utf-8-sig")
     await summary.summarize(*args, **options)
-    assert engine.summarize.await_args.args[1].endswith("새 요약 규칙")
+    override = engine.summarize.await_args.args[1]
+    assert override.endswith("새 요약 규칙")
+    assert "공략" not in override and "게시일과 적용일" not in override
+    assert "1400자" in override and "source_id" in override
+
+
+async def test_new_body_limit_applies_to_prompt_and_render_with_same_engine(tmp_path):
+    points = ["😺" * 30, "나" * 50]
+    engine = SimpleNamespace(
+        summarize=AsyncMock(return_value={"sections": [section(points=points)]}),
+        reply_limit=AsyncMock(side_effect=[100, 250]),
+    )
+    source = SimpleNamespace(title="업데이트", url=URL, text="진행 순서")
+    args = (engine, "성격", tmp_path, "공략 알려줘", [source])
+    options = dict(model="test", effort="low", can_send=AsyncMock())
+    first = await summary.summarize(*args, **options)
+    assert "100자" in engine.summarize.await_args.args[1]
+    engine.reply_limit.assert_awaited_once_with("reply_lookup")
+    assert first.endswith(points[0]) and points[1] not in first
+    second = await summary.summarize(*args, **options)
+    assert "250자" in engine.summarize.await_args.args[1]
+    assert engine.reply_limit.await_count == 2 and second.endswith(points[1])
 
 
 @pytest.mark.parametrize("data", [b"", b"\xff", b"a" * 2001, b"0" * 17000])
@@ -126,7 +147,9 @@ def test_no_evidence_and_length_overflow_preserve_whole_citations():
 def test_detailed_guide_keeps_eight_points_from_one_source():
     points = [f"단계 {i}에서 " + "가" * 170 for i in range(8)]
     link = discord_format.citation(URL)
-    output = summary._render({"sections": [section(points=points)]}, [link])
+    result = {"sections": [section(points=points)]}
+    assert summary._render(result, [link]).endswith(points[6])
+    output = summary._render(result, [link], body_limit=1900)
     assert link in output
     assert output.splitlines()[1:] == ["- " + point for point in points]
 
@@ -134,12 +157,39 @@ def test_detailed_guide_keeps_eight_points_from_one_source():
 def test_long_first_section_keeps_as_many_whole_points_as_fit():
     link = discord_format.citation(URL)
     points = [f"단계 {i}에서 " + "😺" * 170 for i in range(8)]
-    output = summary._render({"sections": [section(points=points)]}, [link])
+    output = summary._render({"sections": [section(points=points)]}, [link], body_limit=1900)
     assert link in output
     assert len(output.encode("utf-16-le")) // 2 <= discord_format.MAX_MESSAGE
     kept = output.splitlines()[1:]
     assert 3 < len(kept) < len(points)
     assert kept == ["- " + point for point in points[: len(kept)]]
+
+
+def test_small_limit_excludes_long_links_but_includes_headings_and_formatting():
+    links = [discord_format.citation(f"https://example.org/{n}/" + "a" * 500) for n in range(3)]
+    sections = [section(n, "제목", ["😺" * 20]) for n in (1, 2, 3)]
+    output = summary._render({"sections": sections}, links, body_limit=100)
+    assert links[0] in output and links[1] in output and links[2] not in output
+    body = output.replace(" · " + links[0], "").replace(" · " + links[1], "")
+    assert len(body.encode("utf-16-le")) // 2 == 100
+    assert len(output.encode("utf-16-le")) // 2 <= discord_format.MAX_MESSAGE
+
+
+def test_tiny_summary_preserves_conditions_and_citation():
+    link = discord_format.citation(URL)
+    point = "가" * 80 + "인 경우에만 가능해."
+    result = {"sections": [section(heading="긴" * 40, points=[point])]}
+    output = summary._render(result, [link], body_limit=100)
+    assert output == point + " · " + link
+    result["sections"][0]["points"] = ["😺" * 60 + "인 경우에만 가능해."]
+    output = summary._render(result, [link], body_limit=100)
+    assert "답변 길이" in output and "😺" not in output and output.endswith(link)
+
+
+def test_unsafe_content_is_rejected_even_in_an_omitted_point():
+    result = {"sections": [section(points=["가" * 90, "discord.gg/invite"])]}
+    with pytest.raises(ServiceError):
+        summary._render(result, [discord_format.citation(URL)], body_limit=100)
 
 
 def test_discord_sections_without_sources_need_no_model_or_lookup():

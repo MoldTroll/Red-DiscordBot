@@ -17,11 +17,12 @@ import discord
 from redbot.core import commands
 from redbot.core.utils.chat_formatting import pagify
 
-from . import dm_dialogue, output_limits
+from . import dm_dialogue, output_limits, reply_lengths
 from .admin_instance import effort_options
 from .admin_intents import (
     Intent,
     chat_effort_intent,
+    checked_reply_proposal,
     explanation_intent,
     is_chat_effort_request,
     is_chat_model_request,
@@ -32,6 +33,7 @@ from .admin_intents import (
     output_limit_followup,
     output_limit_intent,
     parse_intent,
+    reply_length_intent,
     setting_followup,
 )
 from .budget import BudgetError
@@ -47,8 +49,9 @@ _HELP = (
     "• 쓸 수 있는 모델과 추론 깊이 알려줘\n"
     "• 채팅 추론 수준을 높음으로 바꿔줘 / 채팅 추론 수준을 기본값으로 돌려줘\n"
     "• 출력 토큰 한도 알려줘 / 채팅 출력 한도를 2,048토큰으로 바꿔줘 (오너 DM 전용)\n"
+    "• 답변 길이 알려줘 / 음성 답변을 180자로 해줘 / 검색 요약 길이를 기본값으로 돌려줘 (오너 DM 전용)\n"
     "• DM 자동 해석 켜줘 / DM 자동 해석 꺼줘 (이 봇에 DM으로만 요청)\n"
-    "• 앞으로 존댓말로 말해줘 / 성격을 “짧고 친절하게 답해.”로 교체해줘\n"
+    "• 앞으로 존댓말로 말해줘 / 성격을 “장난기 많고 다정한 말투를 써.”로 교체해줘\n"
     "• 전역 접두사를 !로 바꿔줘 / 임베드 꺼줘 / 언어를 한국어로 바꿔줘\n"
     "• 별빛 서버에서 봇 별명을 루비로 바꿔줘 / 대화 허용해줘\n"
     "• 음성 참여 범위를 채널 참여자로 바꿔줘 / 대화 기록을 10분 6쌍으로 바꿔줘\n"
@@ -479,6 +482,15 @@ class OwnerAssistant:
             local = question
             output = output_limit_intent(local)
         recent = self._recent(request)
+        length = reply_length_intent(local)
+        linked = None
+        if scope is None and recent and recent.key in reply_lengths.KEYS:
+            contextual = reply_length_intent(local, recent.key)
+            if contextual and contextual != length:
+                length, linked = contextual, recent
+        if dm and length and not _sensitive(text):
+            await self.run(ctx, partial(self._reply_length, request, scope, length, linked))
+            return True
         followup = None
         if dm and scope is None and recent and output is None:
             followup = output_limit_followup(local, recent.key)
@@ -533,6 +545,7 @@ class OwnerAssistant:
             and not secret
             and not auto
             and not output
+            and not length
             and not looks_like_setting(question)
         ):
             dm_question = dm and re.search(r"(?:[?？]|줘요?|고 *싶어(?:요)?|궁금해(?:요)?)[.!~]*$", question)
@@ -542,7 +555,9 @@ class OwnerAssistant:
                 return False
         if message.attachments or not await self._owner(request):
             return True
-        if not dm and output and not secret:
+        if not dm and length and not secret:
+            action = partial(self._send, request, "답변 길이는 이 봇에 DM으로 요청해 주세요.")
+        elif not dm and output and not secret:
             action = partial(self._send, request, "출력 한도는 이 봇에 DM으로 요청해 주세요.")
         elif secret or re.search(r"토큰|token", question, re.I) or (unclear and _sensitive(text)):
             action = partial(self._send, request, "인증 정보는 설정 도우미에서 다룰 수 없어요.")
@@ -696,7 +711,10 @@ class OwnerAssistant:
         ]
         offers = {}
         for tool in self.tools.values():
-            if not tool.ai or (ctx.guild is not None and tool.key == "output_limits"):
+            if not tool.ai or (
+                ctx.guild is not None
+                and (tool.key == "output_limits" or tool.key in reply_lengths.KEYS)
+            ):
                 continue
             global_scope = scope == "global" or (
                 scope is None and (not ctx.guild or not tool.guild_command)
@@ -709,6 +727,34 @@ class OwnerAssistant:
             ):
                 offers[tool.key] = tool
         return offers
+
+    async def _reply_length(self, ctx, scope, intent, recent):
+        if scope not in (None, "global"):
+            return await self._send(ctx, "답변 길이는 이 봇 전체 설정이에요. 서버 이름을 빼고 요청해 주세요.")
+        if recent and recent is not self._recent(ctx):
+            return await self._send(ctx, "‘답변 길이 알려줘’로 직전 설정을 다시 확인해 주세요.")
+        if intent.key != "reply_lengths" or intent.value is None:
+            return await self._route(ctx, scope, None, intent)
+
+        def reply(request, text, new_scope, new_target, question):
+            if new_scope is not None:
+                return None
+            name = re.sub(r"(?:이?요|으?로(?: *해 *줘)?)$", "", text)
+            choice = reply_length_intent(f"{name} 길이")
+            if choice and choice.key in reply_lengths.LABELS and choice.value is None:
+                return partial(self._preview, request, None, Intent(choice.key, intent.value))
+
+        menu = _Menu(self, ctx)
+        menu.reply = reply
+        for key, label in reply_lengths.LABELS.items():
+            menu.button(label, partial(self._preview, ctx, None, Intent(key, intent.value)))
+        self._clear_recent(ctx.author.id)
+        value = "기본값으로" if intent.value == "default" else f"{int(intent.value):,}자로"
+        return await self._send(
+            ctx,
+            f"어느 용도의 답변 길이를 {value} 바꿀까요? ‘음성’처럼 답하거나 버튼을 고르세요. ‘적용’을 눌러야 저장돼요.",
+            menu,
+        )
 
     async def _offer_ai(self, ctx, scope, target, question, *, auto=False):
         if len(question) > MAX_TRANSCRIPT_CHARS:
@@ -738,6 +784,7 @@ class OwnerAssistant:
             if not is_chat_effort_request(question):
                 tools.pop("chat_effort", None)
             intent = await engine.interpret_setting(question, tools=tools, can_send=permitted)
+            intent = checked_reply_proposal(question, intent)
             key = intent.value if intent.key in ("explain", "needs_value") else intent.key
             if key in tools and self._tool(key) is not tools[key]:
                 raise SettingsError("설정 도구가 바뀌었어요. 다시 요청해 주세요.")
@@ -1138,7 +1185,7 @@ class OwnerAssistant:
             lines = [scope]
             has_summary = False
             for tool in self.tools.values():
-                if ctx.guild is not None and tool.key == "output_limits":
+                if ctx.guild is not None and tool.key in ("output_limits", "reply_lengths"):
                     continue
                 name = tool.guild_command if guild else tool.global_command
                 if not tool.overview or not name or not self.bot.get_command(name):
@@ -1163,7 +1210,17 @@ class OwnerAssistant:
             scope = "같은 예산 그룹의 모든 봇"
         title = f"{scope} · {tool.label}"
         if intent.value is None or after is None:
-            if key == "output_limits":
+            if key == "reply_lengths":
+                before += (
+                    f"\n{tool.note}\n어느 용도의 답변을 최대 몇 자로 할까요? "
+                    "2분 안에 ‘채팅은 800자로’ 또는 ‘검색 요약은 기본값으로’처럼 보내 주세요."
+                )
+            elif key in reply_lengths.DEFAULTS:
+                before += (
+                    f"\n{tool.note}\n최대 몇 자로 할까요? 2분 안에 글자 수"
+                    f"({reply_lengths.length_range(key)})나 ‘기본값으로 돌려줘’를 보내 주세요."
+                )
+            elif key == "output_limits":
                 before += (
                     "\n한도에는 추론도 포함돼요. OpenAI 웹 검색은 요약과 같은 한도를 써요.\n"
                     f"바꾸려면 2분 안에 ‘채팅은 8192로 올려줘’처럼 용도와 새 값({output_limits.RANGE})을 보내 주세요. "

@@ -156,22 +156,53 @@ async def test_progress_follows_selected_game_tool_through_lookup(monkeypatch):
     assert result == chat_tools.ToolResult("**패치**", "공개 자료를 요약했어.", ("lol", source.url))
 
 
+@pytest.mark.parametrize("via_tool", [False, True])
+@pytest.mark.parametrize("provider", ["openai", "searxng"])
+async def test_direct_and_tool_paths_use_one_search_and_one_summary(
+    monkeypatch, via_tool, provider
+):
+    settings = {**lookup.DEFAULT_LOOKUP, "web": True, "provider": provider}
+    monkeypatch.setattr(lookup, "read_lookup", AsyncMock(return_value=settings))
+    monkeypatch.setattr(lookup, "_claim", AsyncMock(return_value=(settings, None)))
+    summarize = AsyncMock(return_value="공연 요약")
+    monkeypatch.setattr(lookup, "summarize", summarize)
+    local = AsyncMock(return_value=[Source("공연", "https://example.org/a", "공연 시작")])
+    monkeypatch.setattr(websearch, "local_search", local)
+    engine = Mock(
+        dispatch_search=AsyncMock(return_value=search_response()),
+        respond=AsyncMock(return_value=services.ToolCall("public_search", {"action": "search"})),
+    )
+    cog, guard = Mock(), AsyncMock(return_value=True)
+    question = "인터넷에서 공연 좀 찾아봐 줄래?" if via_tool else "공연 검색해줘"
+    if via_tool:
+        assert lookup.route(question) is None
+        await chat_tools.respond(
+            cog, 7, [services.Turn("A", "12:00", question)], None, engine, "성격", guard
+        )
+    else:
+        await chat_tools.run_lookup(cog, 7, lookup.route(question, None), engine, "성격", guard)
+    assert engine.dispatch_search.await_count == (provider == "openai")
+    assert local.await_count == (provider == "searxng")
+    summarize.assert_awaited_once()
+    assert summarize.await_args.args[3] == (question if via_tool else "공연")
+
+
 async def test_direct_search_reports_only_stages_that_started(monkeypatch):
     settings = {**lookup.DEFAULT_LOOKUP, "web": True}
     claim = AsyncMock(return_value=(None, "여기선 웹 검색이 꺼져 있어."))
     monkeypatch.setattr(lookup, "_claim", claim)
     monkeypatch.setattr(lookup, "summarize", AsyncMock(return_value="**공연**"))
-    engine = Mock(search_web=AsyncMock(return_value={}))
+    engine = Mock(dispatch_search=AsyncMock(return_value={}))
     args = Mock(), 7, lookup.Request(None, "공연"), engine, "성격", AsyncMock(return_value=True)
     stages = []
     await chat_tools.run_lookup(*args, progress=stages.append)
     assert not stages
-    engine.search_web.assert_not_awaited()
+    engine.dispatch_search.assert_not_awaited()
     claim.return_value = settings, None
     await chat_tools.run_lookup(*args, progress=stages.append)
     assert stages == ["search"]
     stages.clear()
-    engine.search_web.return_value = search_response()
+    engine.dispatch_search.return_value = search_response()
     await chat_tools.run_lookup(*args, progress=stages.append)
     assert stages == ["search", "summarize"]
 
@@ -182,7 +213,7 @@ async def test_lookup_preserves_permission_and_output_errors_for_mention_handler
 ):
     settings = {**lookup.DEFAULT_LOOKUP, "web": True}
     monkeypatch.setattr(lookup, "_claim", AsyncMock(return_value=(settings, None)))
-    engine = Mock(search_web=AsyncMock(side_effect=services.ServiceError(code=code)))
+    engine = Mock(dispatch_search=AsyncMock(side_effect=services.ServiceError(code=code)))
     args = Mock(), 7, lookup.Request(None, "공연"), engine, "성격", AsyncMock(return_value=True)
     with pytest.raises(services.ServiceError) as exc:
         await chat_tools.run_lookup(*args)
@@ -195,7 +226,8 @@ async def test_web_only_sends_query_then_summary_uses_selected_model(monkeypatch
     budget = Mock()
     engine = services.CharacterEngine(None, "mock", "chat-model", budget=budget)
     options = dict(model="gpt-6.2-sol", effort="high", can_send=AsyncMock(return_value=True))
-    data = await engine.search_web("공연", **options)
+    sources = await websearch.search_web(None, engine, "openai", "공연", **options)
+    request.assert_awaited_once()
     payload = request.await_args.kwargs["json"]
     assert payload["input"] == "공연" and payload["store"] is False
     assert payload["max_tool_calls"] == 1 and payload["tools"][0]["type"] == "web_search"
@@ -203,10 +235,11 @@ async def test_web_only_sends_query_then_summary_uses_selected_model(monkeypatch
     assert budget.reserve.call_args.args[1] > 128 * 1024
     assert budget.reserve.call_args.args[2:] == (services.LOOKUP_OUTPUT_TOKENS, True, True)
     assert budget.finish.call_args.args[-1] == 1
-    assert websearch.openai_sources(data) == [
+    assert sources == [
         Source("공연", "https://example.org/a", "공연 시작"),
         Source("축제", "https://example.org/b", "토요일"),
     ]
+    data = search_response()
     data["output"].pop(0)
     assert websearch.openai_sources(data) == []
     data["output"][0]["content"][0]["text"] = '{"sections":[]}'
