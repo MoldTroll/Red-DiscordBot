@@ -1125,3 +1125,30 @@ def test_character_cli_rechecks_source_after_read(instance, monkeypatch):
     args = ["--directory", str(instance), "character", "apply", "--file", str(source), "--expect"]
     assert configure.main([*args, revision]) == 1
     assert (instance / "character.md").read_bytes() == original
+
+
+@pytest.mark.usefixtures("supports_acl_change")
+def test_phonetic_settings_use_same_checks_and_preserve_existing_values(instance):
+    config = instance / "voicechat.json"
+    original = json.loads(config.read_bytes())
+    original.pop("phonetic_names")
+    config.write_text(json.dumps(original), encoding="utf-8")
+    assert settings.read_settings(instance).phonetic_names == ()
+    before = revision(instance)
+    change = {"phonetic_names": ["별램비"]}
+    assert apply(instance, write_patch(instance, change), before) == 0
+    assert json.loads(config.read_bytes()) == {**original, **change}
+    assert settings.read_settings(instance).phonetic_names == ("별램비",)
+    assert apply(instance, write_patch(instance, {"phonetic_names": []}), before) == 1
+
+
+@pytest.mark.parametrize("invalid", [True, "별램비", ["별램"], ["abc"], ["가" * 33], ["별램비"] * 18])
+def test_invalid_phonetic_setting_does_not_block_text(instance, invalid):
+    before = revision(instance)
+    change = {"phonetic_names": invalid}
+    assert apply(instance, write_patch(instance, change), before) == 1
+    assert before == revision(instance)
+    raw = {**json.loads((instance / "voicechat.json").read_bytes()), **change}
+    with pytest.raises(settings.SettingsError):
+        settings.read_settings(instance, values=raw)
+    assert settings.read_settings(instance, values=raw, text_only=True).phonetic_names == ()

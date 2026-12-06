@@ -36,6 +36,7 @@ def _description(bot, session, token):
         "최근 2분의 전사와 재생한 봇 답변을 합해 최대 20개를 임시 화자 표시·시각과 함께 기억해요.\n"
         "**다른 참여자가** 봇 이름을 언급하거나 이어 말해도 내 말이 포함된 대화와 "
         "호출 이름·캐릭터 설정을 OpenAI에 보낼 수 있어요. "
+        "비슷한 발음으로 불러도 전송될 수 있어요. 허용한 이름은 voicechat names로 확인할 수 있어요. "
         f"{followup}\n"
         "답변과 감정은 TTS 서버로, CLOVA 사용 시 NAVER Cloud CLOVA Dubbing으로도 전송돼요. "
         "운영자에게 API 비용이 발생할 수 있고 **채널에 있는 누구나 답변을 들어요.**\n\n"

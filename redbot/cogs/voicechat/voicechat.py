@@ -42,6 +42,7 @@ NOTICE = (
     "최근 2분 안의 전사와 재생을 마친 봇 답변을 합해 최대 20개를 임시 화자 표시·시각과 함께 메모리에 보관합니다. "
     "참여자가 봇 이름을 언급하거나 답을 받은 사람이 후속 시간 안에 말하면 "
     "이 대화와 호출 이름·캐릭터 설정을 OpenAI에 보낼 수 있습니다. "
+    "비슷한 발음을 허용한 호출 이름도 전송 대상입니다. voicechat names로 확인하세요. "
     "답변과 감정은 TTS 서버에 보내며, CLOVA 백엔드 사용 시 NAVER Cloud CLOVA Dubbing에도 전송됩니다. "
     "답변은 채널 전체에 들립니다. 공용 STT 원문 기록은 별도 동의가 필요합니다. 버튼 또는 DM의 voicechat consent 명령에서 언제든 철회할 수 있습니다. 관리자는 voicechat stop으로 종료할 수 있습니다."
 )
@@ -530,7 +531,12 @@ class VoiceChat(commands.Cog):
             session = self._sessions.sessions.get(guild.id)
         names = session.current_names() if session else self._spoken_names(guild, settings.names)
         await ctx.send(
-            name_report(names, guild.members, guild.me.id if guild.me else self.bot.user.id),
+            name_report(
+                names,
+                guild.members,
+                guild.me.id if guild.me else self.bot.user.id,
+                phonetic_names=session.phonetic_names if session else settings.phonetic_names,
+            ),
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
@@ -636,6 +642,7 @@ class VoiceChat(commands.Cog):
                 settings.character,
                 services,
                 timing=settings.timing,
+                phonetic_names=settings.phonetic_names,
                 previous_voice_state=previous_voice_state,
                 session_id=session_id,
                 audience=audience,
