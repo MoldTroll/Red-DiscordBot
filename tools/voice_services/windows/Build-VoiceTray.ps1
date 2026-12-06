@@ -89,7 +89,11 @@ foreach ($name in $roles) {
         if ($name -eq 'TTS') {
             $local = Join-Path $workerRoot 'requirements-tts-local.txt'
             $piper = Join-Path $workerRoot 'piper_plus.py'
-            if ($release -or (Test-Path -LiteralPath $local -PathType Leaf)) { $files += $local }
+            if ($release -or (Test-Path -LiteralPath $local -PathType Leaf)) {
+                $files += $local
+                $character = Join-Path $workerRoot 'voice_character.py'
+                if ($WinUI -or (Test-Path -LiteralPath $character -PathType Leaf)) { $files += $character }
+            }
             if ($release -or (Test-Path -LiteralPath $piper -PathType Leaf)) {
                 $files += $piper
                 $files += Join-Path $workerRoot 'requirements-tts-piper.txt'

@@ -191,7 +191,8 @@ namespace RedVoiceTray
             if (!string.IsNullOrEmpty(inherited))
             {
                 bool piper = string.Equals(inherited, "piper", StringComparison.OrdinalIgnoreCase);
-                if ((profile == "piper" && !piper) || (profile == "clova" && piper))
+                bool character = string.Equals(inherited, "qwen-character", StringComparison.OrdinalIgnoreCase);
+                if ((profile == "piper" && !piper) || (profile == "clova" && piper) || (profile != "local" && character))
                     throw new SetupError("TTS_BACKEND conflicts with the installed TTS profile");
                 return;
             }

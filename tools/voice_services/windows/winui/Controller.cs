@@ -11,6 +11,38 @@ using Microsoft.Win32.SafeHandles;
 
 namespace RedVoiceTray;
 
+#if TTS
+internal sealed record VoiceSummary(string Backend, string Speaker, string CharacterId, double? Pitch, double? Speed)
+{
+    internal static VoiceSummary From(Dictionary<string, string> values)
+    {
+        string backend = values.GetValueOrDefault("TTS_BACKEND");
+        if (backend == "qwen-character")
+        {
+            try
+            {
+                var profile = Character.Read(values.GetValueOrDefault("TTS_QWEN_CHARACTER"));
+                return new(backend, null, profile.Id, profile.Pitch, profile.Speed);
+            }
+            catch (SetupError) { return null; }
+        }
+
+        VoiceSummary Preset(string key, string[] speakers)
+        {
+            string name = values.GetValueOrDefault(key);
+            return speakers.Contains(name) ? new(backend, name, null, null, null) : null;
+        }
+        return backend switch
+        {
+            "qwen" => Preset("TTS_QWEN_SPEAKER", Settings.QwenSpeakers),
+            "piper" => Preset("TTS_PIPER_SPEAKER", Settings.PiperSpeakers),
+            "clova" => Preset("CLOVA_SPEAKER", Settings.Speakers),
+            _ => null
+        };
+    }
+}
+#endif
+
 internal sealed record Result(bool Success, string Message, string Revision, string State)
 {
 #if STT
@@ -18,6 +50,8 @@ internal sealed record Result(bool Success, string Message, string Revision, str
     public int DebugSeconds { get; init; }
     public string DebugFile { get; init; } = "";
     public string DebugError { get; init; } = "";
+#elif TTS
+    public VoiceSummary Voice { get; init; }
 #endif
 }
 
@@ -221,8 +255,15 @@ internal static class Controller
             try
             {
                 var snapshot = Settings.Read();
+#if TTS
+                // 실행 중에 새 설정을 저장해도 이 워커를 시작할 때의 목소리를 표시한다.
+                var voice = VoiceSummary.From(snapshot.Values);
+#endif
                 worker = Worker.Start(snapshot);
                 status = new(false, "워커를 시작하고 있습니다.", snapshot.Revision, "starting");
+#if TTS
+                status = status with { Voice = voice };
+#endif
                 nextProbe = 0;
             }
             catch (SetupError e)

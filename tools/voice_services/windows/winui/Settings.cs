@@ -92,6 +92,7 @@ internal static class Settings
             values["TTS_MAX_REQUESTS_PER_MINUTE"] = "30";
             values["TTS_TIMEOUT_SECONDS"] = "60";
             values["TTS_QWEN_SPEAKER"] = "Sohee";
+            values["TTS_QWEN_CHARACTER"] = "";
             values["TTS_PIPER_SPEAKER"] = "nangdok";
             values["CLOVA_SPEAKER"] = "vara";
             values["CLOVA_CLIENT_ID_FILE"] = "";
@@ -162,10 +163,12 @@ internal static class Settings
         return new Snapshot(revision, values);
     }
 
-    internal static Snapshot Read()
+    internal static Snapshot Read(Snapshot previous = null)
     {
         byte[] bytes = ReadConfig();
-        return Effective(Revision(bytes), bytes.Length == 0 ? new() : Parse(bytes));
+        string revision = Revision(bytes);
+        if (previous?.Revision == revision) return previous;
+        return Effective(revision, bytes.Length == 0 ? new() : Parse(bytes));
     }
 
     internal static Snapshot Apply(string expectedRevision, IReadOnlyDictionary<string, string> patch)
@@ -392,10 +395,16 @@ internal static class Settings
             Credential(snapshot, "CLOVA_CLIENT_ID", 4096);
             Credential(snapshot, "CLOVA_CLIENT_SECRET", 4096);
         }
-        else if (values["TTS_BACKEND"] == "qwen")
+        else if (values["TTS_BACKEND"] is "qwen" or "qwen-character")
         {
             if (profile != "local") throw new SetupError("Qwen3-TTS를 사용하려면 Local 프로필로 설치하세요.");
-            if (Array.IndexOf(QwenSpeakers, values["TTS_QWEN_SPEAKER"]) < 0)
+            if (values["TTS_BACKEND"] == "qwen-character")
+            {
+                if (!File.Exists(Path.Combine(Tray.DirectoryPath, "voice_character.py")))
+                    throw new SetupError("Local 프로필에 voice_character.py를 설치하세요.");
+                Character.Read(values["TTS_QWEN_CHARACTER"]);
+            }
+            else if (Array.IndexOf(QwenSpeakers, values["TTS_QWEN_SPEAKER"]) < 0)
                 throw new SetupError("Qwen3-TTS 기본 화자를 선택하세요.");
             if (values["HF_HUB_OFFLINE"] is not ("0" or "1"))
                 throw new SetupError("오프라인 모드를 0 또는 1로 지정하세요.");

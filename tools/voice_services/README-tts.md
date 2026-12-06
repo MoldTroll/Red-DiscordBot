@@ -18,7 +18,7 @@ python -m pip check
 
 | 환경 변수 | 값 또는 기본값 |
 | --- | --- |
-| `TTS_BACKEND` | `clova` (기본값) 또는 `qwen` |
+| `TTS_BACKEND` | `clova` (기본값), `qwen`, `qwen-character` 또는 `piper` |
 | `VOICE_SERVICE_TOKEN_FILE` | 필수. 봇과 TTS 워커가 공유하는 Bearer 토큰 파일 경로. |
 | `VOICE_HOST`, `VOICE_PORT` | 기본값 `127.0.0.1`, `8766` |
 | `CLOVA_CLIENT_ID_FILE`, `CLOVA_CLIENT_SECRET_FILE` | CLOVA 클라이언트 ID 파일과 비밀 키 파일 경로. CLOVA 워커만 읽는다. |
@@ -66,6 +66,14 @@ python tools/voice_services/service_tts.py
 캐시 위치를 고정하려면 최초 다운로드 전에 `HF_HOME`을 설정한다. 가중치가 준비된 뒤 같은 캐시에서 `HF_HUB_OFFLINE=1`로 재기동해 오프라인 준비 상태를 확인할 수 있다. 워커는 시작할 때 GPU 0에 BF16과 eager attention으로 모델을 한 번 로드하고 준비가 끝나면 HTTP를 연다. `TTS_QWEN_SPEAKER`로 선택한 화자에게 한국어로 각 감정에 대응하는 고정 지시문을 전달한다. 모델이 반환한 샘플레이트를 사용해 mono PCM16 WAV로 변환한다. [공식 CustomVoice 모델 카드](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice)
 
 기본 화자는 한국어가 모국어인 `Sohee`다. `Vivian`, `Serena`, `Uncle_Fu`, `Dylan`, `Eric`, `Ryan`, `Aiden`, `Ono_Anna`도 한국어로 합성한다. 화자를 바꿀 때는 워커를 재시작한다. 요청별로는 감정만 지정하며 같은 워커에 연결된 모든 봇이 같은 화자를 사용한다.
+
+### 한국어 캐릭터 만들기
+
+[Windows Local MCP](WINDOWS.md#한국어-캐릭터-음성)에서 원하는 음색과 말투를 설명하면 [VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign/tree/5ecdb67327fd37bb2e042aab12ff7391903235d3)이 한국어 기준 대사를 읽는다. 캐릭터를 선택하면 워커가 시작할 때 [Base](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base/tree/fd4b254389122332181a7c3db7f27e918eec64e3)로 기준 음성과 대사를 분석한 뒤 새 문장마다 재사용한다. 두 모델의 고정 리비전 파일이 캐시에 있으면 `HF_HUB_OFFLINE=1`로 사용할 수 있다. 후보 생성 중에는 실행 중인 워커와 별도로 GPU 메모리를 사용한다.
+
+CLI에서는 `python -I tools/voice_services/voice_character.py`의 표준 입력으로 UTF-8 JSON 객체 한 개를 보낸다. `id`는 매번 새로 생성한 UUID의 소문자 32자리 16진수다. `action=design`에는 `id, description, text, pitch, speed`가 필요하다. `action=adjust`에는 `id, source, pitch, speed`를 지정한다. `source`는 이전 ID다. 성공하면 종료 코드 0과 함께 스크립트 옆 `characters/<id>/`에 `profile.json`, `reference.wav`, `preview.wav`가 생긴다. 설명과 대사는 평문으로 보관하므로 개인정보를 넣지 않는다.
+
+워커에는 `TTS_BACKEND=qwen-character`와 `TTS_QWEN_CHARACTER=<id>`를 지정한다. `--check-config`는 기준 음성을 검사한다. 모델 로드와 실제 발음은 기동 후 별도로 확인한다. 기본값인 `pitch=0, speed=1`에서는 가속 설치 시 PCM 스트리밍을 사용할 수 있다. 음높이 또는 속도를 보정하면 PATH의 SoX로 문장 전체를 처리한 뒤 WAV를 반환한다. 일반 Base는 기준 음성의 말투를 따르며 별도 감정 지시를 받지 않는다. 가속 모드에서 기쁨·슬픔·분노 지시는 실험적이며, 문장마다 음색과 억양이 달라질 수 있다.
 
 ### 선택 설치 — CUDA 그래프와 스트리밍
 
