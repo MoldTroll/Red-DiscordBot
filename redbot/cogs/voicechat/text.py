@@ -1,4 +1,4 @@
-"""직접 멘션을 보낸 채널별로 캐릭터와 주고받은 짧은 대화만 기억한다."""
+"""봇 계정이나 전용 역할을 멘션한 채널별로 짧은 캐릭터 대화만 기억한다."""
 
 import asyncio
 import copy
@@ -20,7 +20,7 @@ from .settings import SettingsError, build_engine, read_settings
 log = logging.getLogger("red.cogs.voicechat")
 MAX_TEXT_CHANNELS = 64
 DISCORD_TIMEOUT = 30
-_ADDRESS = re.compile(r"<@!?([0-9]+)>\s+")
+_ADDRESS = re.compile(r"<@([!&]?)([0-9]+)>\s+")
 _EXTRA_MENTION = re.compile(r"<@[!&]?[0-9]+>")
 
 
@@ -35,16 +35,32 @@ def _question(message):
     ):
         return None
     match = _ADDRESS.match(message.content)
-    if (
-        match is None
-        or match[1] != str(me.id)
-        or not any(user.id == me.id for user in message.mentions)
-    ):
+    if match is None:
+        return None
+    role = None
+    if match[1] == "&":
+        # 이름이나 본문만으로 판단하지 않고 Discord가 실제 멘션으로 전달한 역할을 찾는다.
+        role = next((r for r in message.role_mentions if str(r.id) == match[2]), None)
+        if role is None or role.id == message.guild.id:
+            return None
+    elif match[2] != str(me.id) or not any(user.id == me.id for user in message.mentions):
         return None
     question = message.content[match.end() :].strip()
     if 0 < len(question) <= MAX_TRANSCRIPT_CHARS and not _EXTRA_MENTION.search(question):
-        return question
+        return question, role
     return None
+
+
+def _dedicated_role(bot, guild, role):
+    me = guild.me
+    if me is None or me.get_role(role.id) is not role:
+        return False
+    if role.managed:
+        return role.tags is not None and role.tags.bot_id == me.id
+    # 멤버 일부만 보이면 공용 역할을 전용 역할로 오인할 수 있다.
+    if role.tags is not None or not bot.intents.members or not guild.chunked:
+        return False
+    return all(member.id == me.id or member.get_role(role.id) is None for member in guild.members)
 
 
 def _load_character(directory, http, budget):
@@ -210,8 +226,11 @@ class TextMentions:
     async def handle(self, message):
         if message.guild is None or not self.cog._is_allowed(message.guild.id):
             return
-        question = _question(message)
-        if question is None or len(self._active) >= MAX_TEXT_CHANNELS:
+        addressed = _question(message)
+        if addressed is None or len(self._active) >= MAX_TEXT_CHANNELS:
+            return
+        question, role = addressed
+        if role is not None and not _dedicated_role(self.cog.bot, message.guild, role):
             return
         # 멤버 캐시가 없는 구성은 이벤트의 작성자로 현재 질문만 허용한다.
         # 처음에 캐시된 멤버가 나중에 사라지면 퇴장 전의 권한으로 되돌아가지 않는다.
@@ -247,6 +266,7 @@ class TextMentions:
                 await self._permitted(message, uncached_author, history_used)
                 and self.cog._is_allowed(key[0])
                 and self.channels.get(key) is room
+                and (role is None or _dedicated_role(self.cog.bot, message.guild, role))
                 and asyncio.get_running_loop().time() < expires
             )
 

@@ -74,8 +74,13 @@ async def chat(red, empty_guild, monkeypatch, tmp_path):
     monkeypatch.setattr(red, "get_channel", channels.get)
     message_ids = count(discord.utils.time_snowflake(discord.utils.utcnow()))
 
-    def message(content, *, target=channel):
-        data = {"id": str(next(message_ids)), "type": 0, "content": content, "mention_roles": []}
+    def message(content, *, target=channel, role_ids=()):
+        data = {
+            "id": str(next(message_ids)),
+            "type": 0,
+            "content": content,
+            "mention_roles": [str(i) for i in role_ids],
+        }
         msg = discord.Message(state=red._connection, channel=target, data=data)
         msg.author = author
         msg.mentions = [guild.get_member(i) or discord.Object(id=i) for i in set(msg.raw_mentions)]
@@ -318,6 +323,108 @@ async def test_only_an_explicit_human_question_is_accepted(chat, case):
     chat.request.assert_not_awaited()
     chat.channel.send.assert_not_awaited()
     assert chat.cog._budget.report()["totals"]["requests"] == 0
+
+
+@pytest.fixture
+def bot_role(chat, monkeypatch):
+    guild = chat.guild
+    state = guild._state = chat.cog.bot._connection
+    monkeypatch.setattr(state._intents, "members", True)
+    monkeypatch.setattr(state._intents, "message_content", True)
+    guild.chunked = True
+    guild.members = [guild.me, chat.author]
+    guild._members = {m.id: m for m in guild.members}
+    for member in guild.members:
+        member.guild = guild
+        member._roles = discord.utils.SnowflakeList([])
+        member.get_role.side_effect = discord.Member.get_role.__get__(member)
+
+    def assign(*, managed_by=None, role_id=BOT_ID + 2):
+        data = {"id": str(role_id), "name": "대화", "managed": managed_by is not None}
+        if managed_by is not None:
+            data["tags"] = {"bot_id": str(managed_by)}
+        role = discord.Role(state=state, guild=guild, data=data)
+        guild.get_role.side_effect = {role.id: role}.get
+        guild.me._roles.add(role.id)
+        return role
+
+    return assign
+
+
+@pytest.mark.parametrize("managed_by", [BOT_ID, None])
+async def test_dedicated_role_mention_through_gateway(chat, gateway, bot_role, managed_by):
+    role = bot_role(managed_by=managed_by)
+    if managed_by == BOT_ID:
+        # Discord가 관리하는 봇 전용 역할은 멤버 목록이 불완전해도 식별할 수 있다.
+        chat.guild.chunked = False
+    await chat.cog.allow.callback(chat.cog, chat.owner, chat.guild.id)
+    await gateway(chat.message(f"{role.mention} 첫 질문", role_ids=[role.id]))
+    chat.channel.send.assert_awaited_once()
+    assert sent_texts(chat.request.await_args) == ["첫 질문"]
+    await gateway(chat.message(f"{MENTION} 후속 질문"))
+    assert sent_texts(chat.request.await_args) == ["첫 질문", REPLY.text, "후속 질문"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "shared",
+        "unassigned",
+        "other_bot",
+        "other_managed",
+        "default",
+        "unresolved",
+        "incomplete_cache",
+        "no_members_intent",
+        "extra_mention",
+        "unallowed",
+        "no_send",
+    ],
+)
+async def test_rejected_role_mentions_never_use_budget(chat, bot_role, case):
+    cog, guild = chat.cog, chat.guild
+    if case != "unallowed":
+        await cog.allow.callback(cog, chat.owner, guild.id)
+    role = bot_role(
+        managed_by=OTHER_ID if case == "other_bot" else None,
+        role_id=guild.id if case == "default" else BOT_ID + 2,
+    )
+    content = f"<@&{role.id}> 질문"
+    if case == "shared":
+        chat.author._roles.add(role.id)
+    elif case == "other_managed":
+        role.managed = True
+    elif case == "unassigned":
+        guild.me._roles.remove(role.id)
+    elif case == "incomplete_cache":
+        guild.chunked = False
+    elif case == "no_members_intent":
+        cog.bot._connection._intents.members = False
+    elif case == "extra_mention":
+        content += f" {MENTION}"
+    elif case == "no_send":
+        chat.channel.permissions_for.return_value.send_messages = False
+    msg = chat.message(content, role_ids=[] if case == "unresolved" else [role.id])
+    await cog._text.handle(msg)
+    chat.request.assert_not_awaited()
+    chat.channel.send.assert_not_awaited()
+    assert cog._budget.report()["totals"]["requests"] == 0
+
+
+async def test_sharing_role_during_reservation_stops_request(chat, bot_role, monkeypatch):
+    cog = chat.cog
+    role = bot_role()
+    await cog.allow.callback(cog, chat.owner, chat.guild.id)
+
+    async def share():
+        chat.author._roles.add(role.id)
+
+    after_reservation(monkeypatch, cog, share)
+    await cog._text.handle(chat.message(f"{role.mention} 질문", role_ids=[role.id]))
+    assert chat.author.get_role(role.id) is role
+    chat.request.assert_not_awaited()
+    chat.channel.send.assert_not_awaited()
+    assert cog._budget.report()["totals"]["requests"] == 0
 
 
 async def test_only_delivered_conversation_in_same_channel_or_thread_is_recalled(chat):
