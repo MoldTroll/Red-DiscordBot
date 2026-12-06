@@ -65,7 +65,7 @@ internal static class Controller
 
     internal static async Task<Result> SendAsync(string command)
     {
-        bool supported = command is "start" or "stop" or "restart" or "status" or "exit";
+        bool supported = command is "start" or "stop" or "restart" or "status" or "exit" or "update-exit";
 #if STT
         supported |= command is "debug-start" or "debug-stop" or "debug-status";
 #endif
@@ -125,7 +125,7 @@ internal static class Controller
             string command = Encoding.ASCII.GetString(buffer, 0, count);
             service.Refresh();
             var result = await service.ActAsync(command);
-            exit = command == "exit";
+            exit = result.Success && command is ("exit" or "update-exit");
             timeout.CancelAfter(2000);
             await pipe.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(result), timeout.Token);
             // Disconnect는 아직 읽지 않은 응답을 버리므로 클라이언트가 읽고 닫을 때까지 기다린다.
@@ -163,6 +163,13 @@ internal static class Controller
                         await UpdateTraceAsync("debug-status");
 #endif
                     return status;
+                case "update-exit":
+                    if (!Tray.InstallLocked) return status with { Success = false };
+#if STT
+                    if (status.DebugSeconds > 0 || status.DebugError == Result.TraceUnavailable)
+                        return status with { Success = false };
+#endif
+                    goto case "exit";
                 case "exit":
                 case "stop":
                     Stop();

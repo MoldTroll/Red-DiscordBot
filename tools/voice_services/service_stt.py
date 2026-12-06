@@ -8,6 +8,7 @@ import logging
 import os
 import struct
 import sys
+import sysconfig
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -89,8 +90,12 @@ class Config:
         if port > 65535:
             raise ValueError("VOICE_PORT must be at most 65535")
         device = os.environ.get("STT_DEVICE", "cpu")
-        if device not in ("cpu", "cuda"):
-            raise ValueError("STT_DEVICE must be cpu or cuda")
+        if device not in ("cpu", "cuda", "vulkan"):
+            raise ValueError("STT_DEVICE must be cpu, cuda or vulkan")
+        if device == "vulkan" and (
+            backend != "whisper.cpp" or sysconfig.get_platform() != "win-amd64"
+        ):
+            raise ValueError("STT_DEVICE=vulkan requires whisper.cpp on Windows x64")
         path = os.environ.get("STT_MODEL")
         if not path:
             raise ValueError("Set STT_MODEL to a local model")
@@ -105,11 +110,21 @@ class Config:
             runtime = Path(runtime_value).expanduser().resolve()
             if not runtime_value or not (runtime / "whisper.dll").is_file():
                 raise ValueError("STT_WHISPER_CPP_DIR must contain the pinned whisper.dll")
+            if device == "vulkan":
+                for name in ("ggml.dll", "ggml-base.dll", "ggml-vulkan.dll"):
+                    if not (runtime / name).is_file():
+                        raise ValueError(f"STT_WHISPER_CPP_DIR must contain {name}")
+                if not (runtime / "ggml-cpu.dll").is_file() and not any(
+                    dll.is_file() for dll in runtime.glob("ggml-cpu-*.dll")
+                ):
+                    raise ValueError("STT_WHISPER_CPP_DIR requires a ggml-cpu DLL for VAD")
             bridge = Path(os.environ.get("STT_WHISPER_CPP_BRIDGE", "")).expanduser()
             if not bridge.is_absolute() or not bridge.is_file():
                 raise ValueError(
                     "STT_WHISPER_CPP_BRIDGE must be an absolute path to the bridge DLL"
                 )
+            if device == "vulkan" and not bridge.with_name("ggml-silero-v6.2.0.bin").is_file():
+                raise ValueError("STT_WHISPER_CPP_BRIDGE requires ggml-silero-v6.2.0.bin")
             if cpu_threads > 2**31 - 1:
                 raise ValueError("STT_CPU_THREADS exceeds the whisper.cpp integer range")
         else:

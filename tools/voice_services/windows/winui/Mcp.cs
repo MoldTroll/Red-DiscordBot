@@ -7,7 +7,22 @@ namespace RedVoiceTray;
 internal static class Mcp
 {
     private static bool IsPath(string key) =>
-        key.EndsWith("_FILE", StringComparison.Ordinal) || key is "STT_MODEL" or "STT_WHISPER_CPP_DIR" or "HF_HOME";
+        key.EndsWith("_FILE", StringComparison.Ordinal) ||
+        key is "STT_MODEL" or "STT_ALTERNATE_MODEL" or "STT_WHISPER_CPP_DIR" or "HF_HOME";
+
+    private static object SettingSchema(string key) => key switch
+    {
+        "STT_BACKEND" => new { type = "string", @enum = new[] { "faster-whisper", "whisper.cpp" },
+            description = "엔진을 바꿀 때 STT_DEVICE도 함께 지정하세요. 기존 모델 경로는 STT_ALTERNATE_MODEL에 보관합니다." },
+        "STT_DEVICE" => new { type = "string", @enum = new[] { "cpu", "cuda", "vulkan" },
+            description = "vulkan은 Windows x64용 whisper.cpp 확장 STT에서 첫 번째 Vulkan GPU(Vulkan0)를 사용합니다. GPU가 여러 개면 Radeon이 아닐 수 있습니다." },
+        "STT_COMPUTE_TYPE" => new { type = "string", @enum = Settings.ComputeTypes.Prepend("").ToArray(),
+            description = "faster-whisper 연산 정밀도. 빈 값은 장치 기본값을 사용합니다. Vulkan에서는 복귀용으로만 저장합니다." },
+        "STT_MODEL" => new { type = "string", description = "사용할 로컬 모델 폴더(faster-whisper) 또는 GGML 파일(whisper.cpp)" },
+        "STT_ALTERNATE_MODEL" => new { type = "string", description = "다른 엔진의 로컬 모델 경로. 엔진 전환 시 STT_MODEL과 교환합니다." },
+        "STT_WHISPER_CPP_DIR" => new { type = "string", description = "whisper.dll이 있는 로컬 폴더. Vulkan에는 ggml-vulkan.dll도 필요합니다." },
+        _ => new { type = "string", description = IsPath(key) ? "로컬 경로" : key }
+    };
 
     private static List<Tool> Tools(bool write)
     {
@@ -47,11 +62,7 @@ internal static class Mcp
             {
                 type = "object",
                 minProperties = 1,
-                properties = Settings.Keys.ToDictionary(key => key, key => new
-                {
-                    type = "string",
-                    description = IsPath(key) ? "로컬 경로" : key
-                }),
+                properties = Settings.Keys.ToDictionary(key => key, SettingSchema),
                 additionalProperties = false
             }
         });
@@ -68,10 +79,12 @@ internal static class Mcp
 
     internal static async Task<int> RunAsync(bool write)
     {
+        using var updating = new EventWaitHandle(false, EventResetMode.ManualReset, Tray.UpdatingMcp);
+        if (Tray.InstallLocked || updating.WaitOne(0)) return 2;
         var tools = Tools(write);
         var options = new McpServerOptions
         {
-            ServerInfo = new Implementation { Name = "RedVoice" + Tray.Role, Version = "1.0" },
+            ServerInfo = new Implementation { Name = "RedVoice" + Tray.Role, Version = VoiceReleases.CurrentVersion.ToString() },
             Handlers = new McpServerHandlers
             {
                 ListToolsHandler = (_, _) => ValueTask.FromResult(new ListToolsResult { Tools = tools }),
@@ -79,7 +92,14 @@ internal static class Mcp
             }
         };
         await using var server = McpServer.Create(new StdioServerTransport(options), options);
-        await server.RunAsync();
+        using var stop = new CancellationTokenSource();
+        var wait = ThreadPool.RegisterWaitForSingleObject(updating, (_, _) =>
+        {
+            try { stop.Cancel(); } catch (ObjectDisposedException) { }
+        }, null, Timeout.Infinite, true);
+        try { await server.RunAsync(stop.Token); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        finally { wait.Unregister(null); }
         return 0;
     }
 
@@ -112,7 +132,9 @@ internal static class Mcp
             else
             {
                 Include("TTS_BACKEND", "TTS_TIMEOUT_SECONDS", "TTS_MAX_REQUESTS_PER_MINUTE");
-                Include(values["TTS_BACKEND"] == "clova" ? "CLOVA_SPEAKER" : "HF_HUB_OFFLINE");
+                if (values["TTS_BACKEND"] == "clova") Include("CLOVA_SPEAKER");
+                else if (values["TTS_BACKEND"] == "piper") Include("TTS_PIPER_SPEAKER");
+                else Include("TTS_QWEN_SPEAKER", "HF_HUB_OFFLINE");
             }
         }
         catch (SetupError) { values = null; }

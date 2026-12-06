@@ -8,10 +8,20 @@ param(
     [switch] $WithWhisperCpp,
     [switch] $WinUI,
     [ValidateSet('x64', 'arm64')]
-    [string] $Architecture = 'x64'
+    [string] $Architecture = 'x64',
+    [ValidatePattern('\A(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}\z')]
+    [string] $Version = '0.1.0'
 )
 
 $ErrorActionPreference = 'Stop'
+$release = $PSBoundParameters.ContainsKey('Version')
+if ($release -and (-not $WinUI -or $PSBoundParameters.ContainsKey('WorkerSource'))) {
+    throw '-Version requires -WinUI and the workers from this checkout.'
+}
+foreach ($part in $Version.Split('.')) {
+    if ([int]$part -gt 65534) { throw 'Each version component must be between 0 and 65534.' }
+}
+$arch = $Architecture.ToLowerInvariant()
 if (-not $OutputDirectory) {
     $buildName = if ($WinUI) { 'voice-winui' } else { 'voice-windows' }
     $OutputDirectory = Join-Path $PSScriptRoot "../../../dist/$buildName"
@@ -44,7 +54,7 @@ foreach ($name in $roles) {
     $requirements = Join-Path $workerRoot "requirements-${slug}.txt"
     $includeWorker = Test-Path -LiteralPath $worker -PathType Leaf
     $includeRequirements = Test-Path -LiteralPath $requirements -PathType Leaf
-    if (($includeWorker -ne $includeRequirements) -or ($WorkerSource -and -not $includeWorker)) {
+    if (($includeWorker -ne $includeRequirements) -or (($WorkerSource -or $release) -and -not $includeWorker)) {
         throw "Packaging requires service_${slug}.py and requirements-${slug}.txt in the worker source."
     }
 
@@ -68,11 +78,23 @@ foreach ($name in $roles) {
         $files += @($worker, $requirements)
         if ($WinUI -and $name -eq 'STT') {
             $files += Join-Path $workerRoot 'stt_diagnostics.py'
+            # whisper.cpp 설치본 업데이트에는 기존 네이티브 DLL과 함께 쓸 워커도 필요하다.
+            if ($release -and -not $WithWhisperCpp) {
+                $files += Join-Path $workerRoot 'whisper_cpp_backend.py'
+                $files += Join-Path $workerRoot 'requirements-stt-whispercpp.txt'
+            }
         }
         $runbook = Join-Path $workerRoot "README-${slug}.md"
         if (Test-Path -LiteralPath $runbook -PathType Leaf) { $files += $runbook }
-        $local = Join-Path $workerRoot 'requirements-tts-local.txt'
-        if ($name -eq 'TTS' -and (Test-Path -LiteralPath $local -PathType Leaf)) { $files += $local }
+        if ($name -eq 'TTS') {
+            $local = Join-Path $workerRoot 'requirements-tts-local.txt'
+            $piper = Join-Path $workerRoot 'piper_plus.py'
+            if ($release -or (Test-Path -LiteralPath $local -PathType Leaf)) { $files += $local }
+            if ($release -or (Test-Path -LiteralPath $piper -PathType Leaf)) {
+                $files += $piper
+                $files += Join-Path $workerRoot 'requirements-tts-piper.txt'
+            }
+        }
     } else {
         Write-Host "$bundle is a launcher-only package. Supply -WorkerSource during installation."
     }
@@ -113,24 +135,33 @@ foreach ($name in $roles) {
             $files += $adapter
         }
     }
-    $zip = Join-Path (Split-Path -Parent $out) "$bundle.zip"
+    $zipName = if ($release) { "$bundle-win-$arch.zip" } else { "$bundle.zip" }
+    $zip = Join-Path (Split-Path -Parent $out) $zipName
     if ($WinUI) {
         # 이전 빌드의 DLL과 사용자가 추가한 파일이 새 ZIP에 들어가지 않도록 별도 경로에 게시한다.
         $stage = Join-Path $out ([IO.Path]::GetRandomFileName())
         New-Item -ItemType Directory -Path $stage | Out-Null
         try {
             $publish = Join-Path $stage 'desktop'
-            $rid = 'win-' + $Architecture.ToLowerInvariant()
+            $rid = "win-$arch"
             $platform = if ($Architecture -eq 'x64') { 'x64' } else { 'ARM64' }
             $project = Join-Path $PSScriptRoot 'winui/RedVoice.csproj'
             $arguments = @('publish', $project, '-c', 'Release', '-r', $rid, '--self-contained', 'true',
-                "-p:Platform=$platform", "-p:Role=$name", "-p:BaseIntermediateOutputPath=$stage/obj/",
+                "-p:Platform=$platform", "-p:Role=$name", "-p:Version=$Version",
+                "-p:BaseIntermediateOutputPath=$stage/obj/",
                 "-p:BaseOutputPath=$stage/bin/", '-o', $publish)
             & dotnet @arguments
             if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $publish "$bundle.exe"))) {
                 throw "WinUI publish failed for $name (exit $LASTEXITCODE)."
             }
-            $pendingZip = Join-Path $stage "$bundle.zip"
+            $assembly = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $publish "$bundle.dll"))
+            if ($assembly.Version.ToString() -ne "$Version.0" -or
+                -not (Test-Path -LiteralPath (Join-Path $publish 'voice_update.py') -PathType Leaf)) {
+                throw "Incorrect WinUI version or missing updater for $name."
+            }
+            $manifest = [ordered]@{ version = $Version; role = $name; arch = $arch }
+            [IO.File]::WriteAllText((Join-Path $publish 'voice-release.json'), ($manifest | ConvertTo-Json -Compress))
+            $pendingZip = Join-Path $stage $zipName
             Compress-Archive -LiteralPath ($files + $publish) -DestinationPath $pendingZip
             Copy-Item -LiteralPath $publish -Destination $out -Recurse -Force
             Move-Item -LiteralPath $pendingZip -Destination $zip -Force

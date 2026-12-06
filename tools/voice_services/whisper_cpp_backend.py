@@ -10,6 +10,8 @@ from pathlib import Path
 
 # LOAD_LIBRARY_SEARCH_USER_DIRS와 LOAD_LIBRARY_SEARCH_SYSTEM32만 허용한다.
 DLL_SEARCH_FLAGS = 0x0400 | 0x0800
+# stt_open_v2의 기존 CPU·CUDA 번호를 유지한다. 이전 어댑터는 2를 거부한다.
+DEVICE_IDS = {"cpu": 0, "cuda": 1, "vulkan": 2}
 
 
 class WhisperCppTranscriber:
@@ -18,6 +20,8 @@ class WhisperCppTranscriber:
     ) -> None:
         if os.name != "nt":
             raise ValueError("The whisper.cpp backend requires Windows")
+        if device not in DEVICE_IDS:
+            raise ValueError("Unsupported whisper.cpp device")
         # 워커의 네이티브 런타임이 JIT 캐시나 진단 파일을 열기 전에 설정한다.
         if device == "cuda":
             os.environ["CUDA_CACHE_DISABLE"] = "1"
@@ -31,6 +35,16 @@ class WhisperCppTranscriber:
                 "CUBLASLT_LOG_FILE",
             ):
                 os.environ.pop(name, None)
+        elif device == "vulkan":
+            for name in (
+                "GGML_VK_DEBUG_MARKERS",
+                "GGML_VK_PERF_LOGGER",
+                "GGML_VK_PERF_LOGGER_CONCURRENT",
+                "GGML_VK_PERF_LOGGER_FREQUENCY",
+                "GGML_VK_SYNC_LOGGER",
+                "GGML_VK_MEMORY_LOGGER",
+            ):
+                os.environ.pop(name, None)
         os.environ.pop("GGML_SCHED_DEBUG", None)
         os.environ.pop("GGML_SCHED_DEBUG_REALLOC", None)
         self._lock = threading.Lock()
@@ -39,7 +53,7 @@ class WhisperCppTranscriber:
         except OSError:
             raise RuntimeError("Cannot register the whisper.cpp runtime directory") from None
         try:
-            # 어댑터가 참조할 공식 DLL을 지정한 디렉터리에서 먼저 로드한다.
+            # 어댑터가 참조할 런타임 DLL을 지정한 디렉터리에서 먼저 로드한다.
             self._whisper = ctypes.CDLL(str(runtime / "whisper.dll"), winmode=DLL_SEARCH_FLAGS)
             self._dll = ctypes.CDLL(str(bridge), winmode=DLL_SEARCH_FLAGS)
             self._dll.stt_open_v2.argtypes = (
@@ -59,7 +73,7 @@ class WhisperCppTranscriber:
             self._dll.stt_close.restype = None
             vad_model = bridge.with_name("ggml-silero-v6.2.0.bin")
             self._handle = self._dll.stt_open_v2(
-                str(model), str(vad_model), int(device == "cuda"), cpu_threads
+                str(model), str(vad_model), DEVICE_IDS[device], cpu_threads
             )
         except (OSError, AttributeError):
             self._dll_directory.close()

@@ -28,7 +28,7 @@ python -m pip check
 
 ### 사람이 설정할 때
 
-가상 경로 예시인 `.data/tts/` 아래 파일 세 개를 운영자의 비밀 저장소나 볼륨으로 제공한다. Unix에서는 서비스 계정 소유의 0700 디렉터리와 0600 파일, Windows에서는 해당 계정만 읽을 수 있는 ACL을 사용한다. 파일마다 공백 없는 출력 가능한 ASCII 값 하나(1~4096바이트)를 저장한다. 마지막 LF 또는 CRLF 한 개는 허용한다. 예전 원문 환경 변수 `VOICE_SERVICE_TOKEN`, `CLOVA_CLIENT_ID`, `CLOVA_CLIENT_SECRET`를 쓰던 설치는 같은 값을 각 파일로 옮긴 후 해당 변수를 해제한다. 활성 백엔드의 원문 변수가 남아 있으면 설정 검사가 실패한다. Qwen은 워커 토큰 파일 하나만 요구한다.
+가상 경로 예시인 `.data/tts/` 아래 파일 세 개를 운영자의 비밀 저장소나 볼륨으로 제공한다. Unix에서는 서비스 계정 소유의 0700 디렉터리와 0600 파일, Windows에서는 해당 계정만 읽을 수 있는 ACL을 사용한다. 파일마다 공백 없는 출력 가능한 ASCII 값 하나(1~4096바이트)를 저장한다. 마지막 LF 또는 CRLF 한 개는 허용한다. 예전 원문 환경 변수 `VOICE_SERVICE_TOKEN`, `CLOVA_CLIENT_ID`, `CLOVA_CLIENT_SECRET`를 쓰던 설치는 같은 값을 각 파일로 옮긴 후 해당 변수를 해제한다. 활성 백엔드의 원문 변수가 남아 있으면 설정 검사가 실패한다. Qwen과 Piper는 워커 토큰 파일 하나만 요구한다.
 
 저장소 루트에서 아래 경로를 운영자가 준비한 경로로 바꾼다. 서비스 관리자로 실행할 때도 같은 작업 디렉터리와 경로를 지정한다. `--check-config`는 설정과 파일 접근을 검증하고 성공 시 0, 실패 시 0이 아닌 종료 코드를 반환한다. 이 단계에는 모델 로드·포트 바인딩·외부 합성이 없다.
 
@@ -63,11 +63,13 @@ python tools/voice_services/service_tts.py
 
 첫 기동 시 모델·프로세서·음성 토크나이저의 구성과 safetensors 가중치를 동일한 공식 리비전에서 워커 계정의 캐시에 받는다. 워커 계정과 운영자만 캐시에 쓸 수 있게 한다. [고정한 공식 파일 목록](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/tree/0c0e3051f131929182e2c023b9537f8b1c68adfe)
 
-캐시 위치를 고정하려면 최초 다운로드 전에 `HF_HOME`을 설정한다. 가중치가 준비된 뒤 같은 캐시에서 `HF_HUB_OFFLINE=1`로 재기동해 오프라인 준비 상태를 확인할 수 있다. 워커는 시작할 때 GPU 0에 BF16과 eager attention으로 모델을 한 번 로드하고 준비가 끝나면 HTTP를 연다. 한국어 Sohee 화자에게 각 감정에 대응하는 고정 지시문을 전달한다. 모델이 반환한 샘플레이트를 사용해 mono PCM16 WAV로 변환한다. [공식 CustomVoice 모델 카드](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice)
+캐시 위치를 고정하려면 최초 다운로드 전에 `HF_HOME`을 설정한다. 가중치가 준비된 뒤 같은 캐시에서 `HF_HUB_OFFLINE=1`로 재기동해 오프라인 준비 상태를 확인할 수 있다. 워커는 시작할 때 GPU 0에 BF16과 eager attention으로 모델을 한 번 로드하고 준비가 끝나면 HTTP를 연다. `TTS_QWEN_SPEAKER`로 선택한 화자에게 한국어로 각 감정에 대응하는 고정 지시문을 전달한다. 모델이 반환한 샘플레이트를 사용해 mono PCM16 WAV로 변환한다. [공식 CustomVoice 모델 카드](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice)
+
+기본 화자는 한국어가 모국어인 `Sohee`다. `Vivian`, `Serena`, `Uncle_Fu`, `Dylan`, `Eric`, `Ryan`, `Aiden`, `Ono_Anna`도 한국어로 합성한다. 화자를 바꿀 때는 워커를 재시작한다. 요청별로는 감정만 지정하며 같은 워커에 연결된 모든 봇이 같은 화자를 사용한다.
 
 ### 선택 설치 — CUDA 그래프와 스트리밍
 
-이 버전의 워커와 Red를 함께 쓰면 첫 음성 조각부터 재생할 수 있다. 같은 1.7B 모델·Sohee·감정 지시를 사용한다. 워커는 SDPA와 CUDA 그래프를 사용하고 시작할 때 짧은 고정 입력으로 디코더를 준비한다. 일반 설치보다 시작 시간이 길고 GPU 메모리를 더 사용한다.
+이 버전의 워커와 Red를 함께 쓰면 첫 음성 조각부터 재생할 수 있다. 같은 1.7B 모델·화자·감정 지시를 사용한다. 워커는 SDPA와 CUDA 그래프를 사용하고 시작할 때 짧은 고정 입력으로 디코더를 준비한다. 일반 설치보다 시작 시간이 길고 GPU 메모리를 더 사용한다.
 
 위의 Local 의존성 설치를 마친 뒤 워커 가상환경에서 [faster-qwen3-tts 0.3.2](https://pypi.org/project/faster-qwen3-tts/0.3.2/)를 추가한다. Qwen과 Transformers 버전 호환성을 위해 지정 버전을 유지한다. Windows에서는 설치 폴더에서 다음 명령을 실행한다.
 
@@ -99,6 +101,23 @@ if ($LASTEXITCODE -eq 0) { .\.venv\Scripts\python.exe tools/voice_services/servi
 
 Qwen용으로는 `py -3.12 -m venv tools/voice_services/.venv`으로 별도 환경을 만들고 위 GPU 설치 명령의 `python`을 `.\tools\voice_services\.venv\Scripts\python.exe`로 바꿔 실행한다. 서비스 계정의 PATH에서 `sox --version`과 `nvidia-smi`를 확인한 후 `$env:TTS_BACKEND = 'qwen'`으로 같은 스크립트를 실행한다.
 
+## 로컬 CPU에서 Piper Plus 사용하기
+
+[watchpen의 Piper Plus](https://github.com/wacthpen/piper-plus)는 비상업용으로만 무료다. 상업적 사용에는 저작자의 사전 허가가 필요하며 응용·수정 시 저작자와 저장소 주소를 표시해야 한다. 모델과 공명표는 별도로 내려받는다. Windows 설치와 미리듣기는 [트레이 안내](WINDOWS.md)를 참고한다.
+
+Python 3.12 가상환경에서 다음을 실행한다. 설치 대상 계정만 모델 폴더에 쓸 수 있도록 관리한다. 기존과 같은 방식으로 `VOICE_SERVICE_TOKEN_FILE`을 지정하고 빈 로컬 포트를 사용한다.
+
+```bash
+python -m pip install --only-binary=:all: -r tools/voice_services/requirements-tts-piper.txt
+python -m pip check
+python -I tools/voice_services/piper_plus.py --prepare
+export TTS_BACKEND=piper
+export TTS_PIPER_SPEAKER=nangdok
+python -I tools/voice_services/service_tts.py --check-config && python -I tools/voice_services/service_tts.py
+```
+
+다운로드는 준비 명령에서만 수행한다. 워커는 시작할 때 로컬 파일을 검증하고 ONNX Runtime의 CPU 모드로 합성한다. 화자는 `nangdok`, `seungwoo`, `joyjjang`, `seungchul`, `소라`, `지우` 중에서 고른다. 기본·기쁨·슬픔·분노를 각각 무감정·기쁨·비탄·분노에 대응시킨다. 현재 응답은 22,050 Hz 모노 PCM16 WAV이며 Red는 전체를 받은 후 재생한다. 영어와 숫자는 글자 단위로 읽고 일부 기호는 생략한다. Qwen 장애 시 자동 전환 기능은 없다.
+
 ## 봇 연결과 HTTP 확인
 
 같은 VM에서는 loopback을 쓴다. 원격 GPU 호스트를 사용할 때는 워커의 `VOICE_HOST`를 사설 VPN 주소로 설정하고 방화벽에서 봇 VM만 허용하거나, 워커를 loopback에 두고 TLS 역방향 프록시로 연결한다. 두 봇 각각에 같은 TTS 기본 URL과 워커용 토큰을 설정한다. STT 워커를 함께 쓴다면 별도 토큰을 지정한다. 프록시에서도 Authorization 헤더와 요청 본문 로깅을 끈다. CLOVA 선택 시 합성할 원문은 네이버로 전송되고 사용량에 따라 과금된다.
@@ -111,7 +130,7 @@ TTS_URL=http://127.0.0.1:8766
   curl --fail --silent --show-error -H @- "$TTS_URL/health"
 ```
 
-`POST /synthesize`는 압축하지 않은 UTF-8 `application/json`을 받는다. `text`와 `tone`은 모두 필수다. 텍스트는 양끝 공백을 제거한 뒤 1~200자이고 JSON 전체 한도는 8 KiB다. CLOVA는 한국어 요청당 2,000자, 문장당 200자를 허용한다. 두 백엔드에 같은 요청을 보낼 수 있도록 워커가 발화당 200자로 제한한다. [CLOVA Premium 요청·응답](https://api.ncloud-docs.com/docs/ai-naver-clovavoice-ttspremium) · [CLOVA 오류 코드](https://api.ncloud-docs.com/docs/ai-naver-clovavoice)
+`POST /synthesize`는 압축하지 않은 UTF-8 `application/json`을 받는다. `text`와 `tone`은 모두 필수다. 텍스트는 양끝 공백을 제거한 뒤 1~200자이고 JSON 전체 한도는 8 KiB다. CLOVA는 한국어 요청당 2,000자, 문장당 200자를 허용한다. 모든 백엔드에 같은 요청을 보낼 수 있도록 워커가 발화당 200자로 제한한다. [CLOVA Premium 요청·응답](https://api.ncloud-docs.com/docs/ai-naver-clovavoice-ttspremium) · [CLOVA 오류 코드](https://api.ncloud-docs.com/docs/ai-naver-clovavoice)
 
 | `tone` | CLOVA `emotion` | Qwen 지시 |
 | --- | --- | --- |
@@ -120,7 +139,7 @@ TTS_URL=http://127.0.0.1:8766
 | `sad` | 1 | 부드럽고 슬프게 |
 | `angry` | 3 | 단호하고 화난 목소리로 |
 
-아래 명령은 실제 합성을 한 건 요청한다. CLOVA로 실행하면 과금될 수 있다. 성공 시 `audio/wav`에 mono signed PCM16이 들어 있으며 CLOVA 샘플레이트는 24 kHz다. 두 백엔드 모두 WAV 파일을 최대 8 MiB, 재생 길이를 최대 120초로 제한한다. 봇에서도 같은 수신·재생 한도를 사용한다. 합성 대기시간(기본 60초)에 네트워크 전송 여유를 더해 클라이언트의 HTTP 타임아웃을 설정하고, 재생에는 반환한 WAV 길이에 맞는 별도 시간을 허용한다.
+아래 명령은 실제 합성을 한 건 요청한다. CLOVA로 실행하면 과금될 수 있다. 성공 시 `audio/wav`에 mono signed PCM16이 들어 있으며 CLOVA 샘플레이트는 24 kHz다. 모든 백엔드 모두 WAV 파일을 최대 8 MiB, 재생 길이를 최대 120초로 제한한다. 봇에서도 같은 수신·재생 한도를 사용한다. 합성 대기시간(기본 60초)에 네트워크 전송 여유를 더해 클라이언트의 HTTP 타임아웃을 설정하고, 재생에는 반환한 WAV 길이에 맞는 별도 시간을 허용한다.
 
 ```bash
 { printf 'Authorization: Bearer '; tr -d '\r\n' < "$VOICE_SERVICE_TOKEN_FILE"; printf '\n'; } |

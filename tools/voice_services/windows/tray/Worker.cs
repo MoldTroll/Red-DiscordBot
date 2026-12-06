@@ -165,19 +165,16 @@ namespace RedVoiceTray
 
         private static void ApplyProfile(string dir, IDictionary<string, string> environment)
         {
-#if !STT
-            const string variable = "TTS_BACKEND";
-            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable(variable))) return;
-#endif
             string path = Path.Combine(dir, "voice-profile.txt");
             if (!File.Exists(path)) return;
             string profile = File.ReadAllText(path).Trim().ToLowerInvariant();
 #if STT
-            if (profile == "whispercppcpu" || profile == "sparkcuda")
+            if (profile == "whispercppcpu" || profile == "whispercppvulkan" || profile == "sparkcuda")
             {
                 bool spark = profile == "sparkcuda";
+                string device = spark ? "cuda" : profile == "whispercppvulkan" ? "vulkan" : "cpu";
                 RequireProfileValue(environment, "STT_BACKEND", "whisper.cpp");
-                RequireProfileValue(environment, "STT_DEVICE", spark ? "cuda" : "cpu");
+                RequireProfileValue(environment, "STT_DEVICE", device);
                 string bridge = Path.Combine(dir, spark ? "RedVoiceWhisper-arm64.dll" : "RedVoiceWhisper.dll");
                 if (!File.Exists(bridge)) throw new SetupError("Install the matching whisper.cpp profile");
                 environment["STT_WHISPER_CPP_BRIDGE"] = bridge;
@@ -189,8 +186,17 @@ namespace RedVoiceTray
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("STT_DEVICE")))
                 environment["STT_DEVICE"] = profile;
 #else
+            const string variable = "TTS_BACKEND";
+            string inherited = Environment.GetEnvironmentVariable(variable);
+            if (!string.IsNullOrEmpty(inherited))
+            {
+                bool piper = string.Equals(inherited, "piper", StringComparison.OrdinalIgnoreCase);
+                if ((profile == "piper" && !piper) || (profile == "clova" && piper))
+                    throw new SetupError("TTS_BACKEND conflicts with the installed TTS profile");
+                return;
+            }
             if (profile == "local") profile = "qwen";
-            else if (profile != "clova") throw new SetupError("Invalid TTS voice-profile.txt");
+            else if (profile != "clova" && profile != "piper") throw new SetupError("Invalid TTS voice-profile.txt");
             environment[variable] = profile;
 #endif
         }

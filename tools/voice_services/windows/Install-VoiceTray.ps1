@@ -5,7 +5,7 @@ param(
     [string] $WorkerSource,
     [string] $Python = 'python.exe',
     [Alias('Profile')]
-    [ValidateSet('CPU', 'CUDA', 'WhisperCppCPU', 'SparkCUDA', 'CLOVA', 'Local')]
+    [ValidateSet('CPU', 'CUDA', 'WhisperCppCPU', 'WhisperCppVulkan', 'SparkCUDA', 'CLOVA', 'Local', 'Piper')]
     [string] $WorkerProfile,
     [string] $Wheelhouse,
     [switch] $UseExistingVenv
@@ -37,19 +37,36 @@ if ($winUI) {
     }
 }
 $slug = $role.ToLowerInvariant()
-$profiles = if ($role -eq 'STT') { 'CPU', 'CUDA', 'WhisperCppCPU', 'SparkCUDA' } else { 'CLOVA', 'Local' }
+$profiles = if ($role -eq 'STT') { 'CPU', 'CUDA', 'WhisperCppCPU', 'WhisperCppVulkan', 'SparkCUDA' } else { 'CLOVA', 'Local', 'Piper' }
 if (-not $WorkerProfile) { $WorkerProfile = $profiles[0] }
 if ($profiles -notcontains $WorkerProfile) {
     throw "Valid $role profiles are $($profiles -join ', ')."
 }
 
-$nativeStt = $WorkerProfile -in @('WhisperCppCPU', 'SparkCUDA')
-$manifest = "requirements-${slug}.txt"
-$files = @("service_${slug}.py")
-if ($nativeStt) {
+# 확장 WinUI ZIP은 CPU·CUDA 기본값을 유지하면서 설정에서 Vulkan으로 전환하는 데 필요한 파일도 설치한다.
+$dualStt = $winUI -and $WorkerProfile -in @('CPU', 'CUDA') -and (
+    (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'silero-vad.psd1')) -or
+    (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'RedVoiceWhisper-x64.dll'))
+)
+$nativeStt = $WorkerProfile -in @('WhisperCppCPU', 'WhisperCppVulkan', 'SparkCUDA')
+if ($dualStt -or $nativeStt) {
     # Python 자동화가 PowerShell 7의 PSModulePath를 상속한 Windows PowerShell 5.1에서도 검증한다.
     Import-Module -Name (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility') -ErrorAction Stop
-    $manifest = 'requirements-stt-whispercpp.txt'
+}
+if ($winUI -and ($dualStt -or $WorkerProfile -eq 'WhisperCppVulkan')) {
+    $deps = Get-Content -LiteralPath (Join-Path $desktop 'RedVoiceSTT.deps.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($deps.runtimeTarget.name -notlike '*/win-x64') {
+        if ($WorkerProfile -eq 'WhisperCppVulkan') { throw 'WhisperCppVulkan requires the x64 WinUI ZIP.' }
+        if ($deps.runtimeTarget.name -notlike '*/win-arm64') { throw 'Unknown WinUI architecture.' }
+        $dualStt = $false
+    }
+}
+$nativeStt = $nativeStt -or $dualStt
+$manifests = @("requirements-${slug}.txt")
+$files = @("service_${slug}.py")
+if ($nativeStt) {
+    if (-not $dualStt) { $manifests = @() }
+    $manifests += 'requirements-stt-whispercpp.txt'
     $files += 'whisper_cpp_backend.py'
     $vadName = 'ggml-silero-v6.2.0.bin'
     $nativeAssets = @('whisper-LICENSE.txt', 'silero-LICENSE.txt', 'silero-vad.psd1')
@@ -64,13 +81,20 @@ if ($nativeStt) {
         throw 'Packaged Silero VAD model failed SHA-256 verification.'
     }
 } elseif ($WorkerProfile -eq 'Local') {
-    $files += $manifest
-    $manifest = 'requirements-tts-local.txt'
+    $files += $manifests
+    $manifests = @('requirements-tts-local.txt')
+} elseif ($WorkerProfile -eq 'Piper') {
+    $files += $manifests
+    $files += 'piper_plus.py'
+    $manifests = @('requirements-tts-piper.txt')
 }
-$files += $manifest
+$files += $manifests
 if ($winUI -and $role -eq 'STT') { $files += 'stt_diagnostics.py' }
 if (-not $WorkerSource) { $WorkerSource = $PSScriptRoot }
 $source = (Get-Item -LiteralPath $WorkerSource).FullName
+if ($WorkerProfile -eq 'Local' -and (Test-Path -LiteralPath (Join-Path $source 'piper_plus.py'))) {
+    $files += 'piper_plus.py', 'requirements-tts-piper.txt'
+}
 foreach ($file in $files) {
     if (-not (Test-Path -LiteralPath (Join-Path $source $file) -PathType Leaf)) {
         throw "Missing $file. Supply the matching worker release with -WorkerSource."
@@ -132,6 +156,9 @@ try {
         if ($WorkerProfile -eq 'SparkCUDA' -and $platform -ne 'win-arm64') {
             throw 'SparkCUDA requires native Windows ARM64 Python.'
         }
+        if (($dualStt -or $WorkerProfile -eq 'WhisperCppVulkan') -and $platform -ne 'win-amd64') {
+            throw 'WhisperCppVulkan requires Windows x64 Python.'
+        }
         $architecture = switch ($platform) {
             'win-arm64' { 'arm64' }
             'win-amd64' { 'x64' }
@@ -147,7 +174,9 @@ try {
         'install', '--only-binary=:all:')
     if ($Wheelhouse -or $UseExistingVenv) { $pipArgs += '--no-index' }
     if ($Wheelhouse) { $pipArgs += @('--find-links', $Wheelhouse) }
-    $pipArgs += @('-r', (Join-Path $source $manifest))
+    foreach ($manifest in $manifests) {
+        $pipArgs += @('-r', (Join-Path $source $manifest))
+    }
     if ($winUI -and $role -eq 'STT') { $pipArgs += 'pywin32==312' }
     & $venvPython @pipArgs
     if ($LASTEXITCODE -ne 0) {

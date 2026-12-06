@@ -19,6 +19,8 @@ internal static class Tray
     internal static readonly bool Scheduled = File.Exists(Path.Combine(DirectoryPath, "scheduled.mode"));
     private static string TaskName => "RedVoice-" + Role;
     private static string EventName => @"Local\" + Controller.Name;
+    internal static string UpdatingMcp => @"Global\" + Controller.Name + ".update";
+    internal static bool InstallLocked => File.Exists(Path.Combine(DirectoryPath, ".install-redvoice.lock"));
 
     [STAThread]
     private static int Main(string[] args)
@@ -35,6 +37,27 @@ internal static class Tray
                     return Mcp.RunAsync(args.Length == 2).GetAwaiter().GetResult();
                 case ["--background"]:
                     return Controller.HostAsync(CancellationToken.None).GetAwaiter().GetResult();
+                case ["--version"]:
+                    Console.WriteLine(VoiceReleases.CurrentVersion);
+                    return 0;
+                case ["--update-check"]:
+                    var release = VoiceReleases.CheckAsync().GetAwaiter().GetResult();
+                    Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(new
+                    {
+                        current = VoiceReleases.CurrentVersion.ToString(),
+                        available = release?.Version.ToString(),
+                        asset = VoiceReleases.AssetName
+                    }));
+                    return 0;
+                case ["--update-ready"]:
+                    if (!EventWaitHandle.TryOpenExisting(EventName + ".ready", out var ready)) return 1;
+                    using (ready) if (!ready.WaitOne(0)) return 1;
+                    if (!VoiceReleases.InstalledVersionMatches()) return 4;
+                    var health = Controller.SendAsync("status").GetAwaiter().GetResult();
+                    if (health.State == "error") return 4;
+                    return health.State == "ready" && health.Revision == Settings.Read().Revision ? 0 : 1;
+                case ["--update-stop"]:
+                    return StopForUpdate().GetAwaiter().GetResult();
 #if STT
                 case ["--debug-start"] or ["--debug-stop"] or ["--debug-status"]:
                     var debug = Controller.SendAsync(args[0][2..]).GetAwaiter().GetResult();
@@ -87,7 +110,7 @@ internal static class Tray
             return result;
         try
         {
-            await Task.Run(StartTask);
+            await Task.Run(() => { CheckedTask().Run(null); });
             return await Controller.SendAsync("start");
         }
         catch (Exception)
@@ -96,7 +119,37 @@ internal static class Tray
         }
     }
 
-    private static void StartTask()
+    private static async Task<int> StopForUpdate()
+    {
+        if (!InstallLocked) return 1;
+        if (EventWaitHandle.TryOpenExisting(EventName, out var desktop))
+        {
+            desktop.Dispose();
+            return 1;
+        }
+        using var signal = new EventWaitHandle(false, EventResetMode.ManualReset, UpdatingMcp);
+        signal.Set();
+        // 트레이 종료 후에도 살아 있는 같은 설치본의 부팅 작업만 제어한다.
+        var state = await Controller.SendAsync("status");
+        if (state.State == "offline") return 0;
+        if (!(await Controller.SendAsync("update-exit")).Success) return 1;
+        for (int i = 0; i < 6; i++)
+        {
+            if ((await Controller.SendAsync("status")).State == "offline") return 0;
+            await Task.Delay(250);
+        }
+        return 1;
+    }
+
+    internal static void CheckUpdateTask()
+    {
+        if (!Scheduled) return;
+        var task = CheckedTask();
+        if (!task.Enabled || !task.Definition.Settings.AllowDemandStart)
+            throw new SetupError("예약 작업이 꺼져 있거나 요청 시 시작할 수 없습니다. 작업 설정을 확인하세요.");
+    }
+
+    private static dynamic CheckedTask()
     {
         dynamic scheduler = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service", true));
         scheduler.Connect();
@@ -122,7 +175,7 @@ internal static class Tray
             && string.Equals((string)action.WorkingDirectory, Path.GetDirectoryName(DirectoryPath),
                 StringComparison.OrdinalIgnoreCase);
         if (!direct && !wrapped) throw new UnauthorizedAccessException();
-        task.Run(null);
+        return task;
     }
 
     private const string Run = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -156,6 +209,7 @@ internal static class Tray
             return 2;
         }
         using var exit = new EventWaitHandle(false, EventResetMode.AutoReset, EventName + ".exit");
+        using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, EventName + ".ready");
         using var stop = new CancellationTokenSource();
         var host = Scheduled ? null : Task.Run(() => Controller.HostAsync(stop.Token));
         try
@@ -165,7 +219,7 @@ internal static class Tray
             {
                 var queue = DispatcherQueue.GetForCurrentThread();
                 SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(queue));
-                new App(hidden, show, exit);
+                new App(hidden, show, exit, ready);
             });
         }
         finally
@@ -180,14 +234,15 @@ internal static class Tray
 public partial class App : Application
 {
     private readonly bool hidden;
-    private readonly EventWaitHandle show, exit;
+    private readonly EventWaitHandle show, exit, ready;
     private SettingsWindow window;
 
-    internal App(bool hidden, EventWaitHandle show, EventWaitHandle exit)
+    internal App(bool hidden, EventWaitHandle show, EventWaitHandle exit, EventWaitHandle ready)
     {
         this.hidden = hidden;
         this.show = show;
         this.exit = exit;
+        this.ready = ready;
         InitializeComponent();
     }
 
@@ -195,5 +250,6 @@ public partial class App : Application
     {
         window = new SettingsWindow(show, exit);
         if (!hidden) window.Open();
+        ready.Set();
     }
 }

@@ -3,21 +3,26 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics;
 using Windows.Storage.Pickers;
 
 namespace RedVoiceTray;
 
-internal sealed class SettingsWindow : Window
+internal sealed partial class SettingsWindow : Window
 {
     private static readonly bool SpeechInput = Tray.Role == "STT";
     private static readonly string RoleName = SpeechInput ? "음성 인식" : "음성 합성";
-    private static readonly string[] Pages = [RoleName, "연결 및 인증", "서비스 설정"];
+    private static readonly string[] Pages = [RoleName, "연결 및 인증", "서비스 설정", "목소리 미리듣기", "업데이트"];
+    private readonly NavigationViewItem updates = new() { Content = Pages[4], Icon = Glyph("\uE895") };
     private readonly Grid layout = new();
-    private readonly ListView navigation = new();
+    private readonly NavigationView navigation = new()
+    {
+        IsPaneToggleButtonVisible = false, IsBackButtonVisible = NavigationViewBackButtonVisible.Collapsed,
+        IsSettingsVisible = false, IsTitleBarAutoPaddingEnabled = false,
+        OpenPaneLength = 192, ExpandedModeThresholdWidth = 720, CompactModeThresholdWidth = 460
+    };
     private readonly ScrollViewer scroll = new();
-    private readonly StackPanel form = new() { Spacing = 16, Margin = new Thickness(32, 24, 32, 28) };
+    private readonly StackPanel form = new() { Spacing = 16, Margin = new Thickness(20, 12, 20, 24) };
     private readonly TextBlock state = Text("확인 중", 16, true);
     private readonly TextBlock detail = Text("", 13);
     private readonly Border dot = new() { Width = 10, Height = 10, CornerRadius = new(5) };
@@ -65,7 +70,7 @@ internal sealed class SettingsWindow : Window
 
     internal SettingsWindow(EventWaitHandle show, EventWaitHandle exit)
     {
-        Title = "Red Voice · " + RoleName + " (" + Tray.Role + ")";
+        Title = "Red Voice 설정 · " + RoleName + " (" + Tray.Role + ")";
         handle = WinRT.Interop.WindowNative.GetWindowHandle(this);
         string asset = Path.Combine(AppContext.BaseDirectory, Tray.Role + ".ico");
         AppWindow.SetIcon(asset);
@@ -77,25 +82,26 @@ internal sealed class SettingsWindow : Window
             area.Y + (area.Height - height) / 2, width, height));
         if (AppWindow.Presenter is OverlappedPresenter frame)
         {
-            frame.PreferredMinimumWidth = Math.Min(width, (int)(700 * scale));
+            frame.PreferredMinimumWidth = Math.Min(width, (int)(540 * scale));
             frame.PreferredMinimumHeight = Math.Min(height, (int)(480 * scale));
         }
-        SystemBackdrop = new MicaBackdrop();
         Content = layout;
-        Layout(asset);
+        Layout();
         icon = new TrayIcon(handle, Act);
         AppWindow.Closing += (_, e) =>
         {
+            StopPreview();
             if (closing) return;
             e.Cancel = true;
             AppWindow.Hide();
         };
-        navigation.SelectedIndex = 0;
+        SelectPage(0);
         Read();
         timer.Tick += async (_, _) =>
         {
             if (exit.WaitOne(0)) { Act("exit"); return; }
             if (show.WaitOne(0)) Open();
+            UpdateTick();
             if (busy || polling) return;
             polling = true;
             int expected = generation;
@@ -118,32 +124,49 @@ internal sealed class SettingsWindow : Window
         Activate();
     }
 
-    private void Layout(string asset)
+    private int PageIndex => Equals(navigation.SelectedItem, updates) ? 4 : navigation.MenuItems.IndexOf(navigation.SelectedItem);
+
+    private void SelectPage(int index) => navigation.SelectedItem = index == 4 ? updates : navigation.MenuItems[index];
+
+    private void AddPage(int index, string glyph)
     {
-        layout.ColumnDefinitions.Add(new() { Width = new(224) });
-        layout.ColumnDefinitions.Add(new() { Width = Fill });
-        var sidebar = new Grid { Margin = new Thickness(14, 24, 14, 22) };
-        layout.Children.Add(sidebar);
-        sidebar.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        sidebar.RowDefinitions.Add(new() { Height = Fill });
-        sidebar.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        var identity = Row(new Image { Source = new BitmapImage(new Uri(asset)), Width = 36, Height = 36 },
-            Text("Red " + Tray.Role, 20, true));
-        identity.Margin = new Thickness(8, 0, 0, 24);
-        sidebar.Children.Add(identity);
-        Grid.SetRow(navigation, 1);
-        sidebar.Children.Add(navigation);
-        string[] glyphs = [SpeechInput ? "\uE720" : "\uE767", "\uE72E", "\uE713"];
-        for (int i = 0; i < Pages.Length; i++)
+        navigation.MenuItems.Add(new NavigationViewItem { Content = Pages[index], Icon = Glyph(glyph) });
+    }
+
+    private void UpdatePreviewPage()
+    {
+        bool available = Settings.SupportsQwen || Settings.SupportsPiper;
+        if (available && navigation.MenuItems.Count == 3) AddPage(3, "\uE7F6");
+        if (!available && navigation.MenuItems.Count > 3)
         {
-            var item = new ListViewItem { Content = Row(Glyph(glyphs[i]), Text(Pages[i])), MinHeight = 44 };
-            AutomationProperties.SetName(item, Pages[i]);
-            navigation.Items.Add(item);
+            if (PageIndex == 3) SelectPage(0);
+            navigation.MenuItems.RemoveAt(3);
         }
+    }
+
+    private void Layout()
+    {
+        layout.Background = Resource("SolidBackgroundFillColorBaseBrush");
+        layout.ActualThemeChanged += (_, _) => layout.Background = Resource("SolidBackgroundFillColorBaseBrush");
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new() { Height = Fill });
+        var titleBar = new TitleBar { Title = Title, IsPaneToggleButtonVisible = true };
+        titleBar.PaneToggleRequested += (_, _) => navigation.IsPaneOpen = !navigation.IsPaneOpen;
+        layout.Children.Add(titleBar);
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(titleBar);
+
+        Grid.SetRow(navigation, 1);
+        layout.Children.Add(navigation);
+        AddPage(0, SpeechInput ? "\uE720" : "\uE767");
+        AddPage(1, "\uE72E");
+        AddPage(2, "\uE713");
+        navigation.FooterMenuItems.Add(updates);
         navigation.SelectionChanged += (_, _) => Render();
-        var controls = new StackPanel { Spacing = 10, Margin = new Thickness(8, 0, 4, 0) };
-        Grid.SetRow(controls, 2);
-        sidebar.Children.Add(controls);
+        var controls = new StackPanel { Spacing = 10, Margin = new Thickness(16, 8, 12, 16) };
+        navigation.PaneFooter = controls;
+        navigation.PaneOpening += (_, _) => controls.Visibility = Visibility.Visible;
+        navigation.PaneClosing += (_, _) => controls.Visibility = Visibility.Collapsed;
         controls.Children.Add(Row(dot, state));
         detail.Foreground = Resource("TextFillColorSecondaryBrush");
         controls.Children.Add(detail);
@@ -160,9 +183,8 @@ internal sealed class SettingsWindow : Window
         debugToggle.Click += (_, _) => Act(CanStopDebug ? "debug-stop" : "debug-start");
 #endif
 
-        var pane = new Grid { Background = Resource("LayerFillColorDefaultBrush") };
-        Grid.SetColumn(pane, 1);
-        layout.Children.Add(pane);
+        var pane = new Grid();
+        navigation.Content = pane;
         pane.RowDefinitions.Add(new() { Height = Fill });
         pane.RowDefinitions.Add(new() { Height = GridLength.Auto });
         scroll.Content = form;
@@ -170,7 +192,7 @@ internal sealed class SettingsWindow : Window
         pane.Children.Add(scroll);
         var footer = new StackPanel
         {
-            Spacing = 8, Padding = new Thickness(32, 12, 32, 20),
+            Spacing = 8, Padding = new Thickness(20, 12, 20, 16),
             BorderThickness = new Thickness(0, 1, 0, 0), BorderBrush = Resource("CardStrokeColorDefaultBrush")
         };
         Grid.SetRow(footer, 1);
@@ -251,9 +273,12 @@ internal sealed class SettingsWindow : Window
     {
         if (closing) return;
         if (command == "settings") { Open(); return; }
+        if (command == "updates") { Open(); SelectPage(4); return; }
         if (command == "exit")
         {
+            if (installingUpdate) { Open(); SelectPage(4); return; }
             closing = true;
+            updateLifetime.Cancel();
             timer.Stop();
             icon.Dispose();
             Close();
@@ -307,6 +332,7 @@ internal sealed class SettingsWindow : Window
         saved = value;
         edits = new(value.Values);
         current = null;
+        UpdatePreviewPage();
         Render();
         Buttons();
     }
@@ -323,7 +349,10 @@ internal sealed class SettingsWindow : Window
     {
         try
         {
-            var patch = edits.Where(pair => saved.Values[pair.Key] != pair.Value).ToDictionary();
+            var before = new Dictionary<string, string>(saved.Values);
+            if (SpeechInput && before["STT_BACKEND"] != edits["STT_BACKEND"])
+                Settings.SwapModels(before, edits["STT_BACKEND"]);
+            var patch = edits.Where(pair => before[pair.Key] != pair.Value).ToDictionary();
             Load(Settings.Apply(saved.Revision, patch));
             Notice("저장했습니다. 서비스를 다시 시작하면 적용됩니다.");
             if (restartWorker) Act("restart");
@@ -429,11 +458,14 @@ internal sealed class SettingsWindow : Window
 
     private void Render()
     {
-        var index = navigation.SelectedIndex;
-        if (index < 0 || saved == null) return;
+        StopPreview();
+        var index = PageIndex;
+        if (index < 0 || saved == null && index != 4) return;
+        save.Visibility = apply.Visibility = reload.Visibility =
+            index >= 3 ? Visibility.Collapsed : Visibility.Visible;
         scroll.ChangeView(null, 0, null, true);
         form.Children.Clear();
-        form.Children.Add(Text(Pages[index], 26, true));
+        form.Children.Add(Text(Pages[index], 28, true));
         var card = Card();
         switch (index)
         {
@@ -463,38 +495,79 @@ internal sealed class SettingsWindow : Window
                 }
                 Login(Card());
                 break;
+#if TTS
+            case 3:
+                Preview(card);
+                break;
+#endif
+            case 4:
+                Updates(card);
+                break;
         }
     }
 
     private void Recognition(StackPanel card)
     {
+        var options = Settings.SttOptions();
+        Choice(card, "STT_DEVICE", "인식 엔진과 연산 장치",
+            options.Select(o => o.Device).ToArray(), options.Select(o => o.Label).ToArray(),
+            device => SelectRecognition(options.Single(o => o.Device == device)));
         bool native = edits["STT_BACKEND"] == "whisper.cpp";
         if (native)
         {
             Pick(card, "STT_MODEL", "whisper.cpp 모델 파일");
             Pick(card, "STT_WHISPER_CPP_DIR", "whisper.dll 폴더", true);
-            Field(card, "STT_DEVICE", "설치된 연산 장치", true);
+            if (edits["STT_DEVICE"] == "vulkan")
+                Hint(card, "whisper.cpp가 찾은 첫 번째 Vulkan GPU(Vulkan0)를 사용합니다. GPU가 여러 개면 Radeon이 아닐 수 있습니다. " +
+                    "다국어 GGML 모델과 ggml-vulkan.dll이 필요하며 GPU 초기화 실패 시 서비스가 시작되지 않습니다.");
         }
         else
         {
             Pick(card, "STT_MODEL", "Whisper 모델 폴더", true);
             Hint(card, "model.bin, config.json, tokenizer.json이 포함된 한국어 지원 모델을 선택하세요.");
+            if (!options.Any(o => o.Device == "vulkan"))
+                Hint(card, "Vulkan을 사용하려면 Windows x64용 확장 STT ZIP을 새 폴더에 설치하세요.");
             card = Card();
-            Choice(card, "STT_DEVICE", "연산 장치", ["cpu", "cuda"], ["CPU", "NVIDIA CUDA"],
-                value => Edit("STT_COMPUTE_TYPE", value == "cpu" ? "int8" : "float16"));
             Choice(card, "STT_COMPUTE_TYPE", "연산 정밀도", Settings.ComputeTypes);
         }
         Field(card, "STT_CPU_THREADS", "CPU 스레드 수");
     }
 
+    private void SelectRecognition(SttOption option)
+    {
+        bool fromNative = edits["STT_BACKEND"] == "whisper.cpp";
+        if (option.Backend != edits["STT_BACKEND"])
+        {
+            Settings.SwapModels(edits, option.Backend);
+            // 저장 전에 원래 엔진으로 돌아오면 자동으로 채운 경로도 원래대로 돌린다.
+            if (option.Backend == "faster-whisper" && saved.Values["STT_BACKEND"] == option.Backend)
+            {
+                if (saved.Values["STT_ALTERNATE_MODEL"] == "" && edits["STT_ALTERNATE_MODEL"] == Settings.VulkanModel)
+                    edits["STT_ALTERNATE_MODEL"] = "";
+                if (saved.Values["STT_WHISPER_CPP_DIR"] == "" && edits["STT_WHISPER_CPP_DIR"] == Settings.VulkanDirectory)
+                    edits["STT_WHISPER_CPP_DIR"] = "";
+            }
+            Edit("STT_BACKEND", option.Backend);
+        }
+        if (option.Backend == "faster-whisper")
+        {
+            string previous = fromNative ? edits["STT_COMPUTE_TYPE"] :
+                option.Device == saved.Values["STT_DEVICE"] ? saved.Values["STT_COMPUTE_TYPE"] : "";
+            Edit("STT_COMPUTE_TYPE", Settings.FasterComputeType(option.Device, previous));
+        }
+    }
+
     private void Synthesis(StackPanel card)
     {
         if (Settings.SupportsQwen)
-            Choice(card, "TTS_BACKEND", "합성 방식", ["clova", "qwen"], ["CLOVA Voice", "Qwen3-TTS · 로컬 GPU"], _ => { });
+            Choice(card, "TTS_BACKEND", "합성 방식", ["qwen", "piper", "clova"],
+                ["Qwen3-TTS · 로컬 GPU", "Piper Plus · 로컬 CPU", "CLOVA Voice"], _ => { });
+        else if (Settings.SupportsPiper)
+            Choice(card, "TTS_BACKEND", "합성 방식", ["piper"], ["Piper Plus · 로컬 CPU"], _ => { });
         else
         {
             Choice(card, "TTS_BACKEND", "합성 방식", ["clova"], ["CLOVA Voice"], _ => { });
-            Hint(card, "Qwen3-TTS를 사용하려면 Local 프로필로 설치하세요.");
+            Hint(card, "Qwen3-TTS는 Local 프로필, Piper Plus는 Piper 또는 Local 프로필로 설치하세요.");
         }
         if (edits["TTS_BACKEND"] == "clova")
         {
@@ -506,7 +579,15 @@ internal sealed class SettingsWindow : Window
         }
         else
         {
-            Hint(card, "Local 프로필에 CUDA 지원 PyTorch와 SoX가 필요합니다.");
+#if TTS
+            bool piper = edits["TTS_BACKEND"] == "piper";
+            SpeakerPicker(card, piper);
+            if (piper)
+            {
+                PiperNotice(card);
+                return;
+            }
+#endif
             card = Card();
             Pick(card, "HF_HOME", "Hugging Face 캐시 폴더 (선택)", true);
             Choice(card, "HF_HUB_OFFLINE", "모델 다운로드", ["0", "1"], ["허용", "캐시만 사용"]);

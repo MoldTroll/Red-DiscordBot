@@ -16,10 +16,74 @@ Windows 10 빌드 19041 이상 또는 해당 빌드 이상의 Windows Server 데
 
 설치기가 출력한 `desktop/RedVoiceSTT.exe` 또는 `desktop/RedVoiceTTS.exe`를 엽니다. EXE와 같은 폴더의 파일이 모두 필요합니다.
 
-1. **음성 인식**에서 모델, 연산 장치, 정밀도를 선택합니다. **음성 합성**에서는 CLOVA와 화자·자격 증명 파일 또는 로컬 Qwen3-TTS와 캐시를 선택합니다.
+0.1.0 설정 창에는 메뉴 버튼과 창 제목이 한 줄에 있습니다. 왼쪽 위 메뉴 버튼을 누르면 탐색 메뉴가 접히거나 펼쳐집니다.
+
+1. 제목 표시줄 왼쪽의 메뉴 버튼으로 탐색 메뉴와 서비스 제어 버튼을 접거나 펼칩니다. **음성 인식**에서 모델, 연산 장치, 정밀도를 선택합니다. **음성 합성**에서는 설치 프로필에 따라 Qwen3-TTS, Piper Plus 또는 CLOVA와 화자를 선택합니다.
 2. **연결 및 인증**에서 수신 주소와 포트, 봇과 공유하는 해당 역할의 토큰 파일을 지정합니다. 주소나 토큰을 바꾸면 봇 측 설정도 맞춥니다.
 3. **서비스 설정**에서 처리 한도를 설정한 뒤 **저장 후 재시작**을 누릅니다. **저장**만 누르면 다음 워커 시작 때 적용됩니다. **Windows 로그인 시 트레이 실행**은 선택 즉시 현재 사용자에게 적용됩니다.
 4. 창을 닫으면 알림 영역에서 계속 실행됩니다. 아이콘을 클릭하면 설정을 열고, 우클릭하면 시작·중지·재시작·종료 메뉴를 엽니다. 아이콘이 보이지 않으면 작업 표시줄의 숨겨진 아이콘을 확인합니다.
+
+### CPU와 Radeon Vulkan 전환
+
+Windows x64에서 `-WinUI -Role STT -WithWhisperCpp`로 빌드한 확장 ZIP을 풀고 `-Profile CPU`로 설치합니다. 이 설치본은 faster-whisper를 기본으로 사용하면서 Vulkan용 어댑터와 음성 감지 모델도 갖춥니다. 기존 설치본을 교체할 때는 새 폴더에 설치하고, 설정 파일의 상대 경로와 권한을 확인하세요. 설치 파일만 준비하는 동안에는 기존 워커를 변경할 필요가 없습니다.
+
+1. [Vulkan 런타임 빌드 및 모델 검증](README-stt.md#radeon-vulkan-런타임)을 마친 뒤 설치 루트의 `vulkan` 폴더에 DLL 다섯 개와 `ggml-small.bin`을 둡니다. 다른 위치도 설정 창에서 지정할 수 있습니다. 기존 트레이와 부팅 작업의 `--background` 제어기를 새 버전으로 실행하고 MCP 클라이언트도 다시 연결하세요. 이전 제어기는 새 설정을 읽을 수 없습니다.
+2. **음성 인식 → 인식 엔진과 연산 장치 → whisper.cpp · Vulkan0 (Radeon 등)**을 선택합니다. whisper.cpp가 찾은 첫 번째 Vulkan GPU를 사용하므로 여러 GPU가 있다면 Radeon이 아닐 수 있습니다. GGML 파일과 런타임 폴더를 확인합니다. 이 엔진의 가중치 정밀도는 모델 파일에 따라 달라집니다.
+3. **저장 후 재시작**을 누르고 정상 동작을 확인합니다. GPU 초기화가 실패하면 CPU를 직접 선택하고 다시 시작하세요. 기존 faster-whisper 모델 폴더와 연산 정밀도는 유지됩니다.
+
+CLI의 `--apply` 파일과 MCP의 `voice_apply.patch`에는 아래와 같이 엔진과 장치를 함께 지정합니다. [버전 확인, 검증 및 재시작 절차](#cli와-로컬-mcp)를 따릅니다.
+
+| 전환 대상 | 변경할 설정 |
+| --- | --- |
+| Radeon Vulkan | `{"STT_BACKEND":"whisper.cpp","STT_DEVICE":"vulkan"}` |
+| CPU INT8 | `{"STT_BACKEND":"faster-whisper","STT_DEVICE":"cpu","STT_COMPUTE_TYPE":"int8"}` |
+
+처음 Vulkan을 선택하면 `vulkan/ggml-small.bin`과 `vulkan`을 제안합니다. 다른 위치를 쓰려면 같은 변경에 `STT_MODEL`과 `STT_WHISPER_CPP_DIR`을 포함합니다. 엔진을 바꿀 때 이전 모델 경로는 `STT_ALTERNATE_MODEL`에 저장합니다. MCP는 경로의 지정 여부만 반환합니다. 기본 ZIP과 기존 .NET Framework 트레이에서는 이 전환 메뉴를 제공하지 않습니다.
+
+### 새 버전 알림과 업데이트
+
+**0.1.0 CPU 전용 설치에서 Vulkan을 추가할 때**는 0.1.1 x64 확장 ZIP을 별도 폴더에 풀고 새 설치 경로에 `-Profile CPU`로 설치하세요. 기존 설치의 `voice-settings.json`을 새 설치 루트에 복사하고 모델과 토큰 파일의 상대 경로·접근 권한을 확인합니다. 설정을 검사한 후 기존 워커를 중지하고 트레이와 부팅 작업의 실행 경로를 새 설치본으로 변경하세요. 위의 [전환 절차](#cpu와-radeon-vulkan-전환)에 따라 Vulkan 런타임과 GGML 모델도 준비합니다. 0.1.0 트레이의 **지금 업데이트**는 기존 프로필을 유지하며 CPU 전용 설치에 네이티브 어댑터를 추가하지 않습니다.
+
+WinUI 트레이는 시작할 때와 6시간마다 [MoldTroll/Red-DiscordBot의 공개 릴리스](https://github.com/MoldTroll/Red-DiscordBot/releases)를 확인합니다. STT·TTS 역할과 앱 아키텍처가 맞는 새 정식 버전이 있으면 Windows 알림과 **업데이트** 메뉴에 표시합니다. 같은 실행 중에는 동일한 버전의 알림을 반복하지 않습니다. 알림이 차단된 경우에도 트레이 아이콘을 우클릭하거나 설정 창의 **업데이트**를 여세요. 이 화면에서 자동 확인을 끄거나 **업데이트 확인**을 눌러 수동으로 조회할 수 있습니다.
+
+1. 바뀐 설정을 저장·반영하거나 다시 읽으세요. 워커가 정상 실행 중이고 STT 전사 기록이 꺼져 있어야 합니다.
+2. **지금 업데이트**를 눌러 버전과 중단 안내를 확인하고 승인하세요. 해당 역할의 워커와 트레이를 재시작하므로 진행 중인 요청이 중단될 수 있습니다. 새로 연결하기 전까지 이 설치본의 MCP 연결도 해제됩니다.
+3. ZIP의 SHA-256, 역할, 버전과 파일 구성을 검사합니다. 설정, 인증 파일, 가상환경, 모델, 터널과 로그인 등록은 유지합니다. 새 워커가 준비되지 않으면 이전 파일로 복구하고 다시 시작합니다. 복구에도 실패하면 설치 폴더의 `.voice-update-*` 하위 백업을 확인하세요.
+
+업데이트는 GitHub와 해당 저장소 게시자를 신뢰합니다. 조회에 서비스 토큰을 보내지 않습니다. 의존성 목록이 바뀌거나 설치 구조가 호환되지 않으면 자동 설치를 중단합니다. 예약 작업은 같은 설치 경로와 사용자로 필요할 때 시작할 수 있어야 합니다. 새 라이브러리·네이티브 DLL이 필요한 경우 릴리스의 수동 설치 절차를 따르세요.
+
+Vulkan을 지원하는 확장 STT 설치본은 CPU 사용 중에도 새 배포본의 Vulkan 호환 선언과 필수 워커 파일을 확인합니다. 호환되지 않으면 워커를 중지하기 전에 설치를 거부합니다. 호환되는 업데이트는 현재 모델과 다른 엔진용 모델, 런타임 DLL과 음성 감지 모델을 유지합니다.
+
+업데이트 메뉴가 없는 구버전은 처음 한 번 수동 교체가 필요합니다. 기존 설치 전체에 ZIP을 덮어쓰지 마세요. 워커와 트레이를 종료하고 기존 앱과 워커 파일을 백업한 뒤 해당 역할의 앱과 호환되는 워커만 교체하세요. `desktop`은 앱 파일만 보관하는 폴더입니다. 개인 파일과 모델은 이 폴더 밖에 보관하세요.
+
+CLI의 `--version`은 앱 버전만 읽습니다. `--update-check`는 GitHub를 한 번 조회하고 현재 버전, 새 버전과 대상 파일명을 JSON으로 반환합니다. 배포 담당자는 해당 릴리스의 소스 코드에 있는 `tools/voice_services/RELEASES.md`를 참고하세요.
+
+### 로컬 목소리 미리듣기
+
+**목소리 미리듣기**에서 모델과 감정을 고른 뒤 화자 이름을 누르면 고정된 한국어 문장을 이 PC의 기본 오디오 장치로 재생합니다. 다시 누르거나 다른 화면으로 이동하면 재생이 중지됩니다. 워커가 꺼져 있어도 사용할 수 있습니다. Discord, 합성 API, 서비스 토큰에 접근하지 않습니다.
+
+**선택**은 편집 중인 합성 방식과 목소리만 바꿉니다. **저장 후 재시작**을 눌러야 그 워커를 쓰는 모든 봇에 즉시 반영됩니다. **저장**만 누르면 다음 기동 시 반영됩니다. 감정은 계속해서 각 봇이 답변마다 지정합니다. 기존 Local 설치의 기본 화자는 Sohee입니다.
+
+Qwen 샘플 36개는 TTS 앱에 포함됩니다. 개발자가 샘플을 다시 만들 때는 로컬 CUDA 가상환경과 고정된 모델 캐시를 사용해 저장소의 `tools/voice_services/generate_qwen_samples.py`에 새 출력 폴더를 전달합니다. 한국어 문장과 재생 품질을 확인하고 `windows/winui/Previews`에 넣어 빌드합니다.
+
+### Piper Plus 설치
+
+[watchpen의 Piper Plus](https://github.com/wacthpen/piper-plus)는 **비상업용으로만 무료**입니다. 상업적 이용에는 저작자의 사전 허가가 필요합니다. 응용·수정 시 저작자와 저장소 주소를 표시해야 합니다. Red 배포 ZIP에는 해당 모델, 공명표, Piper 음성 샘플이 들어 있지 않습니다.
+
+CPU만 사용할 때는 TTS ZIP에서 `-Profile Piper`로 설치합니다. Python 3.12 x64가 필요하며 CUDA, PyTorch, SoX는 사용하지 않습니다. Local 프로필도 Piper로 전환할 수 있습니다. Local 설치 폴더에서는 먼저 다음 명령을 실행합니다.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install --only-binary=:all: -r .\requirements-tts-piper.txt
+.\.venv\Scripts\python.exe -m pip check
+```
+
+이용 조건을 확인한 후 두 프로필 모두 설치 폴더에서 다음 준비 명령을 한 번 실행합니다. 워커가 자동으로 모델을 내려받지는 않습니다.
+
+```powershell
+.\.venv\Scripts\python.exe -I .\piper_plus.py --prepare
+```
+
+고정 리비전의 파일 3개를 SHA-256으로 검증한 후 `piper-plus` 하위에 저장하고 CPU에서 샘플 24개를 만듭니다. 모델 및 샘플이 준비된 뒤에는 오프라인으로 사용할 수 있습니다. 실제 워커는 **음성 합성**에서 Piper Plus를 선택하고 **저장 후 재시작**할 때 전환됩니다. 장애 시 자동으로 모델이 전환되지는 않습니다.
 
 ### STT 공용 전사 임시 기록
 
@@ -98,6 +162,7 @@ ZIP을 풀고 `Install-VoiceTray.ps1`이 있는 디렉터리에서 실행합니�
 | 프로필 | 준비 사항 |
 | --- | --- |
 | STT `CPU` | x64 Visual C++ 런타임과 한국어를 지원하는 로컬 CTranslate2 Whisper 모델을 준비합니다. `STT_MODEL`에 `model.bin`, `config.json`, `tokenizer.json`이 들어 있는 폴더를 지정합니다. |
+| STT `WhisperCppVulkan` | Vulkan 전용 설치입니다. 확장 ZIP, Windows x64 CPython 3.11, VC++ 런타임, Vulkan 드라이버, [b5454 Vulkan DLL과 다국어 GGML 모델](README-stt.md#radeon-vulkan-런타임)을 준비합니다. CPU INT8과 전환하려면 WinUI 확장 ZIP의 `CPU` 프로필을 사용합니다. |
 | STT `CUDA` | CTranslate2 4.9.1 Windows x64 wheel을 GPU에서 실행하려면 호환 NVIDIA 드라이버, CUDA 12.8의 cuBLAS 12, x64 Visual C++ 런타임이 필요합니다. cuBLAS DLL을 워커의 `PATH`에서 찾을 수 있어야 합니다. 모델 형식은 CPU와 같습니다. [고정된 wheel의 GPU 요구 사항](README-stt.md) |
 | STT `WhisperCppCPU` | 확장 ZIP, 대상 아키텍처의 64비트 CPython 3.11, VC++ 런타임, 공식 b5454 CPU ZIP(x64 또는 ARM64), 다국어 GGML 모델 파일을 준비합니다. ARM64 ZIP은 ARMv8.7-A 명령어를 지원하는 CPU가 필요합니다. [b5454 CPU 빌드 설정](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm.cmake#L12) |
 | STT `SparkCUDA` | ARMv8.7-A 명령어를 지원하는 CPU, 확장 ZIP, ARM64 CPython 3.11, ARM64 VC++ 런타임, RTX Spark 드라이버 616.41 이상, 공식 b5454 Windows ARM64 CUDA 13.4 ZIP 및 다국어 GGML 모델 파일을 준비합니다. [b5454 CUDA 도구 모음](https://github.com/ggml-org/whisper.cpp/blob/d1be6fde11ac6e0407606b4e42fe72d34add8037/cmake/arm64-windows-llvm-cuda.cmake#L1) |
@@ -116,7 +181,7 @@ sox --version
 .\Install-VoiceTray.ps1 -Destination $destination -Profile Local -UseExistingVenv
 ```
 
-설치 프로필은 EXE 옆 `voice-profile.txt`에 기록됩니다. 기존 CPU/CUDA는 `STT_DEVICE=cpu/cuda`, CLOVA/Local은 `TTS_BACKEND=clova/qwen`을 전달하며 같은 변수를 실행 셸에서 지정하면 그 값을 사용합니다. WhisperCppCPU·SparkCUDA는 프로필에서 `STT_BACKEND=whisper.cpp`와 대상 장치를 정합니다. 상속된 환경에서 모순되는 백엔드나 장치를 지정하면 기동이 실패합니다.
+설치 프로필은 설치 루트의 `voice-profile.txt`에 기록됩니다. 기존 .NET Framework 트레이에서 CPU/CUDA는 `STT_DEVICE=cpu/cuda`, CLOVA/Local은 `TTS_BACKEND=clova/qwen`을 전달하며 같은 변수를 실행 셸에서 지정하면 그 값을 사용합니다. WhisperCppCPU·WhisperCppVulkan·SparkCUDA는 프로필에서 `STT_BACKEND=whisper.cpp`와 대상 장치를 정합니다. `STT_MODEL`과 `STT_WHISPER_CPP_DIR`은 실행 환경에 지정하세요. 프로필과 모순되는 백엔드나 장치를 지정하면 기동이 실패합니다.
 
 ### RTX Spark 설치와 시작
 
