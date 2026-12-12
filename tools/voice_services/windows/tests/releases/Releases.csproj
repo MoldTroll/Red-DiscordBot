@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../winui/VoiceReleases.cs" />
+    <Compile Include="../../winui/UpdateStop.cs" />
   </ItemGroup>
 </Project>

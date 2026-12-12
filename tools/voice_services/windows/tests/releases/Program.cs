@@ -1,4 +1,5 @@
 using System.Net;
+using System.IO.Pipes;
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 
@@ -64,8 +65,29 @@ internal static class Program
         throw new Exception("잘못된 업데이트 요청을 거부하지 않았습니다.");
     }
 
+    private static void CheckControllerExit()
+    {
+        string name = "RedVoice.Tests." + Guid.NewGuid().ToString("N");
+        IDisposable Claim() => new NamedPipeServerStream(name, PipeDirection.InOut, 1);
+        bool Confirm(int state, int instances) => UpdateStop.Confirmed("offline", Claim, () => (state, instances));
+        Require(!UpdateStop.Confirmed("ready", Claim, null));
+        if (OperatingSystem.IsWindows())
+        {
+            // 다른 정상 요청이 유일한 제어 파이프를 쓰는 동안에는 시간 초과가 나도 중지 상태가 아니다.
+            using var server = (NamedPipeServerStream)Claim();
+            using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut);
+            client.Connect(3000);
+            server.WaitForConnection();
+            Require(!Confirm(3, 0) && !UpdateStop.Confirmed("offline", Claim, null));
+        }
+        Require(!Confirm(4, 1) && !Confirm(2, 0) && !Confirm(3, 1));
+        Require(!UpdateStop.Confirmed("offline", Claim, () => throw new UnauthorizedAccessException()));
+        Require(Confirm(3, 0) && UpdateStop.Confirmed("offline", Claim, null));
+    }
+
     static async Task Main()
     {
+        CheckControllerExit();
         var handler = new Handler();
         using var client = new HttpClient(handler);
         Task<VoiceRelease> Check() => VoiceReleases.CheckAsync(client, default);

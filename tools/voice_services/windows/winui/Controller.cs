@@ -63,7 +63,7 @@ internal static class Controller
             Path.TrimEndingDirectorySeparator(Path.GetFullPath(Tray.DirectoryPath)).ToUpperInvariant())));
 
     // 로그인 세션과 부팅 작업이 같은 설치본을 제어한다. 다른 계정과 네트워크 로그온은 차단한다.
-    private static NamedPipeServerStream CreatePipe()
+    internal static NamedPipeServerStream CreatePipe()
     {
         var security = new PipeSecurity();
         security.SetOwner(User);
