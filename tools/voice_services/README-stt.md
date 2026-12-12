@@ -150,7 +150,7 @@ dotnet "$checks/bin/Release/net10.0-windows/WorkerChecks.dll"
     -Runtime ../example-runtime/Release -Model ../example-models/ggml-tiny.bin
 ```
 
-[구현과 검증 기록](../../docs/voicechat/stt/IMPLEMENTATION.md) · [남은 운영 검증](../../docs/voicechat/stt/TODO.md)
+[구현과 검증 기록](https://github.com/MoldTroll/Red-DiscordBot/blob/V3/develop/docs/voicechat/stt/IMPLEMENTATION.md) · [남은 운영 검증](https://github.com/MoldTroll/Red-DiscordBot/blob/V3/develop/docs/voicechat/stt/TODO.md)
 
 ## 기존 Linux 워커
 

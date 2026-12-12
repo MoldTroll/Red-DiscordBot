@@ -5,7 +5,7 @@
     <OutputType>WinExe</OutputType>
     <Role Condition="'$(Role)' == ''">STT</Role>
     <AssemblyName>RedVoice$(Role)</AssemblyName>
-    <Version Condition="'$(Version)' == ''">0.2.0</Version>
+    <Version Condition="'$(Version)' == ''">0.2.1</Version>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <FileVersion>$(AssemblyVersion)</FileVersion>
     <RootNamespace>RedVoiceTray</RootNamespace>

@@ -35,7 +35,7 @@ $arch = switch -Wildcard ($deps.runtimeTarget.name) {
 if (($WorkerProfile -eq 'SparkCUDA' -and $arch -ne 'arm64') -or
     ($WorkerProfile -eq 'WhisperCppVulkan' -and $arch -ne 'x64')) { throw 'Wrong ZIP architecture for profile.' }
 $required = @('worker/RedVoice.Worker.exe','worker/RedVoice.Worker.dll','worker/RedVoice.Worker.runtimeconfig.json',
-    'worker/coreclr.dll','worker/hostfxr.dll')
+    'worker/coreclr.dll','worker/hostfxr.dll','THIRD-PARTY-NOTICES.html')
 if ($winUI) {
     $required += @("RedVoice$role.dll", "RedVoice$role.runtimeconfig.json", "RedVoice$role.deps.json", "$role.ico",
         'coreclr.dll', 'Microsoft.UI.Xaml.dll', 'App.xbf', "RedVoice$role.pri", 'updater/RedVoice.Update.exe')

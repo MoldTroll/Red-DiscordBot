@@ -8,7 +8,7 @@ param(
     [ValidateSet('CPU', 'CUDA', 'Vulkan')][string] $QwenDevice = 'CPU',
     [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64',
     [ValidatePattern('\A(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}\z')]
-    [string] $Version = '0.2.0'
+    [string] $Version = '0.2.1'
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Invoke-VoiceBuild.ps1"
@@ -64,6 +64,7 @@ try {
             Invoke-VoiceBuild $compiler ($parameters + $sources)
         }
         Copy-Item -LiteralPath $worker -Destination $desktop -Recurse
+        & "$PSScriptRoot/Write-VoiceNotices.ps1" -Desktop $desktop
         Get-ChildItem -LiteralPath "$desktop/worker" -Filter '*.lib' -File | Remove-Item
         if ($name -eq 'STT') {
             $native = "$stage/whisper"

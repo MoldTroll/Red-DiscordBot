@@ -264,6 +264,18 @@ internal static class Checks
         {
             using var env = new Fixture(role, arch, version);
             (env.Target with { Zip = Path.GetFullPath(zip), Digest = Hash(zip) }).Stage(env.Stage);
+            string notice = File.ReadAllText(Path.Combine(env.Stage, "desktop/THIRD-PARTY-NOTICES.html"));
+            foreach (string package in new[] { "Microsoft.ML.OnnxRuntime", "Microsoft.NETCore.App.Runtime",
+                     "Microsoft.AspNetCore.App.Runtime", "ModelContextProtocol.Core" })
+                Require(notice.Contains(package, StringComparison.OrdinalIgnoreCase), "배포 고지 누락 " + package);
+            if (role == "TTS")
+            {
+                var dll = File.ReadAllBytes(Path.Combine(env.Stage, "desktop/worker/qwen.dll"));
+                string local = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile).Replace('\\', '/');
+                foreach (Encoding encoding in new[] { Encoding.UTF8, Encoding.Unicode })
+                    Require(local.Length > 0 && !encoding.GetString(dll).Replace('\\', '/')
+                        .Contains(local, StringComparison.OrdinalIgnoreCase), "Qwen DLL에 로컬 경로 포함");
+            }
             Console.WriteLine($"{role} {arch} {version} 설치 파일 검사 통과");
             return;
         }

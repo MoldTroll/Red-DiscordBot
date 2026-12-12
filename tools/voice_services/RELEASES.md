@@ -20,7 +20,7 @@ STT·TTS WinUI 앱은 [MoldTroll/Red-DiscordBot의 GitHub Releases](https://gith
 Windows, .NET 10 SDK와 Incredibuild가 필요합니다. 승인된 커밋을 새로 체크아웃한 저장소 루트에서 실행하세요. 아래는 x64 STT와 TTS를 함께 배포하는 예입니다.
 
 ```powershell
-$version = '0.2.0'
+$version = '0.2.1'
 $tag = "redvoice-v$version"
 $repo = 'MoldTroll/Red-DiscordBot'
 $out = ".\dist\$tag\x64"
@@ -35,7 +35,7 @@ $assets = @("$out\RedVoiceSTT-win-x64.zip", "$out\RedVoiceTTS-win-x64.zip")
 각 ZIP을 `$out/RedVoiceSTT` 또는 `$out/RedVoiceTTS`라는 새 폴더에 풀어 아래 항목을 확인하세요.
 
 1. 최상위에 설치 스크립트와 안내 문서가 있습니다. `desktop`에는 트레이 앱, `worker/RedVoice.Worker.exe`, `updater/RedVoice.Update.exe`, `voice-release.json`이 있습니다. JSON의 `version`, `role`, `arch`가 태그와 ZIP 이름에 맞고 앱 어셈블리 버전은 `X.Y.Z.0`입니다.
-2. 토큰·인증서·개인 키, `secrets`, 사용자 설정, 로그, 녹음, 모델 캐시, Python 실행 환경과 스크립트가 들어 있지 않습니다. 설치 폴더를 직접 압축하지 마세요. 포함된 코드와 리소스의 배포 허가 및 라이선스도 확인하세요.
+2. 토큰·인증서·개인 키, `secrets`, 사용자 설정, 로그, 녹음, 모델 캐시, Python 실행 환경과 스크립트가 들어 있지 않습니다. 설치 폴더를 직접 압축하지 마세요. 포함된 코드와 리소스의 배포 허가, `desktop/THIRD-PARTY-NOTICES.html`과 네이티브 라이브러리 고지도 확인하세요. `qwen.dll`을 비롯한 바이너리의 빌드 계정 경로도 검사합니다.
 3. [Windows 설치 안내](WINDOWS.md)에 따라 대상 아키텍처의 별도 시험 환경에서 설치, 앱 실행, 워커 시작·종료를 확인합니다. 의존성이나 네이티브 구성 요소가 바뀌어 수동 설치가 필요하면 릴리스 노트에 절차를 적습니다.
 
 ## 업데이트 검증
