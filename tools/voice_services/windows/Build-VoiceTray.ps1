@@ -1,190 +1,104 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 [CmdletBinding()]
 param(
-    [ValidateSet('All', 'STT', 'TTS')]
-    [string] $Role = 'All',
+    [ValidateSet('All', 'STT', 'TTS')][string] $Role = 'All',
     [string] $OutputDirectory,
-    [string] $WorkerSource,
     [switch] $WithWhisperCpp,
     [switch] $WinUI,
-    [ValidateSet('x64', 'arm64')]
-    [string] $Architecture = 'x64',
+    [ValidateSet('CPU', 'CUDA', 'Vulkan')][string] $QwenDevice = 'CPU',
+    [ValidateSet('x64', 'arm64')][string] $Architecture = 'x64',
     [ValidatePattern('\A(0|[1-9][0-9]{0,4})(\.(0|[1-9][0-9]{0,4})){2}\z')]
-    [string] $Version = '0.1.0'
+    [string] $Version = '0.2.1'
 )
-
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Invoke-VoiceBuild.ps1"
 $release = $PSBoundParameters.ContainsKey('Version')
-if ($release -and (-not $WinUI -or $PSBoundParameters.ContainsKey('WorkerSource'))) {
-    throw '-Version requires -WinUI and the workers from this checkout.'
-}
+if ($release -and -not $WinUI) { throw '-Version requires -WinUI.' }
+if ($WithWhisperCpp -and $Role -eq 'TTS') { throw '-WithWhisperCpp requires STT.' }
 foreach ($part in $Version.Split('.')) {
     if ([int]$part -gt 65534) { throw 'Each version component must be between 0 and 65534.' }
 }
 $arch = $Architecture.ToLowerInvariant()
-if (-not $OutputDirectory) {
-    $buildName = if ($WinUI) { 'voice-winui' } else { 'voice-windows' }
-    $OutputDirectory = Join-Path $PSScriptRoot "../../../dist/$buildName"
-}
+$platform = if ($arch -eq 'x64') { 'x64' } else { 'ARM64' }
 $serviceRoot = Split-Path -Parent $PSScriptRoot
-$repoRoot = (Get-Item -LiteralPath $serviceRoot).Parent.Parent.FullName
-if ($WorkerSource) {
-    $workerRoot = (Get-Item -LiteralPath $WorkerSource).FullName
-} else {
-    $workerRoot = $serviceRoot
+$repo = (Get-Item -LiteralPath $serviceRoot).Parent.Parent.FullName
+if (-not $OutputDirectory) {
+    $OutputDirectory = if ($WinUI) { "$repo/dist/voice-winui" } else { "$repo/dist/voice-windows" }
 }
-
-$framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-if (-not (Test-Path -LiteralPath $framework -PathType Leaf)) {
-    $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework/v4.0.30319/csc.exe'
-}
-if (-not $WinUI -and -not (Test-Path -LiteralPath $framework -PathType Leaf)) {
-    throw 'Install Windows .NET Framework 4.8 with its C# compiler.'
-}
-
-$sources = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'tray') -Filter '*.cs' -File |
-    Sort-Object Name | ForEach-Object { $_.FullName })
-if (-not $sources.Count) { throw 'No tray C# source files found.' }
-
+$out = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+[void][IO.Directory]::CreateDirectory($out)
 $roles = if ($Role -eq 'All') { 'STT', 'TTS' } else { $Role.ToUpperInvariant() }
-if ($WithWhisperCpp -and $Role -eq 'TTS') { throw '-WithWhisperCpp requires the STT role.' }
-foreach ($name in $roles) {
-    $slug = $name.ToLowerInvariant()
-    $worker = Join-Path $workerRoot "service_${slug}.py"
-    $requirements = Join-Path $workerRoot "requirements-${slug}.txt"
-    $includeWorker = Test-Path -LiteralPath $worker -PathType Leaf
-    $includeRequirements = Test-Path -LiteralPath $requirements -PathType Leaf
-    if (($includeWorker -ne $includeRequirements) -or (($WorkerSource -or $release) -and -not $includeWorker)) {
-        throw "Packaging requires service_${slug}.py and requirements-${slug}.txt in the worker source."
-    }
-
-    $bundle = "RedVoice$name"
-    $outPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
-        (Join-Path $OutputDirectory $bundle)
-    )
-    $out = [IO.Directory]::CreateDirectory($outPath).FullName
-    $legacyExe = Join-Path $out "$bundle.exe"
-    $desktop = Join-Path $out 'desktop'
-    if ((Test-Path -LiteralPath (Join-Path $out '.venv')) -or
-        ($WinUI -and (Test-Path -LiteralPath $legacyExe)) -or
-        (-not $WinUI -and (Test-Path -LiteralPath $desktop))) {
-        throw 'Keep build directories separate from installations and other launcher types.'
-    }
-
-    $installer = Join-Path $out 'Install-VoiceTray.ps1'
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Install-VoiceTray.ps1') -Destination $installer -Force
-    $files = @($installer, (Join-Path $repoRoot 'LICENSE'), (Join-Path $serviceRoot 'WINDOWS.md'))
-    if ($includeWorker) {
-        $files += @($worker, $requirements)
-        if ($WinUI -and $name -eq 'STT') {
-            $files += Join-Path $workerRoot 'stt_diagnostics.py'
-            # whisper.cpp 설치본 업데이트에는 기존 네이티브 DLL과 함께 쓸 워커도 필요하다.
-            if ($release -and -not $WithWhisperCpp) {
-                $files += Join-Path $workerRoot 'whisper_cpp_backend.py'
-                $files += Join-Path $workerRoot 'requirements-stt-whispercpp.txt'
-            }
-        }
-        $runbook = Join-Path $workerRoot "README-${slug}.md"
-        if (Test-Path -LiteralPath $runbook -PathType Leaf) { $files += $runbook }
-        if ($name -eq 'TTS') {
-            $local = Join-Path $workerRoot 'requirements-tts-local.txt'
-            $piper = Join-Path $workerRoot 'piper_plus.py'
-            if ($release -or (Test-Path -LiteralPath $local -PathType Leaf)) {
-                $files += $local
-                $character = Join-Path $workerRoot 'voice_character.py'
-                if ($WinUI -or (Test-Path -LiteralPath $character -PathType Leaf)) { $files += $character }
-            }
-            if ($release -or (Test-Path -LiteralPath $piper -PathType Leaf)) {
-                $files += $piper
-                $files += Join-Path $workerRoot 'requirements-tts-piper.txt'
-            }
-        }
-    } else {
-        Write-Host "$bundle is a launcher-only package. Supply -WorkerSource during installation."
-    }
-
-    if ($WithWhisperCpp -and $name -eq 'STT') {
-        # 다른 PowerShell 버전에서 상속된 PSModulePath와 관계없이 현재 호스트의 해시 도구를 쓴다.
-        Import-Module -Name (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Utility') -ErrorAction Stop
-        $files += Join-Path $PSScriptRoot 'native/whisper-LICENSE.txt'
-        $vadManifest = Join-Path $PSScriptRoot 'native/silero-vad.psd1'
-        $vad = Import-PowerShellDataFile -LiteralPath $vadManifest
-        $vadPath = Join-Path $out 'ggml-silero-v6.2.0.bin'
-        if (-not (Test-Path -LiteralPath $vadPath -PathType Leaf) -or
-            (Get-FileHash -LiteralPath $vadPath -Algorithm SHA256).Hash -ne $vad.SHA256) {
-            $pendingVad = "$vadPath.downloading"
-            try {
-                Invoke-WebRequest -UseBasicParsing -Uri $vad.ModelUri -OutFile $pendingVad
-                if ((Get-FileHash -LiteralPath $pendingVad -Algorithm SHA256).Hash -ne $vad.SHA256) {
-                    throw 'Downloaded Silero VAD model failed SHA-256 verification.'
-                }
-                Move-Item -LiteralPath $pendingVad -Destination $vadPath -Force
-            } finally {
-                [IO.File]::Delete($pendingVad)
-            }
-        }
-        $files += @($vadPath, $vadManifest, (Join-Path $PSScriptRoot 'native/silero-LICENSE.txt'))
-        foreach ($file in @('whisper_cpp_backend.py', 'requirements-stt-whispercpp.txt')) {
-            $extra = Join-Path $workerRoot $file
-            if (-not (Test-Path -LiteralPath $extra -PathType Leaf) -or -not $includeWorker) {
-                throw "The extended STT ZIP requires a complete whisper.cpp worker source, including $file."
-            }
-            $files += $extra
-        }
-        foreach ($adapterArchitecture in @('x64', 'arm64')) {
-            $nativeOut = Join-Path $out "native-$adapterArchitecture"
-            & (Join-Path $PSScriptRoot 'native/Build-WhisperBridge.ps1') -Architecture $adapterArchitecture -OutputDirectory $nativeOut
-            $adapter = Join-Path $out "RedVoiceWhisper-$adapterArchitecture.dll"
-            Copy-Item -LiteralPath (Join-Path $nativeOut 'RedVoiceWhisper.dll') -Destination $adapter -Force
-            $files += $adapter
-        }
-    }
-    $zipName = if ($release) { "$bundle-win-$arch.zip" } else { "$bundle.zip" }
-    $zip = Join-Path (Split-Path -Parent $out) $zipName
+$common = @('-c', 'Release', '-r', "win-$arch", '--self-contained', 'true', '--disable-build-servers',
+    '-p:UseSharedCompilation=false', "-p:Version=$Version")
+$stage = Join-Path $out ([Guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($stage)
+try {
+    $worker = "$stage/worker"
+    Invoke-VoiceBuild dotnet.exe (@('publish', "$PSScriptRoot/worker/RedVoice.Worker.csproj", '-o', $worker) + $common)
     if ($WinUI) {
-        # 이전 빌드의 DLL과 사용자가 추가한 파일이 새 ZIP에 들어가지 않도록 별도 경로에 게시한다.
-        $stage = Join-Path $out ([IO.Path]::GetRandomFileName())
-        New-Item -ItemType Directory -Path $stage | Out-Null
-        try {
-            $publish = Join-Path $stage 'desktop'
-            $rid = "win-$arch"
-            $platform = if ($Architecture -eq 'x64') { 'x64' } else { 'ARM64' }
-            $project = Join-Path $PSScriptRoot 'winui/RedVoice.csproj'
-            $arguments = @('publish', $project, '-c', 'Release', '-r', $rid, '--self-contained', 'true',
-                "-p:Platform=$platform", "-p:Role=$name", "-p:Version=$Version",
-                "-p:BaseIntermediateOutputPath=$stage/obj/",
-                "-p:BaseOutputPath=$stage/bin/", '-o', $publish)
-            & dotnet @arguments
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $publish "$bundle.exe"))) {
-                throw "WinUI publish failed for $name (exit $LASTEXITCODE)."
-            }
-            $assembly = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $publish "$bundle.dll"))
-            if ($assembly.Version.ToString() -ne "$Version.0" -or
-                -not (Test-Path -LiteralPath (Join-Path $publish 'voice_update.py') -PathType Leaf)) {
-                throw "Incorrect WinUI version or missing updater for $name."
-            }
-            $manifest = [ordered]@{ version = $Version; role = $name; arch = $arch }
-            [IO.File]::WriteAllText((Join-Path $publish 'voice-release.json'), ($manifest | ConvertTo-Json -Compress))
-            $pendingZip = Join-Path $stage $zipName
-            Compress-Archive -LiteralPath ($files + $publish) -DestinationPath $pendingZip
-            Copy-Item -LiteralPath $publish -Destination $out -Recurse -Force
-            Move-Item -LiteralPath $pendingZip -Destination $zip -Force
-            $exe = Join-Path $desktop "$bundle.exe"
-        } finally {
-            if ((Get-Item -LiteralPath $stage).Parent.FullName -eq (Get-Item -LiteralPath $out).FullName) {
-                Remove-Item -LiteralPath $stage -Recurse -Force
-            }
-        }
-    } else {
-        $exe = $legacyExe
-        $compilerArgs = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/codepage:65001',
-            '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Windows.Forms.dll',
-            '/reference:System.Drawing.dll', "/out:$exe")
-        if ($name -eq 'STT') { $compilerArgs += '/define:STT' }
-        & $framework @compilerArgs @sources
-        if ($LASTEXITCODE -ne 0) { throw "C# compiler failed for $name (exit $LASTEXITCODE)." }
-        Compress-Archive -LiteralPath ($files + $exe) -DestinationPath $zip -Force
+        Invoke-VoiceBuild dotnet.exe (@('publish', "$PSScriptRoot/updater/RedVoice.Update.csproj", '-o', "$stage/updater") + $common)
     }
-    Write-Output $exe
-    Write-Output $zip
+    foreach ($name in $roles) {
+        $slug = $name.ToLowerInvariant()
+        $bundle = "RedVoice$name"
+        $package = Join-Path $stage $bundle
+        $desktop = "$package/desktop"
+        [void][IO.Directory]::CreateDirectory($desktop)
+        $files = @("$PSScriptRoot/Install-VoiceTray.ps1", "$repo/LICENSE", "$serviceRoot/WINDOWS.md", "$serviceRoot/README-$slug.md")
+        if ($WinUI) {
+            $parameters = @('publish', "$PSScriptRoot/winui/RedVoice.csproj", "-p:Platform=$platform", "-p:Role=$name",
+                "-p:BaseIntermediateOutputPath=$stage/$slug-obj/", "-p:BaseOutputPath=$stage/$slug-bin/", '-o', $desktop)
+            Invoke-VoiceBuild dotnet.exe ($parameters + $common)
+            $assembly = [Reflection.AssemblyName]::GetAssemblyName("$desktop/$bundle.dll")
+            if ($assembly.Version.ToString() -ne "$Version.0") { throw 'Incorrect WinUI version.' }
+            Copy-Item -LiteralPath "$stage/updater" -Destination $desktop -Recurse
+            $manifest = [ordered]@{ version = $Version; role = $name; arch = $arch }
+            if ($name -eq 'STT') { $manifest['whisperAbi'] = 1 }
+            [IO.File]::WriteAllText("$desktop/voice-release.json", ($manifest | ConvertTo-Json -Compress))
+        } else {
+            $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework/v4.0.30319/csc.exe'
+            $sources = @(Get-ChildItem -LiteralPath "$PSScriptRoot/tray" -Filter '*.cs' -File | Sort-Object Name | ForEach-Object { $_.FullName })
+            $parameters = @('/nologo', '/target:winexe', '/platform:anycpu', '/optimize+', '/codepage:65001',
+                '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Windows.Forms.dll',
+                '/reference:System.Drawing.dll', "/out:$package/$bundle.exe", "/define:$name")
+            Invoke-VoiceBuild $compiler ($parameters + $sources)
+        }
+        Copy-Item -LiteralPath $worker -Destination $desktop -Recurse
+        & "$PSScriptRoot/Write-VoiceNotices.ps1" -Desktop $desktop
+        Get-ChildItem -LiteralPath "$desktop/worker" -Filter '*.lib' -File | Remove-Item
+        if ($name -eq 'STT') {
+            $native = "$stage/whisper"
+            & "$PSScriptRoot/native/Build-WhisperBridge.ps1" -Architecture $arch -OutputDirectory $native
+            Copy-Item -LiteralPath "$native/RedVoiceWhisper.dll" -Destination "$package/RedVoiceWhisper-$arch.dll"
+            $files += @("$PSScriptRoot/native/whisper-LICENSE.txt", "$PSScriptRoot/native/silero-LICENSE.txt",
+                "$PSScriptRoot/native/silero-vad.psd1")
+            $vad = Import-PowerShellDataFile -LiteralPath "$PSScriptRoot/native/silero-vad.psd1"
+            $target = "$package/ggml-silero-v6.2.0.bin"
+            Invoke-WebRequest -UseBasicParsing -Uri $vad.ModelUri -OutFile $target
+            if ((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $vad.SHA256) {
+                throw 'Silero VAD model failed SHA-256 verification.'
+            }
+        } else {
+            $native = "$stage/qwen"
+            & "$PSScriptRoot/native/Build-Qwen.ps1" -Architecture $arch -OutputDirectory $native -Device $QwenDevice
+            foreach ($asset in 'qwen.dll', 'qwen-LICENSE.txt', 'ggml-LICENSE.txt') {
+                Copy-Item -LiteralPath "$native/$asset" -Destination "$desktop/worker"
+            }
+            $files += @("$PSScriptRoot/worker/Prepare-Qwen.ps1", "$PSScriptRoot/worker/Prepare-Piper.ps1",
+                "$PSScriptRoot/worker/README-qwen.md")
+        }
+        Copy-Item -LiteralPath $files -Destination $package
+        $zipName = if ($release) { "$bundle-win-$arch.zip" } else { "$bundle.zip" }
+        # 새로 만든 패키지 폴더만 압축한다. 이전 빌드의 DLL이나 설치본의 설정은 포함하지 않는다.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::CreateFromDirectory($package, "$stage/$zipName")
+        Move-Item -LiteralPath "$stage/$zipName" -Destination "$out/$zipName" -Force
+        Write-Output "$out/$zipName"
+    }
+} finally {
+    $item = Get-Item -LiteralPath $stage -Force
+    if ($item.Parent.FullName -eq (Get-Item -LiteralPath $out).FullName -and
+        -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force
+    }
 }

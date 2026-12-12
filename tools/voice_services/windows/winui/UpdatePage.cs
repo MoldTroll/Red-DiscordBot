@@ -16,6 +16,14 @@ internal sealed partial class SettingsWindow
     private bool checkingUpdate, installingUpdate;
     private string updateMessage = "아직 확인하지 않았습니다.";
     private string updateResult;
+    private const string HelperExe = "RedVoice.Update.exe";
+
+    private static void RemoveHelper(string directory)
+    {
+        if (!Directory.Exists(directory) || File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint)) return;
+        File.Delete(Path.Combine(directory, HelperExe));
+        Directory.Delete(directory);
+    }
 
     private void UpdateTick()
     {
@@ -26,8 +34,9 @@ internal sealed partial class SettingsWindow
             try
             {
                 var info = new FileInfo(file);
-                string code = info.Length <= 8 && !info.Attributes.HasFlag(FileAttributes.ReparsePoint)
-                    ? File.ReadAllText(file) : "";
+                string[] lines = info.Length <= 128 && !info.Attributes.HasFlag(FileAttributes.ReparsePoint)
+                    ? File.ReadAllLines(file) : [];
+                string code = lines.FirstOrDefault();
                 string message = code switch
                 {
                     "ok" => $"{VoiceReleases.CurrentVersion} 업데이트와 워커 시작을 확인했습니다.",
@@ -37,6 +46,11 @@ internal sealed partial class SettingsWindow
                 };
                 if (message != null)
                 {
+                    // 도우미가 종료되기 전에 파일이 잠겨 있으면 다음 상태 검사에서 다시 시도한다.
+                    const string prefix = ".voice-updater-";
+                    if (lines is [_, var helper] && helper.StartsWith(prefix, StringComparison.Ordinal) &&
+                        Guid.TryParseExact(helper[prefix.Length..], "N", out var id))
+                        RemoveHelper(UpdatePath($"{prefix}{id:N}"));
                     File.Delete(file);
                     updateResult = message;
                     icon.NotifyUpdate(message);
@@ -162,6 +176,7 @@ internal sealed partial class SettingsWindow
         if (busy || closing || release == null || installingUpdate || checkingUpdate) return;
         var target = release;
         string zip = null;
+        string temporary = null;
         busy = installingUpdate = true;
         Buttons();
         try
@@ -180,12 +195,16 @@ internal sealed partial class SettingsWindow
             zip = await VoiceReleases.DownloadAsync(target, updateLifetime.Token);
             updateMessage = "설치 파일 검사 중…";
             RefreshUpdates();
-            var start = new ProcessStartInfo(UpdatePath(@".venv\Scripts\python.exe"))
+            // 실행 중인 업데이터가 desktop 교체를 막지 않게 설치 루트의 고유한 파일에서 실행한다.
+            temporary = Directory.CreateDirectory(UpdatePath($".voice-updater-{Guid.NewGuid():N}")).FullName;
+            string copy = Path.Combine(temporary, HelperExe);
+            File.Copy(UpdatePath(Path.Combine("desktop", "updater", HelperExe)), copy);
+            var start = new ProcessStartInfo(copy)
             {
                 WorkingDirectory = Tray.DirectoryPath, UseShellExecute = false, CreateNoWindow = true,
                 RedirectStandardInput = true, RedirectStandardOutput = true
             };
-            string[] args = ["-I", "-B", UpdatePath(@"desktop\voice_update.py"), "--zip", zip,
+            string[] args = ["--zip", zip,
                 "--sha256", target.Sha256, "--version", target.Version.ToString(), "--role", Tray.Role,
                 "--arch", RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant(),
                 "--pid", Environment.ProcessId.ToString()];
@@ -195,8 +214,7 @@ internal sealed partial class SettingsWindow
             var result = await helper.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromMinutes(3));
             if (result != "READY") throw new SetupError(result switch
             {
-                "FAILED:DEPENDENCIES" => "필요한 라이브러리가 달라졌습니다. 릴리스의 수동 설치 안내를 확인하세요.",
-                "FAILED:VULKAN" => "새 배포본에서 기존 whisper.cpp Vulkan 지원을 확인할 수 없어 설치를 중단했습니다.",
+                "FAILED:ABI" => "기존 whisper.cpp 어댑터와 호환되지 않습니다. 릴리스의 수동 설치 안내를 확인하세요.",
                 "FAILED:BUSY" => "이미 다른 설치 또는 업데이트가 진행 중입니다.",
                 "FAILED:ARCHIVE" => "설치 파일 검증에 실패했습니다. 새 배포본을 확인하세요.",
                 _ => "설치를 준비할 수 없습니다. 설치 폴더, 쓰기 권한과 남은 용량을 확인하세요."
@@ -207,6 +225,7 @@ internal sealed partial class SettingsWindow
             await ValidateUpdate();
             input.WriteLine("APPLY");
             input.Flush();
+            temporary = null;
             installingUpdate = false;
             Act("exit");
         }
@@ -214,6 +233,16 @@ internal sealed partial class SettingsWindow
         catch (Exception) { updateMessage = "업데이트를 시작하지 못했습니다. 설치 폴더와 워커 실행 권한을 확인하세요."; }
         finally
         {
+            if (temporary != null)
+            {
+                // 승인되지 않은 설치의 도우미는 입력 파이프가 닫힌 후 임시 파일을 정리하고 종료한다.
+                for (int attempt = 0; attempt < 30; attempt++)
+                {
+                    try { RemoveHelper(temporary); break; }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    { await Task.Delay(100); }
+                }
+            }
             if (zip != null) { try { File.Delete(zip); } catch (Exception) { } }
             if (!closing)
             {

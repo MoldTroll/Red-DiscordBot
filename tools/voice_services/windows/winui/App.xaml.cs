@@ -9,10 +9,10 @@ namespace RedVoiceTray;
 internal static class Tray
 {
 #if STT
-    internal const string Role = "STT", Script = "service_stt.py";
+    internal const string Role = "STT";
     internal const int DefaultPort = 8765;
 #else
-    internal const string Role = "TTS", Script = "service_tts.py";
+    internal const string Role = "TTS";
     internal const int DefaultPort = 8766;
 #endif
     internal static readonly string DirectoryPath = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory));
@@ -129,14 +129,21 @@ internal static class Tray
         }
         using var signal = new EventWaitHandle(false, EventResetMode.ManualReset, UpdatingMcp);
         signal.Set();
-        // 트레이 종료 후에도 살아 있는 같은 설치본의 부팅 작업만 제어한다.
+        static (int, int) InspectTask()
+        {
+            var task = CheckedTask();
+            return ((int)task.State, (int)task.GetInstances(0).Count);
+        }
+
+        // 상태 요청이 시간 초과된 것만으로는 종료를 확인할 수 없다.
         var state = await Controller.SendAsync("status");
-        if (state.State == "offline") return 0;
-        if (!(await Controller.SendAsync("update-exit")).Success) return 1;
+        if (state.State != "offline" && !(await Controller.SendAsync("update-exit")).Success) return 1;
         for (int i = 0; i < 6; i++)
         {
-            if ((await Controller.SendAsync("status")).State == "offline") return 0;
+            if (UpdateStop.Confirmed(state.State, Controller.CreatePipe, Scheduled ? InspectTask : null)) return 0;
+            if (i == 5) break;
             await Task.Delay(250);
+            state = await Controller.SendAsync("status");
         }
         return 1;
     }
@@ -168,13 +175,7 @@ internal static class Tray
         string args = action.Arguments;
         bool direct = string.Equals(program, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase)
             && args == "--background";
-        // 기존 부팅 작업은 같은 설치본의 가상환경으로 상위 폴더의 역할별 스크립트를 실행한다.
-        bool wrapped = string.Equals(program, Path.Combine(DirectoryPath, @".venv\Scripts\python.exe"),
-            StringComparison.OrdinalIgnoreCase)
-            && args == "-I -B run-" + Role.ToLowerInvariant() + ".py"
-            && string.Equals((string)action.WorkingDirectory, Path.GetDirectoryName(DirectoryPath),
-                StringComparison.OrdinalIgnoreCase);
-        if (!direct && !wrapped) throw new UnauthorizedAccessException();
+        if (!direct) throw new UnauthorizedAccessException();
         return task;
     }
 

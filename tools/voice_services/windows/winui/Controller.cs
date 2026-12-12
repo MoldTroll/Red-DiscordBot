@@ -63,7 +63,7 @@ internal static class Controller
             Path.TrimEndingDirectorySeparator(Path.GetFullPath(Tray.DirectoryPath)).ToUpperInvariant())));
 
     // 로그인 세션과 부팅 작업이 같은 설치본을 제어한다. 다른 계정과 네트워크 로그온은 차단한다.
-    private static NamedPipeServerStream CreatePipe()
+    internal static NamedPipeServerStream CreatePipe()
     {
         var security = new PipeSecurity();
         security.SetOwner(User);
@@ -266,7 +266,7 @@ internal static class Controller
             {
                 Failed(e.Message switch
                 {
-                    "Missing worker or .venv; run the role installer" => "워커 또는 Python 가상환경이 없습니다. 설치 경로를 확인하세요.",
+                    "Missing RedVoice.Worker.exe" => "C# 워커가 없습니다. 설치 폴더를 확인하세요.",
                     "Worker port is already in use" => "다른 프로그램이 포트를 사용 중입니다.",
                     "Cannot check worker port" => "워커 포트를 확인할 수 없습니다.",
                     _ => e.Message

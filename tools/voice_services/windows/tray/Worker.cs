@@ -80,10 +80,8 @@ namespace RedVoiceTray
 
         private static Worker Launch(string dir, IDictionary<string, string> environment, string token, int port, IPAddress bind)
         {
-            string python = Path.Combine(dir, @".venv\Scripts\python.exe");
-            string script = Path.Combine(dir, Tray.Script);
-            if (!File.Exists(python) || !File.Exists(script))
-                throw new SetupError("Missing worker or .venv; run the role installer");
+            string program = Path.Combine(dir, @"desktop\worker\RedVoice.Worker.exe");
+            if (!File.Exists(program)) throw new SetupError("Missing RedVoice.Worker.exe");
             IPAddress probe = bind.Equals(IPAddress.Any) ? IPAddress.Loopback :
                 bind.Equals(IPAddress.IPv6Any) ? IPAddress.IPv6Loopback : bind;
             var endpoint = new IPEndPoint(probe, port);
@@ -111,7 +109,7 @@ namespace RedVoiceTray
             foreach (var pair in environment)
                 block.Append(pair.Key).Append('=').Append(pair.Value).Append('\0');
             block.Append('\0');
-            var worker = new Worker(NativeJob.Launch(python, script, dir, block.ToString()), endpoint, requestBytes);
+            var worker = new Worker(NativeJob.Launch(program, Tray.Role, dir, block.ToString()), endpoint, requestBytes);
 #if WINUI && STT
             worker.TracePipe = tracePipe;
 #endif
@@ -182,22 +180,13 @@ namespace RedVoiceTray
             if (!File.Exists(path)) return;
             string profile = File.ReadAllText(path).Trim().ToLowerInvariant();
 #if STT
-            if (profile == "whispercppcpu" || profile == "whispercppvulkan" || profile == "sparkcuda")
-            {
-                bool spark = profile == "sparkcuda";
-                string device = spark ? "cuda" : profile == "whispercppvulkan" ? "vulkan" : "cpu";
-                RequireProfileValue(environment, "STT_BACKEND", "whisper.cpp");
-                RequireProfileValue(environment, "STT_DEVICE", device);
-                string bridge = Path.Combine(dir, spark ? "RedVoiceWhisper-arm64.dll" : "RedVoiceWhisper.dll");
-                if (!File.Exists(bridge)) throw new SetupError("Install the matching whisper.cpp profile");
-                environment["STT_WHISPER_CPP_BRIDGE"] = bridge;
-                environment["PYTHONDONTWRITEBYTECODE"] = "1";
-                return;
-            }
-            if (profile != "cpu" && profile != "cuda") throw new SetupError("Invalid STT voice-profile.txt");
-            environment["STT_BACKEND"] = "faster-whisper";
-            if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("STT_DEVICE")))
-                environment["STT_DEVICE"] = profile;
+            if (profile != "whispercppcpu" && profile != "whispercppvulkan" && profile != "sparkcuda" &&
+                profile != "cpu" && profile != "cuda") throw new SetupError("Invalid STT voice-profile.txt");
+            string device = profile == "sparkcuda" || profile == "cuda" ? "cuda" :
+                profile == "whispercppvulkan" ? "vulkan" : "cpu";
+            RequireProfileValue(environment, "STT_BACKEND", "whisper.cpp");
+            RequireProfileValue(environment, "STT_DEVICE", device);
+            environment["STT_WHISPER_CPP_BRIDGE"] = Path.Combine(dir, "RedVoiceWhisper.dll");
 #else
             const string variable = "TTS_BACKEND";
             string inherited = Environment.GetEnvironmentVariable(variable);

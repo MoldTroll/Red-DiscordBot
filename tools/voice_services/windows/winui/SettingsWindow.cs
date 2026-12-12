@@ -358,10 +358,7 @@ internal sealed partial class SettingsWindow : Window
 
     private Dictionary<string, string> Changes()
     {
-        var before = new Dictionary<string, string>(saved.Values);
-        if (SpeechInput && before["STT_BACKEND"] != edits["STT_BACKEND"])
-            Settings.SwapModels(before, edits["STT_BACKEND"]);
-        return edits.Where(pair => before[pair.Key] != pair.Value).ToDictionary();
+        return edits.Where(pair => saved.Values[pair.Key] != pair.Value).ToDictionary();
     }
 
     private void Load(Snapshot value, bool keepEdits = false)
@@ -605,50 +602,11 @@ internal sealed partial class SettingsWindow : Window
         var options = Settings.SttOptions();
         Choice(card, "STT_DEVICE", "인식 엔진과 연산 장치",
             options.Select(o => o.Device).ToArray(), options.Select(o => o.Label).ToArray(),
-            device => SelectRecognition(options.Single(o => o.Device == device)));
-        bool native = edits["STT_BACKEND"] == "whisper.cpp";
-        if (native)
-        {
-            Pick(card, "STT_MODEL", "whisper.cpp 모델 파일");
-            Pick(card, "STT_WHISPER_CPP_DIR", "whisper.dll 폴더", true);
-            if (edits["STT_DEVICE"] == "vulkan")
-                Hint(card, "whisper.cpp가 찾은 첫 번째 Vulkan GPU(Vulkan0)를 사용합니다. GPU가 여러 개면 Radeon이 아닐 수 있습니다. " +
-                    "다국어 GGML 모델과 ggml-vulkan.dll이 필요하며 GPU 초기화 실패 시 서비스가 시작되지 않습니다.");
-        }
-        else
-        {
-            Pick(card, "STT_MODEL", "Whisper 모델 폴더", true);
-            Hint(card, "model.bin, config.json, tokenizer.json이 포함된 한국어 지원 모델을 선택하세요.");
-            if (!options.Any(o => o.Device == "vulkan"))
-                Hint(card, "Vulkan을 사용하려면 Windows x64용 확장 STT ZIP을 새 폴더에 설치하세요.");
-            card = Card();
-            Choice(card, "STT_COMPUTE_TYPE", "연산 정밀도", Settings.ComputeTypes);
-        }
+            _ => { });
+        Pick(card, "STT_MODEL", "Whisper 다국어 GGML 파일");
+        Pick(card, "STT_WHISPER_CPP_DIR", "whisper.dll 폴더", true);
+        Hint(card, "선택한 장치를 지원하는 b5454 런타임을 사용하세요. Vulkan은 첫 번째 GPU(Vulkan0)를 사용합니다.");
         Field(card, "STT_CPU_THREADS", "CPU 스레드 수");
-    }
-
-    private void SelectRecognition(SttOption option)
-    {
-        bool fromNative = edits["STT_BACKEND"] == "whisper.cpp";
-        if (option.Backend != edits["STT_BACKEND"])
-        {
-            Settings.SwapModels(edits, option.Backend);
-            // 저장 전에 원래 엔진으로 돌아오면 자동으로 채운 경로도 원래대로 돌린다.
-            if (option.Backend == "faster-whisper" && saved.Values["STT_BACKEND"] == option.Backend)
-            {
-                if (saved.Values["STT_ALTERNATE_MODEL"] == "" && edits["STT_ALTERNATE_MODEL"] == Settings.VulkanModel)
-                    edits["STT_ALTERNATE_MODEL"] = "";
-                if (saved.Values["STT_WHISPER_CPP_DIR"] == "" && edits["STT_WHISPER_CPP_DIR"] == Settings.VulkanDirectory)
-                    edits["STT_WHISPER_CPP_DIR"] = "";
-            }
-            Edit("STT_BACKEND", option.Backend);
-        }
-        if (option.Backend == "faster-whisper")
-        {
-            string previous = fromNative ? edits["STT_COMPUTE_TYPE"] :
-                option.Device == saved.Values["STT_DEVICE"] ? saved.Values["STT_COMPUTE_TYPE"] : "";
-            Edit("STT_COMPUTE_TYPE", Settings.FasterComputeType(option.Device, previous));
-        }
     }
 
     private void Synthesis(StackPanel card)
@@ -658,7 +616,7 @@ internal sealed partial class SettingsWindow : Window
 #endif
         if (Settings.SupportsQwen)
             Choice(card, "TTS_BACKEND", "합성 방식", ["qwen", "qwen-character", "piper", "clova"],
-                ["Qwen3-TTS · 로컬 GPU", "Qwen3-TTS 캐릭터 · 로컬 GPU", "Piper Plus · 로컬 CPU", "CLOVA Voice"], _ => { });
+                ["Qwen3-TTS · GGUF", "Qwen3-TTS 캐릭터 · GGUF", "Piper Plus · 로컬 CPU", "CLOVA Voice"], _ => { });
         else if (Settings.SupportsPiper)
             Choice(card, "TTS_BACKEND", "합성 방식", ["piper"], ["Piper Plus · 로컬 CPU"], _ => { });
         else
@@ -687,8 +645,8 @@ internal sealed partial class SettingsWindow : Window
             }
 #endif
             card = Card();
-            Pick(card, "HF_HOME", "Hugging Face 캐시 폴더 (선택)", true);
-            Choice(card, "HF_HUB_OFFLINE", "모델 다운로드", ["0", "1"], ["허용", "캐시만 사용"]);
+            Pick(card, "HF_HOME", "Qwen 모델 캐시 루트 (HF_HOME)", true);
+            Hint(card, "Prepare-Qwen.ps1로 준비한 로컬 GGUF만 사용합니다. 캐릭터에는 -IncludeCharacters가 필요합니다.");
         }
     }
 

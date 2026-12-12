@@ -1,4 +1,5 @@
 using System;
+using RedVoice.Worker;
 using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
@@ -16,14 +17,8 @@ internal sealed record SttOption(string Backend, string Device, string Label);
 internal static class Settings
 {
     internal static readonly string[] Speakers = ["vara", "vmikyung", "vdain", "vyuna", "vgoeun", "vdaeseong"];
-    internal static readonly string[] QwenSpeakers = [
-        "Sohee", "Vivian", "Serena", "Uncle_Fu", "Dylan", "Eric", "Ryan", "Aiden", "Ono_Anna"
-    ];
-    internal static readonly string[] PiperSpeakers = ["nangdok", "seungwoo", "joyjjang", "seungchul", "소라", "지우"];
-    internal static readonly string[] ComputeTypes = [
-        "int8", "float16", "float32", "auto", "default", "int16", "bfloat16",
-        "int8_float16", "int8_float32", "int8_bfloat16"
-    ];
+    internal static readonly string[] QwenSpeakers = QwenModels.Speakers;
+    internal static readonly string[] PiperSpeakers = PiperModels.Speakers;
     private const int SizeLimit = 65536;
     internal const string VulkanDirectory = "vulkan";
     internal const string VulkanModel = @"vulkan\ggml-small.bin";
@@ -35,17 +30,8 @@ internal static class Settings
     {
         get
         {
-            // 설정 창에서는 설치 여부만 확인한다. 모델 검증과 로드는 워커가 담당한다.
-            string[] files = [
-                "piper_plus.py", ".venv/Lib/site-packages/numpy/__init__.py",
-                ".venv/Lib/site-packages/onnxruntime/__init__.py", "piper-plus/piper-plus.onnx",
-                "piper-plus/piper-plus.onnx.json", "piper-plus/emotion/emotion_resonance.json"
-            ];
-            return Array.TrueForAll(files, name =>
-            {
-                var file = new FileInfo(Path.Combine(Tray.DirectoryPath, name));
-                return file.Exists && file.Length > 0;
-            });
+            try { PiperModels.Validate(Path.Combine(Tray.DirectoryPath, "piper-plus"), PiperSpeakers[0]); return true; }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException) { return false; }
         }
     }
     private static string ConfigPath => Path.Combine(Tray.DirectoryPath, "voice-settings.json");
@@ -71,7 +57,7 @@ internal static class Settings
         };
         if (Stt)
         {
-            values["STT_BACKEND"] = profile is "cpu" or "cuda" ? "faster-whisper" : "whisper.cpp";
+            values["STT_BACKEND"] = "whisper.cpp";
             values["STT_DEVICE"] = profile switch
             {
                 "cuda" or "sparkcuda" => "cuda",
@@ -79,8 +65,6 @@ internal static class Settings
                 _ => "cpu"
             };
             values["STT_MODEL"] = profile == "whispercppvulkan" ? VulkanModel : "";
-            values["STT_ALTERNATE_MODEL"] = "";
-            values["STT_COMPUTE_TYPE"] = "";
             values["STT_CPU_THREADS"] = "2";
             values["STT_MAX_CONCURRENCY"] = "1";
             values["STT_MAX_SECONDS"] = "30";
@@ -98,7 +82,6 @@ internal static class Settings
             values["CLOVA_CLIENT_ID_FILE"] = "";
             values["CLOVA_CLIENT_SECRET_FILE"] = "";
             values["HF_HOME"] = "";
-            values["HF_HUB_OFFLINE"] = "0";
         }
         return values;
     }
@@ -155,11 +138,8 @@ internal static class Settings
     {
         var values = Defaults(Profile());
         foreach (string key in values.Keys)
-            if (key != "STT_ALTERNATE_MODEL")
-                values[key] = Environment.GetEnvironmentVariable(key) ?? values[key];
+            values[key] = Environment.GetEnvironmentVariable(key) ?? values[key];
         Merge(values, stored);
-        if (Stt && values["STT_BACKEND"] == "faster-whisper" && values["STT_COMPUTE_TYPE"] == "")
-            values["STT_COMPUTE_TYPE"] = FasterComputeType(values["STT_DEVICE"], "");
         return new Snapshot(revision, values);
     }
 
@@ -181,24 +161,7 @@ internal static class Settings
         byte[] before = ReadConfig();
         if (Revision(before) != expectedRevision) throw new SetupError(conflict);
         var stored = before.Length == 0 ? new Dictionary<string, string>() : Parse(before);
-        if (Stt && (patch.ContainsKey("STT_BACKEND") || patch.ContainsKey("STT_DEVICE")))
-        {
-            var prior = Effective(expectedRevision, stored).Values;
-            string backend = patch.GetValueOrDefault("STT_BACKEND", prior["STT_BACKEND"]);
-            if (backend != prior["STT_BACKEND"]) SwapModels(stored, backend);
-            if (backend == "faster-whisper" && patch.TryGetValue("STT_DEVICE", out string device) &&
-                device != prior["STT_DEVICE"] && !patch.ContainsKey("STT_COMPUTE_TYPE"))
-            {
-                string previous = prior["STT_COMPUTE_TYPE"];
-                string next = FasterComputeType(device, previous);
-                if (previous != "" && next != previous) stored["STT_COMPUTE_TYPE"] = next;
-            }
-        }
         foreach (var (key, value) in patch) stored[key] = value;
-        // 비활성 정밀도도 CPU 복귀에 사용한다. 기존 파일의 잘못된 값은 복귀할 때 정정한다.
-        if (Stt && stored.TryGetValue("STT_COMPUTE_TYPE", out string precision) &&
-            precision != "" && !ComputeTypes.Contains(precision))
-            throw new SetupError("CTranslate2 연산 형식을 확인하세요.");
         // 작업과 트레이가 서로 다른 환경을 상속할 수 있다. 상속값은 검증에만 사용한다.
         var current = Effective(expectedRevision, stored);
         Validate(current);
@@ -274,48 +237,17 @@ internal static class Settings
     internal static string ServiceToken(Snapshot snapshot) =>
         Credential(snapshot, "VOICE_SERVICE_TOKEN", Stt ? 8183 : 4096);
 
-    private static string Bridge(string profile) => Path.Combine(Tray.DirectoryPath,
-        profile == "sparkcuda" ? "RedVoiceWhisper-arm64.dll" : "RedVoiceWhisper.dll");
+    private static string Bridge => Path.Combine(Tray.DirectoryPath, "RedVoiceWhisper.dll");
 
-    internal static SttOption[] SttOptions() => SttOptions(Profile());
-
-    internal static string FasterComputeType(string device, string previous)
+    internal static SttOption[] SttOptions()
     {
-        if (!ComputeTypes.Contains(previous)) return device == "cuda" ? "float16" : "int8";
-        // CUDA의 FP16만 CPU 기본값으로 바꾼다. BF16은 별개의 연산 형식이다.
-        return device == "cpu" && previous is ("float16" or "int8_float16") ? "int8" : previous;
-    }
-
-    private static SttOption[] SttOptions(string profile)
-    {
-        var vulkan = new SttOption("whisper.cpp", "vulkan", "whisper.cpp · Vulkan0 (Radeon 등)");
-        if (profile == "whispercppvulkan") return [vulkan];
-        if (profile == "whispercppcpu") return [new("whisper.cpp", "cpu", "whisper.cpp · CPU")];
-        if (profile == "sparkcuda") return [new("whisper.cpp", "cuda", "whisper.cpp · NVIDIA CUDA")];
         SttOption[] options = [
-            new("faster-whisper", "cpu", "faster-whisper · CPU"),
-            new("faster-whisper", "cuda", "faster-whisper · NVIDIA CUDA")
+            new("whisper.cpp", "cpu", "whisper.cpp · CPU"),
+            new("whisper.cpp", "cuda", "whisper.cpp · NVIDIA CUDA")
         ];
-        if (RuntimeInformation.ProcessArchitecture == Architecture.X64 && File.Exists(Bridge(profile)) &&
-            File.Exists(Path.Combine(Tray.DirectoryPath, "whisper_cpp_backend.py")))
-            return [..options, vulkan];
+        if (RuntimeInformation.ProcessArchitecture == Architecture.X64)
+            return [..options, new("whisper.cpp", "vulkan", "whisper.cpp · Vulkan0 (Radeon 등)")];
         return options;
-    }
-
-    // 설정 창에서는 편집본만 교환한다. 저장 시에는 잠금 안에서 저장된 경로만 교환한다.
-    internal static void SwapModels(Dictionary<string, string> values, string backend)
-    {
-        values.Remove("STT_MODEL", out string previous);
-        values.Remove("STT_ALTERNATE_MODEL", out string next);
-        if (previous != null) values["STT_ALTERNATE_MODEL"] = previous;
-        if (backend == "whisper.cpp")
-        {
-            if (string.IsNullOrEmpty(next)) next = VulkanModel;
-            if (string.IsNullOrEmpty(values.GetValueOrDefault("STT_WHISPER_CPP_DIR") ??
-                Environment.GetEnvironmentVariable("STT_WHISPER_CPP_DIR")))
-                values["STT_WHISPER_CPP_DIR"] = VulkanDirectory;
-        }
-        if (next != null) values["STT_MODEL"] = next;
     }
 
     internal static void Validate(Snapshot snapshot)
@@ -346,46 +278,32 @@ internal static class Settings
         if (Stt)
         {
             Positive("STT_CPU_THREADS");
-            Positive("STT_MAX_CONCURRENCY");
-            Positive("STT_MAX_SECONDS");
-            if (!SttOptions(profile).Any(o => o.Backend == values["STT_BACKEND"] && o.Device == values["STT_DEVICE"]))
+            Positive("STT_MAX_CONCURRENCY", 64);
+            Positive("STT_MAX_SECONDS", 120);
+            if (!SttOptions().Any(o => o.Backend == values["STT_BACKEND"] && o.Device == values["STT_DEVICE"]))
                 throw new SetupError("설치한 STT 엔진과 장치 설정을 확인하세요.");
-            if (values["STT_ALTERNATE_MODEL"] != "") LocalPath("STT_ALTERNATE_MODEL", values["STT_ALTERNATE_MODEL"]);
             string model = LocalPath("STT_MODEL", values["STT_MODEL"]);
-            if (values["STT_BACKEND"] == "whisper.cpp")
+            if (!File.Exists(Bridge) || !File.Exists(Path.Combine(Tray.DirectoryPath, "ggml-silero-v6.2.0.bin")))
+                throw new SetupError("장치에 맞는 whisper.cpp 프로필을 설치하세요.");
+            if (!File.Exists(model)) throw new SetupError("다국어 GGML 모델 파일을 선택하세요.");
+            string runtime = LocalPath("STT_WHISPER_CPP_DIR", values["STT_WHISPER_CPP_DIR"]);
+            if (!File.Exists(Path.Combine(runtime, "whisper.dll")))
+                throw new SetupError("whisper.dll이 있는 폴더를 선택하세요.");
+            if (values["STT_DEVICE"] == "vulkan")
             {
-                if (!File.Exists(Bridge(profile)))
-                    throw new SetupError("장치에 맞는 whisper.cpp 프로필을 설치하세요.");
-                if (!File.Exists(model)) throw new SetupError("다국어 GGML 모델 파일을 선택하세요.");
-                string runtime = LocalPath("STT_WHISPER_CPP_DIR", values["STT_WHISPER_CPP_DIR"]);
-                if (!File.Exists(Path.Combine(runtime, "whisper.dll")))
-                    throw new SetupError("whisper.dll이 있는 폴더를 선택하세요.");
-                if (values["STT_DEVICE"] == "vulkan")
-                {
-                    if (RuntimeInformation.ProcessArchitecture != Architecture.X64 ||
-                        !File.Exists(Path.Combine(Tray.DirectoryPath, "whisper_cpp_backend.py")) ||
-                        !File.Exists(Path.Combine(Tray.DirectoryPath, "ggml-silero-v6.2.0.bin")))
-                        throw new SetupError("Vulkan에는 Windows x64용 whisper.cpp 확장 STT 설치본이 필요합니다.");
-                    foreach (string name in new[] { "ggml.dll", "ggml-base.dll", "ggml-vulkan.dll" })
-                        if (!File.Exists(Path.Combine(runtime, name)))
-                            throw new SetupError($"Vulkan 런타임 폴더에서 {name} 파일을 찾을 수 없습니다.");
-                    if (!File.Exists(Path.Combine(runtime, "ggml-cpu.dll")) &&
-                        !Directory.EnumerateFiles(runtime, "ggml-cpu-*.dll").Any())
-                        throw new SetupError("Vulkan 런타임 폴더에 음성 감지용 ggml CPU DLL이 필요합니다.");
-                }
-            }
-            else
-            {
-                if (Array.IndexOf(ComputeTypes, values["STT_COMPUTE_TYPE"]) < 0)
-                    throw new SetupError("CTranslate2 연산 형식을 확인하세요.");
-                foreach (string name in new[] { "model.bin", "config.json", "tokenizer.json" })
-                    if (!File.Exists(Path.Combine(model, name)))
-                        throw new SetupError($"모델 폴더에서 {name} 파일을 찾을 수 없습니다.");
+                if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
+                    throw new SetupError("Vulkan에는 Windows x64용 whisper.cpp 확장 STT 설치본이 필요합니다.");
+                foreach (string name in new[] { "ggml.dll", "ggml-base.dll", "ggml-vulkan.dll" })
+                    if (!File.Exists(Path.Combine(runtime, name)))
+                        throw new SetupError($"Vulkan 런타임 폴더에서 {name} 파일을 찾을 수 없습니다.");
+                if (!File.Exists(Path.Combine(runtime, "ggml-cpu.dll")) &&
+                    !Directory.EnumerateFiles(runtime, "ggml-cpu-*.dll").Any())
+                    throw new SetupError("Vulkan 런타임 폴더에 음성 감지용 ggml CPU DLL이 필요합니다.");
             }
             return;
         }
         Positive("TTS_MAX_REQUESTS_PER_MINUTE");
-        Positive("TTS_TIMEOUT_SECONDS");
+        Positive("TTS_TIMEOUT_SECONDS", 3600);
         if (profile == "piper" && values["TTS_BACKEND"] != "piper")
             throw new SetupError("Piper 프로필에서는 Piper Plus만 사용할 수 있습니다.");
         if (values["TTS_BACKEND"] == "clova")
@@ -398,17 +316,10 @@ internal static class Settings
         else if (values["TTS_BACKEND"] is "qwen" or "qwen-character")
         {
             if (profile != "local") throw new SetupError("Qwen3-TTS를 사용하려면 Local 프로필로 설치하세요.");
-            if (values["TTS_BACKEND"] == "qwen-character")
-            {
-                if (!File.Exists(Path.Combine(Tray.DirectoryPath, "voice_character.py")))
-                    throw new SetupError("Local 프로필에 voice_character.py를 설치하세요.");
-                Character.Read(values["TTS_QWEN_CHARACTER"]);
-            }
-            else if (Array.IndexOf(QwenSpeakers, values["TTS_QWEN_SPEAKER"]) < 0)
-                throw new SetupError("Qwen3-TTS 기본 화자를 선택하세요.");
-            if (values["HF_HUB_OFFLINE"] is not ("0" or "1"))
-                throw new SetupError("오프라인 모드를 0 또는 1로 지정하세요.");
-            if (values["HF_HOME"] != "") LocalPath("HF_HOME", values["HF_HOME"]);
+            if (values["TTS_BACKEND"] == "qwen-character") Character.Read(values["TTS_QWEN_CHARACTER"]);
+            string cache = values["HF_HOME"] == "" ? null : LocalPath("HF_HOME", values["HF_HOME"]);
+            try { QwenModels.Validate(values["TTS_BACKEND"], values["TTS_QWEN_SPEAKER"], cache); }
+            catch (InvalidDataException error) { throw new SetupError(error.Message); }
         }
         else if (values["TTS_BACKEND"] == "piper")
         {
@@ -433,7 +344,6 @@ internal static class Settings
             if (value.Length == 0) result.Remove(key);
             else result[key] = value;
         }
-        if (Stt) result.Remove("STT_ALTERNATE_MODEL");
         if (Stt || snapshot.Values["TTS_BACKEND"] != "clova")
         {
             result.Remove("CLOVA_CLIENT_ID");
@@ -441,12 +351,9 @@ internal static class Settings
             result.Remove("CLOVA_CLIENT_ID_FILE");
             result.Remove("CLOVA_CLIENT_SECRET_FILE");
         }
-        if (Stt && snapshot.Values["STT_BACKEND"] == "whisper.cpp")
-        {
-            result.Remove("STT_COMPUTE_TYPE");
-            result["STT_WHISPER_CPP_BRIDGE"] = Bridge(Profile());
-            result["PYTHONDONTWRITEBYTECODE"] = "1";
-        }
+        result.Remove("REDVOICE_CHARACTER_REQUEST");
+        result.Remove("REDVOICE_CHARACTER_TUNING");
+        if (Stt) result["STT_WHISPER_CPP_BRIDGE"] = Bridge;
         return result;
     }
 }

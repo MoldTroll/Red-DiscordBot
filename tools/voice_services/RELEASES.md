@@ -15,12 +15,12 @@ STT·TTS WinUI 앱은 [MoldTroll/Red-DiscordBot의 GitHub Releases](https://gith
 
 ## 빌드와 검토
 
-캐릭터 기능을 처음 배포하는 TTS 릴리스 노트에는 Local·Piper·CLOVA 모두 [한 번의 수동 교체](WINDOWS.md#새-버전-알림과-업데이트)가 필요하다고 안내하세요. 이전 업데이터는 `voice_character.py`가 들어 있는 ZIP을 거부합니다.
+기존 Python 워커가 설치된 앱은 새 ZIP 구성을 인식하지 못합니다. C# 워커를 처음 배포할 때는 두 역할 모두 [Windows 설치 안내](WINDOWS.md)에 따라 별도 폴더에 새로 설치하고 설정과 모델 경로를 확인하도록 릴리스 노트에 적으세요. C# 워커 설치본끼리는 트레이의 **지금 업데이트**로 교체할 수 있습니다.
 
-Windows와 .NET 10 SDK가 필요합니다. 승인된 커밋을 새로 체크아웃한 저장소 루트에서 실행하세요. 아래는 x64 STT와 TTS를 함께 배포하는 예입니다.
+Windows, .NET 10 SDK와 Incredibuild가 필요합니다. 승인된 커밋을 새로 체크아웃한 저장소 루트에서 실행하세요. 아래는 x64 STT와 TTS를 함께 배포하는 예입니다.
 
 ```powershell
-$version = '0.1.1'
+$version = '0.2.1'
 $tag = "redvoice-v$version"
 $repo = 'MoldTroll/Red-DiscordBot'
 $out = ".\dist\$tag\x64"
@@ -29,15 +29,33 @@ $assets = @("$out\RedVoiceSTT-win-x64.zip", "$out\RedVoiceTTS-win-x64.zip")
 ```
 
 - 한 앱만 배포하려면 `-Role STT` 또는 `-Role TTS`를 지정하고 `$assets`에도 해당 ZIP만 남깁니다. ARM64는 `-Architecture arm64`와 별도 출력 폴더를 지정해 빌드한 다음 필요한 ZIP 경로를 `$assets`에 추가합니다.
-- whisper.cpp 신규 설치를 지원하려면 STT 빌드에 `-WithWhisperCpp`를 추가합니다. 기존 설치본 업데이트는 설치된 네이티브 DLL과 VAD 모델을 유지합니다.
-- x64 Vulkan 설치본을 갱신할 ZIP에는 두 엔진의 워커와 의존성 목록이 필요합니다. `desktop/voice_update.py`의 첫 4096바이트 안에 있는 `STT_VULKAN_ABI = 1`은 b5454 어댑터의 장치 번호 2와 엔진별 모델 경로를 계속 지원한다는 선언입니다. 해당 호환성이 깨지면 이 값을 변경하고 수동 설치 절차를 제공하세요. 게시 전에는 기존 어댑터와 실제 GPU로 전환 및 전사를 검증하세요.
-- `-Version`을 생략한 WinUI 빌드는 버전 `0.1.0`과 기존 파일명 `RedVoiceSTT.zip`, `RedVoiceTTS.zip`을 사용합니다. 게시용 빌드에는 버전을 명시해야 하며, 저장소에 포함된 워커를 사용해야 합니다.
+- STT 배포본의 `desktop/voice-release.json`에 있는 `whisperAbi` 값 1은 설치된 whisper.cpp 어댑터와 음성 감지 모델을 계속 사용할 수 있다는 선언입니다. 호환성이 깨지면 이 값을 변경하고 수동 설치 절차를 제공하세요. 게시 전에는 기존 어댑터와 실제 GPU로 전환 및 전사를 검증하세요.
+- 게시용 빌드에는 `-Version`을 명시하세요. 예시의 버전을 게시 전에 사용하지 않은 상위 버전으로 바꾸세요.
 
-ZIP을 각각 새 폴더에 풀어 아래 항목을 확인하세요.
+각 ZIP을 `$out/RedVoiceSTT` 또는 `$out/RedVoiceTTS`라는 새 폴더에 풀어 아래 항목을 확인하세요.
 
-1. 최상위에 설치 스크립트와 해당 역할의 워커·의존성 목록이 있습니다. `desktop`에는 실행 파일, `voice_update.py`, `voice-release.json`이 있습니다. JSON의 `version`, `role`, `arch`가 태그와 ZIP 이름에 맞고 앱 어셈블리 버전은 `X.Y.Z.0`입니다.
-2. 토큰·인증서·개인 키, `secrets`, 사용자 설정, 로그, 녹음, 모델 캐시, `.venv`가 들어 있지 않습니다. 설치 폴더를 직접 압축하지 마세요. 포함된 코드와 리소스의 배포 허가 및 라이선스도 확인하세요.
+1. 최상위에 설치 스크립트와 안내 문서가 있습니다. `desktop`에는 트레이 앱, `worker/RedVoice.Worker.exe`, `updater/RedVoice.Update.exe`, `voice-release.json`이 있습니다. JSON의 `version`, `role`, `arch`가 태그와 ZIP 이름에 맞고 앱 어셈블리 버전은 `X.Y.Z.0`입니다.
+2. 토큰·인증서·개인 키, `secrets`, 사용자 설정, 로그, 녹음, 모델 캐시, Python 실행 환경과 스크립트가 들어 있지 않습니다. 설치 폴더를 직접 압축하지 마세요. 포함된 코드와 리소스의 배포 허가, `desktop/THIRD-PARTY-NOTICES.html`과 네이티브 라이브러리 고지도 확인하세요. `qwen.dll`을 비롯한 바이너리의 빌드 계정 경로도 검사합니다.
 3. [Windows 설치 안내](WINDOWS.md)에 따라 대상 아키텍처의 별도 시험 환경에서 설치, 앱 실행, 워커 시작·종료를 확인합니다. 의존성이나 네이티브 구성 요소가 바뀌어 수동 설치가 필요하면 릴리스 노트에 절차를 적습니다.
+
+## 업데이트 검증
+
+빌드한 Windows x64 앱을 사용해 다음 검사를 실행하세요. 테스트는 모의 ZIP으로 파일 보호와 실패 복구를 확인하고 게시한 업데이트 도우미로 실제 설치 잠금과 승인 전 취소를 검사합니다. `--package` 검사는 각 배포 ZIP을 임시 폴더에서 검사하며 설치된 앱을 변경하지 않습니다.
+
+```powershell
+. ./tools/voice_services/windows/Invoke-VoiceBuild.ps1
+$checks = 'tools/voice_services/windows/tests/updater'
+Invoke-VoiceBuild dotnet.exe @('build', "$checks/UpdaterChecks.csproj", '-c', 'Release', '--disable-build-servers', '-p:UseSharedCompilation=false')
+$program = "$checks/bin/Release/net10.0/UpdaterChecks.dll"
+dotnet $program "$out/RedVoiceSTT/desktop/updater/RedVoice.Update.exe"
+if ($LASTEXITCODE) { throw '도우미 검사 실패' }
+foreach ($role in 'STT', 'TTS') {
+    dotnet $program --package "$out/RedVoice$role-win-x64.zip" $role x64 $version
+    if ($LASTEXITCODE) { throw "$role 배포본 검사 실패" }
+}
+```
+
+최종 시험에서는 이전 버전과 같은 역할·아키텍처의 새 릴리스를 설치하세요. 승인 전에 취소하면 기존 트레이와 워커가 계속 실행되어야 합니다. 새 워커의 시작을 실패시켰을 때 이전 버전으로 돌아가고 설정·토큰·모델이 보존되는지 확인하세요. 워커 정지를 확인할 수 없으면 설치 루트의 `.voice-update-*` 폴더에 남은 백업을 보존하고, 해당 프로세스의 종료를 확인한 뒤 복구하세요.
 
 ## GitHub에 게시하기
 
