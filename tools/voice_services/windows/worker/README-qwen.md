@@ -30,6 +30,6 @@ $env:HF_HUB_OFFLINE = '1'
 
 `TTS_BACKEND=qwen`에서 `TTS_QWEN_SPEAKER`는 `Sohee`, `Vivian`, `Serena`, `Uncle_Fu`, `Dylan`, `Eric`, `Ryan`, `Aiden`, `Ono_Anna` 중 하나다. 한국어를 명시하고 [CustomVoice](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice)에 기존 네 감정 지시를 전달한다. 봇이 지정할 수 있는 값은 `neutral`, `happy`, `sad`, `angry`다. 양자화 방식과 샘플링으로 인해 같은 문장의 억양과 길이는 달라질 수 있다.
 
-캐릭터를 만들면 VoiceDesign이 설명에 맞는 기준 음성을 생성한다. `TTS_BACKEND=qwen-character`에서는 `TTS_QWEN_CHARACTER`에 저장한 캐릭터 ID를 지정한다. Base가 시작할 때 기준 음성과 대사를 분석하고 그 말투를 재사용한다. Base는 감정 지시를 받지 않는다. 음높이와 속도 보정이 필요한 캐릭터는 SoX로 합성 후 보정하므로 WAV로만 응답한다. 기본 화자와 보정 없는 캐릭터는 요청에 따라 24 kHz 모노 PCM16 스트림 또는 WAV로 응답한다.
+캐릭터를 만들면 VoiceDesign이 설명에 맞는 기준 음성을 생성한다. `TTS_BACKEND=qwen-character`에서는 `TTS_QWEN_CHARACTER`에 저장한 캐릭터 ID를 지정한다. Base가 시작할 때 기준 음성과 대사를 분석하고 그 말투를 재사용한다. 기본 감정은 기준 음성의 말투를 그대로 사용한다. 기쁨·슬픔·분노에는 기존 가속 워커처럼 지시를 추가한다. 이 기능은 고정된 네이티브 라이브러리의 기준 대사·화자 임베딩·음성 코드가 있는 경우에만 켰다. 캐릭터 감정은 실험적이며 문장에 따라 음색과 억양이 달라질 수 있다. 음높이와 속도 보정이 필요한 캐릭터는 SoX로 합성 후 보정하므로 WAV로만 응답한다. 기본 화자와 보정 없는 캐릭터는 요청에 따라 24 kHz 모노 PCM16 스트림 또는 WAV로 응답한다.
 
 사람과 위임받은 자동화 모두 같은 설치 루트와 캐시를 사용한다. CLI와 MCP에서 설정을 바꾸기 전에 현재 설정 버전을 읽고 변경할 항목만 전달한다. 버전 충돌 시 최신 설정을 다시 확인한다. 인증에는 파일 경로만 전달한다. 사용하는 장비에서 긴 문장이 제한 시간을 넘기면 답변 길이를 줄이거나 클라이언트와 워커의 제한 시간을 함께 점검한다.

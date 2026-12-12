@@ -71,7 +71,7 @@ internal sealed class Qwen : IDisposable
             return await model.WaveAsync(text, description, token);
         }, token);
 
-    private string? Instruction(string tone)
+    internal static string? Instruction(string tone, bool character)
     {
         string instruction = tone switch
         {
@@ -81,12 +81,12 @@ internal sealed class Qwen : IDisposable
             "angry" => "Speak in a firm, angry tone.",
             _ => throw new InvalidDataException("지원하지 않는 감정입니다.")
         };
-        // Base는 캐릭터 기준 음성의 말투를 따르며 감정 지시를 허용하지 않는다.
-        return speaker == null ? null : instruction;
+        // 캐릭터의 기본 말투는 기준 음성에서 가져오며 나머지 감정만 추가 지시한다.
+        return character && tone == "neutral" ? null : instruction;
     }
 
     internal Task<byte[]> SynthesizeAsync(string text, string tone, CancellationToken token) =>
-        WaveAsync(text, Instruction(tone), token);
+        WaveAsync(text, Instruction(tone, referenceText != null), token);
 
     private async Task<byte[]> WaveAsync(string text, string? instruction, CancellationToken token)
     {
@@ -96,7 +96,7 @@ internal sealed class Qwen : IDisposable
     }
 
     internal Task StreamAsync(string text, string tone, Func<ReadOnlyMemory<byte>, CancellationToken, Task> write,
-        CancellationToken token) => GenerateAsync(text, Instruction(tone), write, token);
+        CancellationToken token) => GenerateAsync(text, Instruction(tone, referenceText != null), write, token);
 
     private async Task GenerateAsync(string text, string? instruction,
         Func<ReadOnlyMemory<byte>, CancellationToken, Task> write, CancellationToken token)

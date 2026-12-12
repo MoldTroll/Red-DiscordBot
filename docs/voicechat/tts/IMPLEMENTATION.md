@@ -10,7 +10,7 @@
 | --- | --- |
 | Qwen3-TTS | [고정한 qwentts.cpp ABI 6](https://github.com/ServeurpersoCom/qwentts.cpp/blob/2edb35f87b709a070b2d5379f77e5c52a1daa585/src/qwen.h)과 [GGUF 1.7B](../../../tools/voice_services/windows/worker/README-qwen.md)를 사용한다. 설정은 화자·파일 이름·크기를 확인한다. 워커는 공유 읽기 잠금을 유지하면서 SHA-256을 검증한 후 DLL에 경로를 전달한다. |
 | 기본 화자 | 아홉 화자 이름과 네 감정 지시를 유지한다. 언어는 한국어로 고정한다. 24 kHz 모노 PCM16을 합성하면서 보내거나 동일한 출력으로 WAV를 구성한다. |
-| 캐릭터 | VoiceDesign으로 기준 WAV를 생성한다. Base의 화자 임베딩과 음성 코드는 시작할 때 추출한다. 기준 대사를 함께 사용하며 워커가 종료되면 모델과 함께 해제한다. 말투는 기준 음성에서 가져온다. 음높이·속도 보정을 요청할 때만 SoX로 처리한 WAV를 보낸다. |
+| 캐릭터 | VoiceDesign으로 기준 WAV를 생성한다. Base의 화자 임베딩과 음성 코드는 시작할 때 추출한다. 기준 대사를 함께 사용하며 워커가 종료되면 모델과 함께 해제한다. 기본 말투는 기준 음성에서 가져온다. 고정 qwentts.cpp의 `prompt-builder.h`에서 지시 토큰과 기준 음성 입력을 함께 처리하므로 기준 대사·화자 임베딩·음성 코드가 모두 있을 때만 Base 지시를 허용했다. 기존 가속 모드와 같은 기쁨·슬픔·분노 지시를 사용하며 캐릭터의 감정 표현은 실험적이다. 음높이·속도 보정을 요청할 때만 SoX로 처리한 WAV를 보낸다. |
 | Piper Plus | [watchpen의 Piper Plus](https://github.com/wacthpen/piper-plus) 모델·설정·공명표를 검증하고 ONNX Runtime으로 실행한다. 자모와 감정 벡터는 C#에서 계산한다. 비상업용으로만 무료이며 상업적 사용에는 저작자의 사전 허가가 필요하다. |
 | CLOVA Premium | 자격 증명 파일을 기동할 때 읽고 HTTP로 공급자에 직접 요청한다. 자동 리디렉션과 프록시를 끈다. 외부 합성은 과금될 수 있다. |
 
@@ -20,7 +20,7 @@ Windows x64에서 Incredibuild로 Release 검사 프로그램을 컴파일했다
 
 - CPU에서 아홉 기본 화자 모두 한국어 입력으로 무음이 아닌 24 kHz WAV를 생성했다. Sohee로 같은 문장을 네 감정으로 합성한 결과 길이는 3.04~3.52초였다. 16 kHz 모노로 변환한 네 결과 모두 Vulkan의 whisper.cpp 다국어 small에서 구두점을 제외하고 원문과 일치했다.
 - 첫 PCM 블록 3,840바이트를 받은 뒤 취소하고 같은 모델로 다시 합성했다. 고정 지시가 한국어 대사에 섞여 읽히지 않는 것도 확인했다. 과거 PyTorch 출력과 파형이 같다는 보장은 없다.
-- `windows/tests/worker/QwenChecks.cs`의 선택 검사를 실행해 첫 블록 취소 후 네 감정 WAV 생성과 VoiceDesign 음성을 기준으로 한 Base 합성을 확인했다. 재검증 시 검사 실행 파일 옆에 해당 아키텍처의 `qwen.dll`을 두고 `HF_HOME`을 준비한 캐시로 맞춘다. 기본 화자는 `REDVOICE_CHECK_QWEN=1`, 캐릭터는 `REDVOICE_CHECK_QWEN_CHARACTER=1`로 켠다. 검사는 Discord와 유료 합성 API에 연결하지 않는다.
+- `windows/tests/worker/QwenChecks.cs`의 선택 검사를 실행해 첫 블록 취소 후 기본 화자의 네 감정 WAV 생성과 VoiceDesign 음성을 기준으로 한 Base 캐릭터의 네 감정 WAV 생성을 확인했다. 전용 검사에서 기본 화자와 캐릭터의 감정별 지시가 일치하고 캐릭터의 기본 감정에는 추가 지시가 없는지 대조했다. 재검증 시 검사 실행 파일 옆에 해당 아키텍처의 `qwen.dll`을 두고 `HF_HOME`을 준비한 캐시로 맞춘다. 기본 화자는 `REDVOICE_CHECK_QWEN=1`, 캐릭터는 `REDVOICE_CHECK_QWEN_CHARACTER=1`로 켠다. 검사는 Discord와 유료 합성 API에 연결하지 않는다.
 - [Prepare-Piper.ps1](../../../tools/voice_services/windows/worker/Prepare-Piper.ps1)로 검증한 모델을 다시 열어 여섯 화자와 네 감정 조합의 미리듣기 24개를 생성했다. 실제 C# 워커에서 소라 화자의 네 감정을 HTTP로 요청해 각각 22,050 Hz 모노 PCM16 WAV를 확인했다. [EngineChecks.cs](../../../tools/voice_services/windows/tests/worker/EngineChecks.cs)는 모델 없이 입력 정규화, 문장 길이 제한, 공명 벡터 배치와 같은 크기의 손상 파일 거부를 검사한다.
 - WinUI x64 ZIP의 Piper 프로필로 설정 검사, 버전 충돌 거부, 백그라운드 기동, 인증된 WAV 합성, 재시작과 종료를 확인했다.
 

@@ -12,6 +12,12 @@ internal static class QwenChecks
 
     internal static async Task RunAsync()
     {
+        string[] tones = ["neutral", "happy", "sad", "angry"];
+        if (Qwen.Instruction("neutral", true) != null || Qwen.Instruction("neutral", false) == null ||
+            tones.Select(t => Qwen.Instruction(t, false)).Distinct().Count() != 4 ||
+            tones.Skip(1).Any(t => string.IsNullOrEmpty(Qwen.Instruction(t, true)) ||
+                Qwen.Instruction(t, true) != Qwen.Instruction(t, false)))
+            throw new InvalidDataException("기본 화자 및 캐릭터의 감정 지시를 확인하세요.");
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(15));
         if (Environment.GetEnvironmentVariable("REDVOICE_CHECK_QWEN") == "1")
         {
@@ -32,7 +38,7 @@ internal static class QwenChecks
             catch (OperationCanceledException) when (received == 1 && !deadline.IsCancellationRequested) { }
 
             // 취소 직후에도 같은 컨텍스트로 네 감정을 모두 생성할 수 있어야 한다.
-            foreach (string tone in new[] { "neutral", "happy", "sad", "angry" })
+            foreach (string tone in tones)
                 CheckWave(await model.SynthesizeAsync(Text, tone, deadline.Token), 120);
             Console.WriteLine("Qwen CustomVoice 스트림 취소, 재사용 및 네 감정 WAV 검사 통과");
         }
@@ -42,8 +48,9 @@ internal static class QwenChecks
             byte[] reference = await Qwen.DesignAsync("상냥하고 차분한 한국어 여성 목소리.", Text, deadline.Token);
             CheckWave(reference, 60);
             using var model = new Qwen(reference, Text);
-            CheckWave(await model.SynthesizeAsync("봄이 왔어요.", "neutral", deadline.Token), 120);
-            Console.WriteLine("Qwen VoiceDesign과 Base 기준 음성 합성 검사 통과");
+            foreach (string tone in tones)
+                CheckWave(await model.SynthesizeAsync("봄이 왔어요.", tone, deadline.Token), 120);
+            Console.WriteLine("Qwen VoiceDesign과 Base 캐릭터 네 감정 합성 검사 통과");
         }
     }
 }

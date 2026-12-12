@@ -25,6 +25,24 @@ Invoke-QwenGit fetch --quiet --no-tags --depth 1 https://github.com/Serveurperso
 Invoke-QwenGit checkout --quiet --detach $commit
 Invoke-QwenGit submodule update --init --depth 1 ggml
 
+# 이전 가속 워커처럼 기준 대사·화자 임베딩·음성 코드가 모두 있을 때만 Base에 감정 지시를 보낸다.
+# 이 버전의 prompt-builder는 기준 음성 앞에 지시를 넣을 수 있지만 공개 진입점은 이를 거부한다.
+$api = Join-Path $source 'src/qwen.cpp'
+$content = [IO.File]::ReadAllText($api)
+$guard = 'if (params->instruct && mt == "base")'
+if (!$content.Contains($guard)) { throw 'Unexpected Qwen voice clone parameters.' }
+$clone = 'params->ref_spk_emb && params->ref_spk_dim > 0 && params->ref_codes && params->ref_T > 0 && params->ref_text && params->ref_text[0]'
+[IO.File]::WriteAllText($api, $content.Replace($guard, ('if (params->instruct && mt == "base" && !(' + $clone + '))')))
+
+# MSVC가 오류 메시지의 __FILE__에 넣는 빌드 계정과 작업 트리 경로를 배포하지 않는다.
+foreach ($relative in 'include/ggml.h', 'src/ggml-cuda/common.cuh',
+        'src/ggml-vulkan/ggml-vulkan.cpp', 'src/ggml-vulkan/ggml-vulkan-types.h') {
+    $file = Join-Path $source "ggml/$relative"
+    $content = [IO.File]::ReadAllText($file)
+    if (!$content.Contains('__FILE__')) { throw 'Unexpected GGML diagnostic source.' }
+    [IO.File]::WriteAllText($file, $content.Replace('__FILE__', ('"ggml/' + $relative + '"')))
+}
+
 # 고정 버전 GGML의 Apple 링커 검사는 MSVC에 잘못된 플래그를 전달하므로 Windows 소스에서만 생략한다.
 $cmakeFile = Join-Path $source 'ggml/src/CMakeLists.txt'
 $content = [IO.File]::ReadAllText($cmakeFile)
@@ -47,6 +65,14 @@ if ($Device -eq 'CUDA') { $options += '-DGGML_CUDA=ON' }
 if ($Device -eq 'Vulkan') { $options += '-DGGML_VULKAN=ON' }
 Invoke-VoiceBuild $cmake (@('-S', $source, '-B', $build, '-A', $platform) + $options)
 Invoke-VoiceBuild $cmake @('--build', $build, '--config', 'Release', '--target', 'qwen', '--parallel', '8')
-Copy-Item -LiteralPath (Join-Path $build 'Release/qwen.dll') -Destination $out
+$library = Join-Path $build 'Release/qwen.dll'
+$bytes = [IO.File]::ReadAllBytes($library)
+foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) {
+    $binary = $encoding.GetString($bytes).Replace('\', '/')
+    if ($binary.IndexOf($out.Replace('\', '/'), [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw 'Build path found in qwen.dll.'
+    }
+}
+Copy-Item -LiteralPath $library -Destination $out
 Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination (Join-Path $out 'qwen-LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $source 'ggml/LICENSE') -Destination (Join-Path $out 'ggml-LICENSE.txt')
