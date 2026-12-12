@@ -1,2 +1,6 @@
 /piper-plus/
 /qwen-fast.enabled
+/windows/**/bin/
+/windows/**/obj/
+*.ib_mon
+*.ib_monitor
