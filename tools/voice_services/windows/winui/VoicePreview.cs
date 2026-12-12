@@ -227,7 +227,7 @@ internal sealed partial class SettingsWindow
             backend = backends[index];
             var model = new ComboBox
             {
-                ItemsSource = new[] { "Qwen3-TTS · GPU", "Qwen3-TTS 캐릭터 · GPU", "Piper Plus · CPU" },
+                ItemsSource = new[] { "Qwen3-TTS · GGUF", "Qwen3-TTS 캐릭터 · GGUF", "Piper Plus · CPU" },
                 SelectedIndex = index
             };
             AutomationProperties.SetName(model, "미리듣기 모델");

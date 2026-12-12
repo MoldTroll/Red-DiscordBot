@@ -16,11 +16,9 @@ namespace RedVoiceTray
     {
 #if STT
         internal const string Role = "STT";
-        internal const string Script = "service_stt.py";
         internal const int DefaultPort = 8765;
 #else
         internal const string Role = "TTS";
-        internal const string Script = "service_tts.py";
         internal const int DefaultPort = 8766;
 #endif
         private static readonly string[] Actions = { "start", "stop", "restart", "exit" };

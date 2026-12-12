@@ -266,7 +266,7 @@ internal static class Controller
             {
                 Failed(e.Message switch
                 {
-                    "Missing worker or .venv; run the role installer" => "워커 또는 Python 가상환경이 없습니다. 설치 경로를 확인하세요.",
+                    "Missing RedVoice.Worker.exe" => "C# 워커가 없습니다. 설치 폴더를 확인하세요.",
                     "Worker port is already in use" => "다른 프로그램이 포트를 사용 중입니다.",
                     "Cannot check worker port" => "워커 포트를 확인할 수 없습니다.",
                     _ => e.Message

@@ -9,10 +9,10 @@ namespace RedVoiceTray;
 internal static class Tray
 {
 #if STT
-    internal const string Role = "STT", Script = "service_stt.py";
+    internal const string Role = "STT";
     internal const int DefaultPort = 8765;
 #else
-    internal const string Role = "TTS", Script = "service_tts.py";
+    internal const string Role = "TTS";
     internal const int DefaultPort = 8766;
 #endif
     internal static readonly string DirectoryPath = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory));
@@ -168,13 +168,7 @@ internal static class Tray
         string args = action.Arguments;
         bool direct = string.Equals(program, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase)
             && args == "--background";
-        // 기존 부팅 작업은 같은 설치본의 가상환경으로 상위 폴더의 역할별 스크립트를 실행한다.
-        bool wrapped = string.Equals(program, Path.Combine(DirectoryPath, @".venv\Scripts\python.exe"),
-            StringComparison.OrdinalIgnoreCase)
-            && args == "-I -B run-" + Role.ToLowerInvariant() + ".py"
-            && string.Equals((string)action.WorkingDirectory, Path.GetDirectoryName(DirectoryPath),
-                StringComparison.OrdinalIgnoreCase);
-        if (!direct && !wrapped) throw new UnauthorizedAccessException();
+        if (!direct) throw new UnauthorizedAccessException();
         return task;
     }
 

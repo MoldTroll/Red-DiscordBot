@@ -31,7 +31,7 @@ namespace RedVoiceTray
             this.process = process;
         }
 
-        internal static NativeJob Launch(string python, string script, string directory, string environment, bool isolated = false)
+        internal static NativeJob Launch(string program, string argument, string directory, string environment)
         {
             var job = CreateJobObject(IntPtr.Zero, null);
             try
@@ -47,7 +47,7 @@ namespace RedVoiceTray
                 using (var nul = CreateFile("NUL", 0xc0000000, 3, ref sa, 3, 0, IntPtr.Zero))
                 {
                     if (nul.IsInvalid) throw new Win32Exception();
-                    return CreateWorker(job, nul, python, script, directory, environment, isolated);
+                    return CreateWorker(job, nul, program, argument, directory, environment);
                 }
             }
             catch
@@ -58,7 +58,7 @@ namespace RedVoiceTray
         }
 
         private static NativeJob CreateWorker(KernelHandle job, KernelHandle nul,
-            string python, string script, string directory, string environment, bool isolated)
+            string program, string argument, string directory, string environment)
         {
             // PROC_THREAD_ATTRIBUTE_JOB_LIST로 프로세스가 생성되는 순간부터 작업 개체에 포함한다.
             IntPtr size = IntPtr.Zero;
@@ -80,10 +80,10 @@ namespace RedVoiceTray
                 start.Info.Flags = 0x100; // STARTF_USESTDHANDLES
                 start.Info.Input = start.Info.Output = start.Info.Error = nul.DangerousGetHandle();
                 start.Attributes = list;
-                var command = new StringBuilder("\"" + python + (isolated ? "\" -I \"" : "\" \"") + script + "\"");
+                var command = new StringBuilder("\"" + program + "\" \"" + argument + "\"");
                 ProcessInfo info;
                 // 콘솔 없이 시작하고 확장 시작 정보와 UTF-16 환경 블록을 함께 적용한다.
-                if (!CreateProcess(python, command, IntPtr.Zero, IntPtr.Zero, true,
+                if (!CreateProcess(program, command, IntPtr.Zero, IntPtr.Zero, true,
                         0x08080400, environment, directory, ref start, out info))
                     throw new Win32Exception();
                 using (var thread = new KernelHandle(info.Thread))
